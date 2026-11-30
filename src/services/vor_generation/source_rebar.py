@@ -42,8 +42,6 @@ def shared_heading(row):
     if kind == 'stair' and row.component:
         title = {'flight':'Лестничные марши', 'landing':'Лестничные площадки',
                  'combined':'Лестничные марши и площадки'}.get(row.component,title)
-    if kind == 'foundation_slab' and re.search('приям', row.source_context or row.section, re.I):
-        title = 'Приямки'
     geometry = ' толщиной '+label(spec)+' мм' if spec else ''
     if row.cross_section:
         geometry = ' сечением '+row.cross_section+' мм'
@@ -114,6 +112,10 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             target = next((slot for slot in explicit if mapping.rebar_bucket(slot[1].name) == bucket), explicit[0])
             assigned[(target[0], bucket)].append(row)
             continue
+        if kind == 'foundation_slab' and candidates and all(slot[6] == 'Фундаментная плита' for slot in candidates) and len({slot[1].subsection for slot in candidates}) == 1:
+            target = next((slot for slot in candidates if mapping.rebar_bucket(slot[1].name) == bucket), candidates[0])
+            assigned[(target[0], bucket)].append(row)
+            continue
         if kind == 'parapet' and len({(slot[6], slot[1].subsection) for slot in candidates}) == 1:
             # Parapets are explicitly combined across sections and thicknesses.
             target = next((slot for slot in candidates if mapping.rebar_bucket(slot[1].name) == bucket), candidates[0])
@@ -125,8 +127,6 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
         if not candidates:
             pending.append(row)
             continue
-        pit = bool(re.search('приям', row.source_context or row.section, re.I))
-        candidates = [slot for slot in candidates if bool(re.search('приям', slot[6], re.I)) == pit]
         if row.component:
             candidates = [slot for slot in candidates if slot[4] == row.component]
         row_band = source_band(row.section)

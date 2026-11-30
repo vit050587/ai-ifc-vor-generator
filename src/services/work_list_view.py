@@ -12,14 +12,14 @@ from .estimate_export import _metadata, _rows, _position_groups, public_group_na
 from .estimate_consolidation import merge_rows
 from .quantity_provenance import text, joined
 from .construction_method import construction_method
-from .work_sections import sectioned_positions
+from .work_sections import sectioned_positions, pit_scope
 
 
 SHEET = 'Перечень работ'
 HEADERS = ['Шифр ТСН', 'Наименование работ и ресурсов', 'Ед. изм.', 'Количество', 'Источник объёма']
 REBAR_SHEET = 'Армирование по секциям'
 REBAR_HEADERS = HEADERS
-VERSION = '7'
+VERSION = '8'
 VERSION_NAME = '_work_list_view_version'
 _SHARED = re.compile(r'\s*[—–-]\s*общий\s+объ[её]м\s+армирования\s+по\s+ВОР\s+заказчика:\s*', re.I)
 
@@ -27,8 +27,6 @@ _SHARED = re.compile(r'\s*[—–-]\s*общий\s+объ[её]м\s+армиро
 def reinforcement_group(name):
     """Separate the construction name from its original section context."""
     parts = _SHARED.split(public_group_name(name), maxsplit=1)
-    if len(parts) > 1 and re.search('приям', parts[1], re.I):
-        parts[0] = re.sub(r'фундаментная плита', 'Приямки', parts[0], flags=re.I)
     return parts[0].strip(), parts[1].strip() if len(parts) > 1 else ''
 
 
@@ -95,10 +93,18 @@ def list_positions(records, *, resource_links=None):
             heading = public_group_name(item['heading'])
             continue
         facts = item.get('facts') or {}
+        from .quantity_measure import is_formwork
+        if pit_scope(facts, facts.get('path') or ()) and is_formwork(item):
+            continue
         name = facts.get('work_list_group') or public_group_name(item.get('group') or heading)
         name, source_scope = reinforcement_group(name)
         clean_facts = dict(facts, name=name, Name=name, ObjectType=name, work_list_group=name) if source_scope else facts
-        scope = (facts.get('part'), tuple(facts.get('path') or ()), name, construction_method(clean_facts))
+        from .vor_generation.mapping import detect_kind
+        if detect_kind(name) == 'foundation_slab':
+            name = 'Фундаментная плита'
+            clean_facts = dict(clean_facts, name=name, Name=name, ObjectType=name, work_list_group=name,
+                               path=[v for v in facts.get('path') or () if not re.match('^приям', str(v), re.I)])
+        scope = (clean_facts.get('part'), tuple(clean_facts.get('path') or ()), name, construction_method(clean_facts))
         group = groups.setdefault(scope, {'heading': name, 'works': {}})
         key = (item['code'], item.get('unit'))
         if item['code'].startswith('1.'):
@@ -108,7 +114,7 @@ def list_positions(records, *, resource_links=None):
         works = group['works']
         if key not in works:
             works[key] = (deepcopy(item), {})
-            if source_scope:
+            if source_scope or name == 'Фундаментная плита':
                 # The main sheet groups construction totals; section names
                 # belong to the separate reinforcement detail sheet only.
                 parent = works[key][0]

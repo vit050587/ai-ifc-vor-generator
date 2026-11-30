@@ -121,16 +121,12 @@ def _group_header(elements: List[Element], param: Optional[str], label: Optional
     (``Фундаментная плита:ADSK_Бетон В30_1000 мм``); при отсутствии данных —
     текст шаблона с фактическим значением геометрии.
     """
+    from .elements import foundation_pit
+    if any(foundation_pit(el) for el in elements):
+        return 'Фундаментная плита'
     if param == 'area':
-        from .elements import foundation_pit
-        if elements and all(foundation_pit(el) for el in elements):
-            return 'Приямки'
         return _format_header(fallback_text, param, label)
     name = _dominant_group_name(elements)
-    from .elements import foundation_pit
-    if elements and all(foundation_pit(el) for el in elements):
-        if 'приям' not in name.lower():
-            name = 'Приямки' + (': ' + name if name else '')
     if name:
         if param == 'section' and label:
             return name + f' (сечение: {label})'
@@ -164,8 +160,11 @@ def _foundation_formwork_area(elements: List[Element]) -> Optional[float]:
     Периметр берётся из QTO или внешнего контура IFC; bbox остаётся явно
     обозначенной оценкой, если геометрию контура получить не удалось.
     """
+    from .elements import foundation_pit
     values = []
     for el in elements:
+        if foundation_pit(el):
+            continue
         if 'contact_formwork_area' in el.quantities:
             values.append(_model_quantity(el, el.quantity('contact_formwork_area'), el.quantity_sources.get('contact_formwork_area')))
             continue
@@ -332,6 +331,12 @@ def _calculate_work(row: template.TemplateRow, elements: List[Element],
     работ маршей и площадок.
     """
     qk = mapping.classify_work(row.name)
+    if qk == 'formwork' and row.element_kind == 'foundation_slab':
+        from .elements import foundation_pit
+        elements = [el for el in elements if not foundation_pit(el)]
+        if not elements:
+            return None, None
+        agg = aggregate(elements)
     from .precast_quantities import count_factor
     if count_factor(row.unit) is not None and row.element_kind and row.element_kind.startswith('precast'):
         qk = 'count'
@@ -761,21 +766,22 @@ def _geometry_groups(elements: List[Element], param: str,
                      index: ElementIndex) -> List[Tuple[str, List[Element]]]:
     """Группирует элементы по геометрическому параметру (толщина/сечение/площадь)."""
     from .elements import foundation_pit
-    groups: Dict[tuple, List[Element]] = {}
+    # The project report includes pit concrete in the foundation, without a thickness allocation.
+    if any(foundation_pit(el) for el in elements):
+        return [('', elements)]
+    groups: Dict[str, List[Element]] = {}
     for el in elements:
         label = index.geometry_label(el, param) or ""
-        groups.setdefault((foundation_pit(el), label), []).append(el)
+        groups.setdefault(label, []).append(el)
 
     def sort_key(item):
-        pit, label = item[0]
+        label = item[0]
         if not label:
-            return (pit, 1, 0.0, "")
+            return (1, 0.0, "")
         m = re.match(r"\d+(?:[.,]\d+)?", label)
-        if m:
-            return (pit, 0, float(m.group(0).replace(",", ".")), label)
-        return (pit, 0, 0.0, label)
+        return (0, float(m.group(0).replace(",", ".")), label) if m else (0, 0.0, label)
 
-    return [(key[1], members) for key, members in sorted(groups.items(), key=sort_key)]
+    return sorted(groups.items(), key=sort_key)
 
 
 # =====================================================================

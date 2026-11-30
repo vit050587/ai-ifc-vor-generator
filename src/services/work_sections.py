@@ -3,7 +3,7 @@
 Every sheet contributes examples. The compact VOR sheet supplies preferred
 headings; other sheets supply additional construction types and parameters.
 Unknown objects keep their original group instead of inventing a classification.
-This module never changes quantities, resource ownership or group membership.
+Source quantities and resource ownership remain intact; pit formwork is omitted.
 """
 import re
 from dataclasses import dataclass, replace
@@ -34,6 +34,12 @@ class Section:
     sheet: str
 
 
+def pit_scope(facts, source_path=()):
+    text = ' '.join(str(facts.get(k) or '') for k in ('Name', 'Имя', 'ObjectType', 'name', 'typeName'))
+    return bool(re.search(r'приям', norm(text)) or
+                any(re.match(r'^приям', norm(value)) for value in source_path))
+
+
 class SectionCatalog:
     def __init__(self, sections):
         self.sections = sections
@@ -44,8 +50,7 @@ class SectionCatalog:
         text = ' '.join(str(facts.get(k) or '') for k in ('Name', 'Имя', 'ObjectType', 'name', 'typeName'))
         text = text or title or ' '.join(source_path)
         context = ' '.join(source_path)
-        pit = bool(re.search(r'приям', norm(text)) or
-                   any(re.match(r'^приям', norm(value)) for value in source_path))
+        pit = pit_scope(facts, source_path)
         part_text = str(facts.get('part') or facts.get('Тип_этажа') or facts.get('levelType') or '')
         part = mapping.detect_part(part_text) or mapping.detect_part(context)
         if not part:
@@ -94,8 +99,6 @@ class SectionCatalog:
             path = (*selected.path[:-1], prefix + 'Фундаментная плита')
             if kind == 'crane_foundation':
                 path += ('Фундамент под башенный кран',)
-            elif pit:
-                path += ('Приямки',)
             return replace(selected, path=path)
         if kind in ('stair', 'precast'):
             path = (*selected.path[:-1], prefix + 'Лестницы')
@@ -160,7 +163,7 @@ def group_facts(rows):
 
 
 def sectioned_positions(positions, section_catalog=None, *, show_groups=True):
-    """Reorder complete work/resource pairs without recalculating any amount."""
+    """Apply the project hierarchy and omit pit formwork without recalculating amounts."""
     section_catalog = section_catalog or catalog()
     blocks, heading, used = [], '', True
     def retain_empty():
@@ -175,7 +178,13 @@ def sectioned_positions(positions, section_catalog=None, *, show_groups=True):
         used = True
         facts = record.get('facts') or {}
         source_path = facts.get('path') or ([facts['part']] if facts.get('part') else [])
+        from .quantity_measure import is_formwork
+        pit = pit_scope(facts, source_path)
+        if pit and is_formwork(record):
+            continue
         section = section_catalog.resolve(facts, source_path, record.get('title') or heading)
+        if pit and section:
+            heading = 'Фундаментная плита'
         record['section_path'] = list(section.path) if section else []
         for resource in resources:
             resource['section_path'] = list(record['section_path'])

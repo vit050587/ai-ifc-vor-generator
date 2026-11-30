@@ -88,9 +88,11 @@ def actual_parameters(name, objects):
         geometry = getattr(obj, 'geometry', {})
         thickness = geometry.get('thickness') or getattr(obj, 'thickness', None)
         section = geometry.get('section_label') or getattr(obj, 'section_label', None)
-        if thickness:
+        pit = getattr(obj, 'kind', None) == 'foundation_slab' and re.search('приям', ' '.join(
+            str(getattr(obj, field, '') or '') for field in ('name','group_name','mge_name','section','block','source_context')), re.I)
+        if thickness and not pit:
             values.append(f'Толщина: {thickness:g} мм')
-        elif getattr(obj, 'thickness_label', ''):
+        elif not pit and getattr(obj, 'thickness_label', ''):
             values.append('Толщина: '+obj.thickness_label+' мм')
         if section:
             values.append('Сечение: ' + str(section))

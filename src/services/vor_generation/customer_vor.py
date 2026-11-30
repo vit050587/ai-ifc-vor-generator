@@ -382,6 +382,8 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
             result[-1].kind = 'insulation'
             result[-1].category = 'insulation'
 
+    result = [row for row in result if not (row.kind == 'foundation_slab' and row.category == 'formwork'
+              and re.search('приям', ' '.join((row.section, row.block, row.name, row.source_context)), re.I))]
     logger.info("ВОР заказчика: строк для приведения — %d", len(result))
     return result
 
@@ -1013,15 +1015,14 @@ def _geometry_groups(rows: List[CustomerRow], param: str
     «было», а «стало» = 0) в геометрические группы не попадают — иначе в ВОР
     появлялся бы пустой блок.
     """
+    if any(row.kind == 'foundation_slab' and re.search('приям',
+            ' '.join((row.section, row.block, row.name, row.source_context)), re.I) for row in rows):
+        return {'': rows}, []
     groups: Dict[str, List[CustomerRow]] = {}
     ungrouped: List[CustomerRow] = []
     for row in rows:
         label = _geometry_value(row, param) if row.volume > 0 else None
-        pit = row.kind == 'foundation_slab' and bool(re.search('приям',
-            ' '.join((row.section, row.block, row.name, row.source_context)), re.I))
-        if pit and row.volume > 0:
-            groups.setdefault('pit|' + (label or ''), []).append(row)
-        elif label:
+        if label:
             groups.setdefault(label, []).append(row)
         else:
             ungrouped.append(row)
@@ -1029,12 +1030,10 @@ def _geometry_groups(rows: List[CustomerRow], param: str
 
 
 def _geometry_sort(label: str):
-    pit = (label or '').startswith('pit|')
-    label = (label or '').removeprefix('pit|')
     m = re.match(r"\d+(?:[.,]\d+)?", label or "")
     if m:
-        return (pit, 0, float(m.group(0).replace(",", ".")), label)
-    return (pit, 0, 0.0, label)
+        return (0, float(m.group(0).replace(",", ".")), label)
+    return (0, 0.0, label)
 
 
 def _block_header(index, kind: Optional[str], part: Optional[str], label: Optional[str],
@@ -1045,18 +1044,13 @@ def _block_header(index, kind: Optional[str], part: Optional[str], label: Option
     группы элементов модели IFC (``Фундаментная плита:ADSK_Бетон В30_1000 мм``);
     если данных модели нет — текст шаблона с фактическим значением геометрии.
     """
-    pit = (label or '').startswith('pit|')
-    if pit:
-        kind = 'pit'
-        label = label.removeprefix('pit|')
-        fallback_text = 'Приямки толщиной … мм'
+    if kind == 'foundation_slab' and label == '':
+        return 'Фундаментная плита'
     if geometry == 'area':
         return _format_header(fallback_text, geometry, label)
     if index is not None and label:
         name = index.geometry_group_name(kind, part, label)
         if name:
-            if pit and 'приям' not in name.lower():
-                name = 'Приямки: ' + name
             from .thickness import parse
             named = parse(name,bare=True)
             if geometry == 'thickness' and (not named or named['mode']!='exact' or f"{named['values'][0]:g}" != label):
@@ -1067,7 +1061,6 @@ def _block_header(index, kind: Optional[str], part: Optional[str], label: Option
 
 def _geometry_int(label: Optional[str]) -> Optional[int]:
     """Числовое значение геометрической подписи («1400» → 1400)."""
-    label = (label or '').removeprefix('pit|')
     if not label or '/' in label:
         return None
     m = re.match(r"\d+", label)

@@ -187,7 +187,7 @@ class Element:
 
 
 def foundation_pit(element):
-    """A pit remains a separate construction even with the same slab thickness."""
+    """Identify pit geometry for inclusion in foundation concrete without formwork."""
     return element.kind == 'foundation_slab' and bool(re.search(
         'приям', ' '.join((element.name, element.group_name, element.mge_name)), re.I))
 

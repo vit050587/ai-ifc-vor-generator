@@ -25,6 +25,12 @@ def contact_area(row, without_openings=False, kind=None):
             value = number(raw)
             if value is not None:
                 return value, label
+    # Foundation side meshes include inner openings; use the outer contour first.
+    if any((number(row.get(key)) or 0) > 0 for key in
+           ('QTO_geom::Внешний_периметр_мм', 'Геометрия_Внешний_периметр_мм')):
+        area, source = _dimension_contact(row, kind)
+        if source.startswith('Внешний контур IFC:'):
+            return area, source
     for key in ('QTO_geom::Площадь_опалубки_м2', 'Геометрия_Площадь_опалубки_м2'):
         value = number(row.get(key))
         if value is not None:
@@ -83,12 +89,15 @@ def _dimension_contact(row, kind=None):
             b, h = sorted((width, height))
             return length * (b + 2 * h) / 1e6, 'Оценка площади контакта балки: низ + две стороны; примыкания требуют проекта'
     else:
+        outer = number(row.get('QTO_geom::Внешний_периметр_мм')) or number(row.get('Геометрия_Внешний_периметр_мм'))
         perimeter = number(row.get('RUS_Perimeter'))
         perimeter = perimeter * 1000 if perimeter is not None else _perimeter_mm(prepared, 'slab')
         thickness = metric('RUS_Thickness', _thickness_mm, 'slab')
         if not thickness:
             match = re.search(r'(\d+(?:[.,]\d+)?)\s*мм', name)
             thickness = float(match.group(1).replace(',', '.')) if match else None
+        if outer and outer > 0 and thickness and thickness > 0:
+            return outer * thickness / 1e6, f'Внешний контур IFC: {outer:g} / 1000 × {thickness:g} / 1000; внутренние контуры отверстий исключены'
         if perimeter and thickness:
             return perimeter * thickness / 1e6, 'Оценка площади контакта: периметр × толщина; внутренние контуры и примыкания требуют проверки'
     return None, ''
