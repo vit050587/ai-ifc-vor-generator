@@ -33,9 +33,18 @@ from __future__ import annotations
 
 import math
 import re
+from contextvars import ContextVar
 from typing import Any, Dict, Iterable, Optional, Sequence
 
 from .requirements import RequiredAttribute
+
+_SOURCE_TRACE = ContextVar('geometry_source_trace', default=None)
+
+
+def _record_source(key, value):
+    trace = _SOURCE_TRACE.get()
+    if trace is not None:
+        trace[str(key)] = value
 
 # Требуемые параметры, которые считаются геометрическими и могут быть
 # восстановлены из габаритов/QTO элемента.
@@ -116,6 +125,7 @@ def _first(row: Dict[str, Any], patterns: Iterable[str]) -> Optional[float]:
                 continue
             number = to_number(value)
             if number is not None:
+                _record_source(key, value)
                 return number
     return None
 
@@ -125,6 +135,7 @@ def _value(row: Dict[str, Any], *keys: str) -> Optional[float]:
     for key in keys:
         number = to_number(row.get(key))
         if number is not None:
+            _record_source(key, row.get(key))
             return number
     return None
 
@@ -570,7 +581,9 @@ def _perimeter_mm(row: Dict[str, Any], group: str) -> Optional[float]:
 def _volume_m3(row: Dict[str, Any], group: str) -> Optional[float]:
     """Объём из IFC/замкнутой геометрии; габариты не заменяют объём бетона."""
     from ..ifc_quantities import resolve_volume
-    return resolve_volume(row).value
+    volume = resolve_volume(row)
+    _record_source(volume.source or 'Объём IFC не определён', volume.value)
+    return volume.value
 
 
 def _gross_volume_m3(row: Dict[str, Any], group: str) -> Optional[float]:
@@ -585,7 +598,7 @@ def _gross_volume_m3(row: Dict[str, Any], group: str) -> Optional[float]:
 #  Публичная точка входа
 # ---------------------------------------------------------------------
 
-def resolve_geometry(
+def _resolve_geometry(
     attribute: RequiredAttribute,
     row: Dict[str, Any],
     ifc_class: Optional[str] = None,
@@ -653,3 +666,12 @@ def resolve_geometry(
     if name == "RUS_GrossVolume":
         return _volume_value(_gross_volume_m3(row, group), unit)
     return ""
+
+
+def resolve_geometry(attribute, row, ifc_class=None, *, trace=None):
+    """Keep the input fields visited by the actual geometry branch for auditing."""
+    token = _SOURCE_TRACE.set(trace)
+    try:
+        return _resolve_geometry(attribute, row, ifc_class)
+    finally:
+        _SOURCE_TRACE.reset(token)

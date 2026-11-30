@@ -19,7 +19,7 @@ SHEET = 'Перечень работ'
 HEADERS = ['Шифр ТСН', 'Наименование работ и ресурсов', 'Ед. изм.', 'Количество', 'Источник объёма']
 REBAR_SHEET = 'Армирование по секциям'
 REBAR_HEADERS = HEADERS
-VERSION = '6'
+VERSION = '7'
 VERSION_NAME = '_work_list_view_version'
 _SHARED = re.compile(r'\s*[—–-]\s*общий\s+объ[её]м\s+армирования\s+по\s+ВОР\s+заказчика:\s*', re.I)
 
@@ -235,6 +235,15 @@ def build(path):
             if 'heading' in record:
                 _heading(sheet, record['heading'])
                 continue
+            if len(resources) == 1:
+                resource = resources[0]
+                quantity = 'не определён' if resource['quantity_exact'] is None else f"{resource['quantity_exact']:g}"
+                detail = f"{resource['title']} ({quantity} {resource['unit']})"
+                record = dict(record, title=record['title'] + '; ' + detail,
+                              volume_sources=[_source(record), _source(resource)],
+                              source_rows=[*(record.get('source_rows') or [record['source_row']]),
+                                           *(resource.get('source_rows') or [resource['source_row']])])
+                resources = []
             for item in (record, *resources):
                 source = _source(item)
                 quantity, unit = item['quantity_exact'], item['unit']

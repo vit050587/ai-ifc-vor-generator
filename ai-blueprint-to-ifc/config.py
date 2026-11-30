@@ -190,7 +190,6 @@ class Settings(BaseSettings):
     SAVE_PROBABILITY_HEATMAPS: bool = False
     PROBABILITY_HEATMAP_DEBUG_DPI: int = 350
     HATCHINGS_SCALES: list[float] = [1]
-    USE_TILES_CACHE: bool = True
     FALLBACK_THRESHOLD: float = 0.005
 
     MIN_LAYER_SCORE: float = 0.41

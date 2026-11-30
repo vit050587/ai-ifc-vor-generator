@@ -17,12 +17,21 @@ def assign_subsections(rows, template_rows):
         candidates.setdefault((item.element_kind, item.part), set()).add(item.subsection)
     result = []
     for row in rows:
-        if not row.normalized_scope:
-            result.append(row)
-            continue
+        from .customer_vor import _section_kind
+        context = row.source_context or row.section or row.block or ''
+        context_kind = _section_kind(context)
         kind = 'foundation_slab' if row.kind == 'crane_foundation' else row.kind
+        # Ancillary material names describe the resource, not its construction.
+        if row.category == 'backfill' or row.kind == 'thermoliner':
+            kind = context_kind or ('slab' if row.kind == 'thermoliner' else kind)
+        part = row.part
+        if not part and (kind in ('foundation_slab', 'pile') or context_kind in ('foundation_slab', 'crane_foundation')):
+            part = 'underground'
+        row = replace(row, part=part)
+        if row.category == 'backfill' and kind != 'backfill':
+            row = replace(row, kind=kind)
         names = candidates.get((kind, row.part), set())
-        text = row.source_context.lower()
+        text = context.lower()
         scored = []
         for name in names:
             name_text = (name or '').lower()
@@ -49,27 +58,32 @@ def preserve_remaining(output, rows, template_rows, reference):
     from .template import OutputRow
     used = {source for item in output if item.volume is not None
             for source in getattr(item.volume, 'sources', ())}
-    remaining = [row for row in rows if row.normalized_scope and row.volume != 0
+    remaining = [row for row in rows if row.volume != 0
                  and any(source not in used for source in getattr(row.volume, 'sources', ()))]
     samples = {item.index:item for item in template_rows}
     sample = next(item for item in template_rows if item.kind == 'work')
     buckets = {}
     for row in remaining:
+        if row.kind in ('insulation', 'seam'):
+            continue  # copy_auxiliary owns these facts and their template matching.
         key = (row.part, row.external_scope, row.target_subsection or '', row.source_context)
         buckets.setdefault(key, []).append(row)
     for (part, external, target, context), members in buckets.items():
         # Insert original measures into their unique target subsection. Unscoped
         # and temporary/retaining works get their own explicit source section.
         additions = []
-        index = None
-        if target and not external:
-            positions = [i for i, item in enumerate(output)
-                         if samples[item.src_index].subsection == target
-                         and samples[item.src_index].part == part
-                         and not samples[item.src_index].parking]
-            if positions:
-                index = positions[-1]+1
-        if index is None:
+        parents = []
+        target_sample = next((r for r in template_rows if target and r.kind == 'work'
+                              and r.part == part and r.subsection == target and not r.parking), None)
+        if target_sample is not None and not external:
+            for level in ('part', 'section', 'subsection'):
+                header = next((r for r in template_rows if r.kind == level and r.part == part
+                               and not r.parking and (level == 'part' or r.section == target_sample.section)
+                               and (level != 'subsection' or r.subsection == target)), None)
+                if header:
+                    parents.append(OutputRow(header.index))
+        else:
+            target_sample = sample
             heading = {'above':'Надземная часть здания (выше отм. 0,000)',
                        'underground':'Подземная часть здания (до отм. 0,000)'}.get(
                            part, 'Часть здания: без разделения в исходном ВОР')
@@ -77,17 +91,12 @@ def preserve_remaining(output, rows, template_rows, reference):
                 OutputRow(sample.index, label=heading, name_override='', extra={c:None for c in range(3,9)}),
                 OutputRow(sample.index, label='Раздел. '+(external or 'Прочие работы исходного ВОР'),
                           name_override='', extra={c:None for c in range(3,9)})])
-        additions.append(OutputRow(sample.index, label=context, name_override='', extra={c:None for c in range(3,9)}))
+        additions.append(OutputRow(target_sample.index, label=context, name_override='', extra={c:None for c in range(3,9)}))
         for number, row in enumerate(members, 1):
-            additions.append(OutputRow(sample.index, label=str(number), name_override=row.name,
+            additions.append(OutputRow(target_sample.index, label=str(number), name_override=row.name,
                                         volume=row.volume, justification=reference, extra={3:row.unit,7:None,8:None}))
-        # Retain unmatched source facts for audit, outside the visible template.
-        for addition in additions:
-            addition.hidden = True
-        if index is None:
-            output.extend(additions)
-        else:
-            output[index:index] = additions
+        from .source_blocks import place_block
+        place_block(output, parents, additions, template_rows)
     return len(rows)-len(remaining), len(remaining)
 
 
@@ -180,3 +189,16 @@ def insert_source_rebar(output, source_rows, template_rows, rebar, reference):
         additions.extend(customer_vor._fill_rows(children, members, [],
                          customer_vor._Context(scoped_rebar(rebar, members), reference), kind, part, 1.0))
         output[positions[-1]+1:positions[-1]+1] = additions
+
+
+def first_floor_cover_scopes(rows):
+    """The slab over the basement belongs to floor 1 under the report boundary."""
+    declarations = {}
+    for row in rows:
+        name = str(row.get('construction') or row.get('name') or '')
+        if not re.search(r'плит|перекрыти', name, re.I):
+            continue
+        key = (str(row.get('section') or '').strip(), str(row.get('block') or '').strip())
+        first = bool(re.search(r'перекрыти\w*\s+(?:подвала|над\s+подвалом)|(?:плит\w*|перекрыти\w*)[^;]*?(?:первого|1[-\s]*го)\s+этажа', name, re.I))
+        declarations.setdefault(key, set()).add(first)
+    return {key for key, values in declarations.items() if values == {True}}

@@ -31,6 +31,76 @@ def compact_calculation(value, quantity=None, unit=''):
     return text[:180].rstrip() + '…' + total
 
 
+def compact_quantity_comment(cell, row, side, source_file, details, detail_rows):
+    """Keep the popup brief and retain its full audit text on a separate sheet."""
+    from openpyxl.comments import Comment
+
+    key = (id(row), side)
+    if key not in detail_rows:
+        from openpyxl.styles import Alignment, Font, PatternFill
+        hierarchy = tuple(row.get(field) or '' for field in ('part', 'section', 'subsection', 'elementGroup'))
+        previous = detail_rows.get('hierarchy', ())
+        for depth, label in enumerate(hierarchy):
+            if not label or hierarchy[:depth + 1] == previous[:depth + 1]:
+                continue
+            details.append([label])
+            number = details.max_row
+            details.merge_cells(start_row=number, end_row=number, start_column=1, end_column=7)
+            heading = details.cell(number, 1)
+            heading.data_type = 's'
+            heading.fill = PatternFill('solid', fgColor=('244A73', 'D8E5F2', 'E8F0F7', 'F1F5F9')[depth])
+            heading.font = Font(bold=True, color='FFFFFF' if depth == 0 else '244A73', size=11)
+            heading.alignment = Alignment(indent=depth, wrap_text=True, vertical='center')
+            details.row_dimensions[number].height = max(28, 15 * ((len(label) + 109) // 110))
+        detail_rows['hierarchy'] = hierarchy
+        details.append([
+            'Сформированная ВОР' if side == 'generated' else 'ВОР заказчика',
+            row.get('elementGroup'), row.get(side + 'Work'), source_file,
+            row.get(side + 'SourceRow'), row.get(side + 'Calculation'),
+            cell.comment.text if cell.comment else '',
+        ])
+        detail_rows[key] = details.max_row
+        # Excel limits cell text to 32767 characters; the comment retains all of it.
+        details.cell(details.max_row, 7).comment = copy(cell.comment)
+        for item in details[details.max_row]:
+            if isinstance(item.value, str):
+                item.data_type = 's'
+    quantity = row.get(side + 'Quantity')
+    lines = ['Итог: ' + (f"{quantity:g} {row.get('unit') or ''}".strip() if quantity is not None else 'не определён')]
+    if row.get(side + 'SourceRow') is not None:
+        lines.append(f"Источник: {Path(source_file).name}, строка {row[side + 'SourceRow']}.")
+    elif row.get(side + 'SourceRows'):
+        lines.append(f"Источник: {Path(source_file).name}; объединено строк: {len(row[side + 'SourceRows'])}.")
+    reason = row.get(side + 'VolumeSource') or (row.get('modelReason') if side == 'generated' else '') or ''
+    mixes = list(dict.fromkeys(re.findall(r'объём бетонирования[^;\n]*×[^;\n]*', reason)))
+    calculation = re.sub(r'\s+', ' ', re.sub(r'\[[^\]]*\]', '', row.get(side + 'Calculation') or '')).strip()
+    if len(mixes) == 1:
+        lines.append('Расход смеси: ' + mixes[0])
+    elif mixes:
+        factors = dict.fromkeys(re.findall(r'×\s*([\d.,]+)', '; '.join(mixes)))
+        lines.append('Расход смеси: сумма исходных строк с коэффициентами ' + ', '.join(factors) + '.')
+    elif calculation and len(calculation) <= 100:
+        lines.append('Расчёт: ' + calculation)
+    elif calculation:
+        lines.append('Расчёт: сумма по группе.' if '+' in calculation else 'Расчёт: по исходным величинам группы.')
+    count = re.search(r'В расчёте (\d+) элементов IFC', cell.comment.text if cell.comment else '')
+    if count:
+        lines.append(f'Учтено элементов IFC: {count[1]}.')
+    status = row.get('quantityComparisonStatus') or row.get('status')
+    incomplete = 'ifc_quantity_incomplete' if side == 'generated' else 'project_quantity_incomplete'
+    if status == incomplete or 'неполны' in reason.lower():
+        lines.append('Важно: известна только часть объёма; сравнивать как полный нельзя.')
+    elif 'оценка' in reason.lower() or 'не подтверждены проектными данными' in reason.lower():
+        lines.append('Важно: оценочный объём; требуется проверка исходных данных.')
+    elif 'противореч' in reason.lower():
+        lines.append('Важно: противоречие в исходных данных; требуется проверка.')
+    if quantity is None:
+        lines.append('Нет объёма или сопоставленной позиции.')
+    lines.append(f"Подробности: лист «Расчёты», строка {detail_rows[key]}.")
+    cell.comment = Comment('\n'.join(lines), 'Расчёт объёма')
+    cell.comment.width, cell.comment.height = 420, 180
+
+
 def reorder_comparison_sheet(sheet, order):
     """Move cells and their styles together, retaining section headings."""
     merged = list(sheet.merged_cells.ranges)
@@ -81,6 +151,7 @@ def _heading_level(value):
 
 def typical_views(typical):
     """Build the discrepancy and full VOR sheets using source cell styles."""
+    from openpyxl.worksheet.hyperlink import Hyperlink
     sources = typical.get('sourceFiles') or []
     if len(sources) < 2:
         raise ValueError('Для оформления сравнения нужны исходные файлы типового ВОР')
@@ -227,8 +298,12 @@ def typical_views(typical):
     full.print_title_cols = sheet.print_title_cols
     if sheet.print_area:
         full.print_area = str(sheet.print_area)
-    for target, indices in ((sheet, [i for i in display_order if i in different]),
-                            (full, [i for i in display_order if i in populated])):
+    details = book.create_sheet('Расчёты')
+    details.append(['Сторона', 'Группа', 'Работа', 'Файл', 'Строка источника', 'Полный расчёт', 'Полное примечание'])
+    detail_rows = {}
+    # Build audit entries in full VOR order before the discrepancy-only view.
+    for target, indices in ((full, [i for i in display_order if i in populated]),
+                            (sheet, [i for i in display_order if i in different])):
         for merged in list(target.merged_cells.ranges):
             target.unmerge_cells(str(merged))
         target.delete_rows(1, target.max_row)
@@ -301,9 +376,34 @@ def typical_views(typical):
                 cell.data_type = 's'
                 alignment = copy(cell.alignment); alignment.wrap_text = True; alignment.vertical = 'top'
                 cell.alignment = alignment
-                if cell.value:
-                    target.row_dimensions[number].height = max(target.row_dimensions[number].height or 30,
-                                                              min(300, 18 * (len(cell.value) // 55 + 2)))
+        from .quantity_comments import annotate
+        for number, index in enumerate(indices, 1):
+            row = records[index]['comparison']
+            if not row:
+                continue
+            annotate(target.cell(number, 4), row.get('generatedCalculation'),
+                     row.get('generatedVolumeSource'), row.get('modelReason'),
+                     'Объём не определён или работа отсутствует в сформированном ВОР.' if row.get('generatedQuantity') is None else None,
+                     warning=row.get('generatedQuantity') is None or row.get('quantityComparisonStatus') in ('ifc_quantity_incomplete', 'quantity_estimate'))
+            annotate(target.cell(number, 5), row.get('customerCalculation'), row.get('customerVolumeSource'),
+                     'Объём заказчика не определён или позиция отсутствует.' if row.get('customerQuantity') is None else None,
+                     warning=row.get('customerQuantity') is None)
+            for column, side, source in ((4, 'generated', sources[0]), (5, 'customer', sources[1])):
+                compact_quantity_comment(target.cell(number, column), row, side, source, details, detail_rows)
+                cell = target.cell(number, column)
+                if cell.value is not None:
+                    cell.hyperlink = Hyperlink(ref=cell.coordinate,
+                                              location=f"'Расчёты'!F{detail_rows[(id(row), side)]}",
+                                              tooltip='Перейти к полному расчёту объёма')
+            side = 'generated' if row.get('generatedWork') else 'customer'
+            work = target.cell(number, 2)
+            work.hyperlink = Hyperlink(ref=work.coordinate,
+                                      location=f"'Расчёты'!F{detail_rows[(id(row), side)]}",
+                                      tooltip='Перейти к расчёту работы')
+            annotate(target.cell(number, 6), row.get('comments'), row.get('modelReason'))
+        # Keep the existing reader layout until the customer's new form arrives.
+        for column in ('G', 'H', 'I', 'J'):
+            target.column_dimensions[column].hidden = True
         from .estimate_parameter_comparison import explanation
         parameter_columns = (
             (11, 'Параметр от ВОР к ТСН', lambda r: '\n'.join(dict.fromkeys(filter(None, (
@@ -371,6 +471,28 @@ def typical_views(typical):
             target.column_dimensions[column].width = 24
         if target.print_area:
             target.print_area = f'A1:T{target.max_row}'
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    details.sheet_view.showGridLines = False
+    details.row_dimensions[1].height = 34
+    for cell in details[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = PatternFill('solid', fgColor='244A73')
+        cell.alignment = Alignment(wrap_text=True, vertical='center')
+    for column, width in zip('ABCDEFG', (24, 40, 50, 30, 18, 80, 80)):
+        details.column_dimensions[column].width = width
+    heading_rows = {area.min_row for area in details.merged_cells.ranges}
+    for cells in details:
+        if cells[0].row in heading_rows:
+            continue
+        if cells[0].row > 1:
+            details.row_dimensions[cells[0].row].height = 72
+        for cell in cells:
+            if not cell.alignment.wrap_text:
+                cell.alignment = Alignment(wrap_text=True, vertical='top')
+                cell.fill = PatternFill('solid', fgColor='F6F8FB' if cell.row % 2 == 0 else 'FFFFFF')
+                cell.border = Border(bottom=Side(style='hair', color='D8E5F2'))
+    details.print_title_rows = '1:1'
+    details.page_setup.orientation = 'landscape'
     customer.close()
     book.active = 0
     return book

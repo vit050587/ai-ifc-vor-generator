@@ -308,6 +308,8 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
     ``N.k``), пропускаются — их объём уже распределён по дочерним строкам
     (иначе объёмы считались бы дважды).
     """
+    from .customer_scope import first_floor_cover_scopes
+    first_floor = first_floor_cover_scopes(rows)
     thickness_map = _block_thickness_map(rows)
     components = documents.row_components(rows)
     parents_with_children = set()
@@ -358,7 +360,7 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
             unit=unit,
             volume=quantity,
             unit_family=_unit_family(unit),
-            part=row.get("building_part") if row.get("normalized_scope") else _detect_part(section, block),
+            part="above" if (section, block) in first_floor else row.get("building_part") if row.get("normalized_scope") else _detect_part(section, block),
             kind=row.get("construction_kind") if row.get("normalized_scope") else _detect_kind(name, f'{section} {block}'),
             category=category,
             grade=mapping.parse_concrete_grade(name),
@@ -898,6 +900,9 @@ def _fill_rows(children: List[template.TemplateRow], group_rows: List[CustomerRo
                 dynamic = True
             elif qk == "concrete" and _unit_family(row.unit) in ("m3", ""):
                 concrete_specs = _concrete_specs(subset(component)[0])
+                if not concrete_specs:
+                    concrete_specs = [(spec, volume * share)
+                                      for spec, volume in _concrete_specs(subset(component)[1])]
                 if concrete_specs:
                     items = dict(concrete_specs)
                     category = "concrete"
@@ -1097,11 +1102,15 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
 
     _say(progress, "ВОР заказчика: разбор таблиц; Ollama только при неполной схеме")
     raw = read_vor(vor_path) if raw_rows is None else raw_rows
-    if not raw:
+    # A section can have model elements without any customer quantities.
+    if not raw and prepared_rows is None:
         raise ValueError("В ВОР заказчика не найдено строк таблиц")
 
     rows = prepared_rows if prepared_rows is not None else collect_rows(raw)
     rebar = prepared_rebar if prepared_rebar is not None else documents.extract_rebar(raw)
+    from .section_reports import rollup_rows
+    from dataclasses import replace
+    rows, rebar = rollup_rows(rows), replace(rebar, rows=rollup_rows(rebar.rows))
     _say(progress, f"ВОР заказчика: строк — {len(rows)}, арматура — {round(rebar.total, 2)} т")
 
     index = prepared_index
@@ -1156,7 +1165,7 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
             children = block_rows.get(row.index, [])
 
             groups, ungrouped = _geometry_groups(scope, row.geometry) \
-                if row.geometry in ("thickness", "section") and scope else ({}, scope)
+                if row.element_kind != 'parapet' and row.geometry in ("thickness", "section") and scope else ({}, scope)
 
             if groups:
                 # Reinforcement is assigned once below; it must not create an
@@ -1188,6 +1197,8 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
             else:
                 header_label = _format_header(_block_text(row), row.geometry, None) \
                     if row.geometry else _block_text(row)
+                if row.element_kind == 'parapet':
+                    header_label = 'Парапеты — все секции'
                 output.append(template.OutputRow(src_index=row.index, label=header_label))
                 from .customer_scope import scoped_rebar
                 group_ctx = _Context(scoped_rebar(rebar, scope), ctx.ref_vor) if normalized else ctx
@@ -1264,12 +1275,12 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
 
     from .customer_scope import preserve_remaining, fill_product_counts
     fill_product_counts(output, rows, trows, ctx.ref_vor)
-    mapped_sources, preserved_sources = preserve_remaining(output, [r for r in rows if r.category != 'rebar'], trows, ctx.ref_vor)
     filled = sum(item.volume is not None for item in output)
     from .source_rebar import copy_rebar, shared_heading
     pending_rebar = copy_rebar(output, trows, rebar, ctx.ref_vor, shared_scopes=shared_rebar_scopes)
     from .source_auxiliary import copy_auxiliary
     copy_auxiliary(output, rows, trows, ctx.ref_vor)
+    mapped_sources, preserved_sources = preserve_remaining(output, [r for r in rows if r.category != 'rebar'], trows, ctx.ref_vor)
     filled = sum(item.volume is not None for item in output)
     _say(progress, "Запись ВОР заказчика по типовому шаблону")
     from .stair_report import customer_records

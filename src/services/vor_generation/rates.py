@@ -259,7 +259,7 @@ def enrich(path, *, records=None, catalog_path=CATALOG_PATH):
         sheet.row_dimensions[row['sourceRow']].height = max(sheet.row_dimensions[row['sourceRow']].height or 15, lines * 15)
     for column, width in (('I', 22), ('J', 65), ('K', 22), ('L', 25), ('M', 40)):
         sheet.column_dimensions[column].width = width
-    sheet.freeze_panes = 'D4'
+    sheet.freeze_panes = None
     sheet.print_area = f'A1:M{sheet.max_row}'
     from .model_links import workbook_digest, save as save_links
     import json

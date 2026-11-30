@@ -856,61 +856,68 @@ def _apply_transform(
     return value
 
 
-def _first_present(row: Dict[str, Any], suffixes: Iterable[str]) -> Any:
+def _first_present(row: Dict[str, Any], suffixes: Iterable[str], trace=None) -> Any:
     for suffix in suffixes:
         for key, value in row.items():
             if str(key).endswith(suffix) and value not in (None, ""):
+                if trace is not None:
+                    trace['source'] = str(key)
                 return value
     return ""
 
 
-def _fallback_value(attribute: RequiredAttribute, row: Dict[str, Any]) -> Any:
+def _fallback_value(attribute: RequiredAttribute, row: Dict[str, Any], trace=None) -> Any:
     """Дополнительный fallback для отдельных требуемых параметров."""
+    if trace is None:
+        trace = {}
+
+    def present(suffixes, extras=()):
+        value = _first_present(row, suffixes, trace)
+        if value:
+            return value
+        for key in extras:
+            if row.get(key):
+                trace['source'] = key
+                return row[key]
+        return ''
+
+    if attribute.name in ('RUS_Object_Sub', 'RUS_Level', 'RUS_Object'):
+        trace['source'] = 'Этаж'
     if attribute.name == "RUS_Object_Sub":
         return storey_parts(row)["object_sub"]
     if attribute.name == "RUS_Level":
         return storey_parts(row)["level"]
     if attribute.name == "RUS_StrengthClass":
         return extract_concrete_grade(
-            _first_present(row, ("::MGE_ConcreteGrade", "::RUS_StrengthClass"))
-            or row.get("Материал")
-            or row.get("Name")
+            present(("::MGE_ConcreteGrade", "::RUS_StrengthClass"), ('Материал', 'Name'))
         )
     if attribute.name == "RUS_SteelGrade":
         return extract_steel_grade(
-            _first_present(
-                row,
+            present(
                 (
                     "::MGE_ReinforceStrengthClass",
                     "::RUS_ReinforcementStrengthClass",
                     "::MGE_SteelGrade",
                     "::RUS_SteelGrade",
-                ),
+                ), ('Name',),
             )
-            or row.get("Name")
         )
     if attribute.name == "RUS_WaterResist":
         return extract_water_resist(
-            _first_present(
-                row,
+            present(
                 (
                     "::MGE_WaterResist",
                     "::RUS_WaterImpermeability",
                     "::RUS_WaterResist",
-                ),
+                ), ('Материал', 'Name'),
             )
-            or row.get("Материал")
-            or row.get("Name")
         )
     if attribute.name == "RUS_FreezeDurability":
         return extract_freeze_durability(
-            _first_present(row, ("::MGE_FreezeDurability", "::RUS_FreezeDurability"))
-            or row.get("Материал")
-            or row.get("Name")
+            present(("::MGE_FreezeDurability", "::RUS_FreezeDurability"), ('Материал', 'Name'))
         )
     if attribute.name == "RUS_Object":
-        return _first_present(
-            row,
+        return present(
             ("::MGE_Object", "::RUS_Object", "::Object", "::Объект"),
         ) or storey_parts(row)["object"]
     return ""
@@ -937,23 +944,27 @@ def apply_mapping(
     requirement: Requirement,
     mapping: Dict[str, MappingEntry],
     row: Dict[str, Any],
+    *, traces=None,
 ) -> Dict[str, Any]:
     """Получить значения требуемых параметров для одного элемента."""
     result: Dict[str, Any] = {}
     for attribute in requirement.attributes:
         entry = mapping.get(attribute.name) or MappingEntry()
+        trace = {'source': entry.source, 'method': 'mapping', 'transform': entry.transform}
         value: Any = ""
         if entry.source:
             value = row.get(entry.source, "")
         if value in (None, ""):
-            fallback = _fallback_value(attribute, row)
+            fallback = _fallback_value(attribute, row, trace)
             if fallback not in (None, ""):
                 value = fallback
+                trace['method'] = 'fallback'
         value = _apply_transform(value, entry.transform, row)
         # Марка не извлеклась из выбранной колонки (например, LLM указала
         # колонку класса бетона) — ищем её в известных свойствах элемента.
         if value in (None, "") and attribute.name in _GRADE_TRANSFORMS:
-            value = _fallback_value(attribute, row)
+            value = _fallback_value(attribute, row, trace)
+            trace['method'] = 'fallback'
         # Если преобразование единиц уже выполнено transform-ом, повторно
         # пересчитывать нельзя (иначе 27600 мм → 27.6 → 0.0276).
         if entry.transform == TRANSFORM_NONE:
@@ -963,19 +974,28 @@ def apply_mapping(
         # формул класса IFC. Значение уже приведено к единице требования.
         if value in (None, ""):
             if attribute.name in GEOMETRY_ATTRIBUTES:
-                value = resolve_geometry(attribute, row, requirement.ifc_class)
+                inputs = {}
+                value = resolve_geometry(attribute, row, requirement.ifc_class, trace=inputs)
+                trace.update(method='geometry', source=None, inputs=inputs)
         elif attribute.name in _VOLUME_ATTRIBUTES:
-            value = _consistent_volume(
-                value,
-                resolve_geometry(attribute, row, requirement.ifc_class),
-            )
+            inputs = {}
+            corrected = _consistent_volume(value, resolve_geometry(attribute, row, requirement.ifc_class, trace=inputs))
+            if corrected != value:
+                trace.update(method='geometry', source=None, inputs=inputs)
+            value = corrected
         if isinstance(value, str):
             value = value.strip()
         if attribute.name == 'RUS_Volume':
             # Gross volume, bbox and an LLM-selected column cannot override
             # the shared net/project measure or a missing/conflicting status.
             value = resolve_geometry(attribute, row, requirement.ifc_class)
+            from ..ifc_quantities import resolve_volume
+            volume = resolve_volume(row)
+            trace.update(source=volume.source, method='volume', status=volume.status)
         result[attribute.name] = value
+        if traces is not None:
+            trace.update(value=value, unit=attribute.unit)
+            traces[attribute.name] = trace
     return result
 
 

@@ -114,6 +114,11 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             target = next((slot for slot in explicit if mapping.rebar_bucket(slot[1].name) == bucket), explicit[0])
             assigned[(target[0], bucket)].append(row)
             continue
+        if kind == 'parapet' and len({(slot[6], slot[1].subsection) for slot in candidates}) == 1:
+            # Parapets are explicitly combined across sections and thicknesses.
+            target = next((slot for slot in candidates if mapping.rebar_bucket(slot[1].name) == bucket), candidates[0])
+            assigned[(target[0], bucket)].append(row)
+            continue
         if row.cross_section:
             from .customer_vor import _section_label
             candidates = [slot for slot in candidates if _section_label(slot[6]) == row.cross_section]

@@ -110,8 +110,7 @@ class WallDetectionPipeline:
                     drawing_index=i,
                 )
 
-            if settings.USE_TILES_CACHE:
-                self.hatching_detector.memory.reduce_size(bytes_limit="15G")
+            self.hatching_detector.memory.reduce_size(bytes_limit="3G")
 
             if walls_result["matrix_debug_object"]:
                 debug_matrixs.append(walls_result["matrix_debug_object"])

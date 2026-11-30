@@ -350,6 +350,8 @@ def _row(rate: Dict[str, Any], el: Dict[str, Any], q: Dict[str, float], work: st
 def finalize_rows(el: Dict[str, Any], q: Dict[str, float], works, subs) -> List[Dict[str, Any]]:
     """Строки перечня для элемента: без дублей, бетон по классу элемента, уход за бетоном."""
     el = kb.enrich(el)
+    if kb.is_precast(el):
+        works = [w for w in works if kb._is_precast_work(w)]
     rows, seen, seen_keys = [], set(), set()
     conc = _concrete_resource(el, subs)
     b_exp = _bwf(f"{el.get('name')} {el.get('material')}")[0]
@@ -437,17 +439,18 @@ def build_final_from_perechen(tables_json_path: str, run_dir: str, progress=None
         part = _part_from_path(path)
 
         # делим листовую группу по типу элемента (имя без ID + материал)
-        buckets: Dict[Tuple[str, str], List[int]] = {}
+        buckets: Dict[Tuple[str, str, str], List[int]] = {}
         for i in idx:
             el = elements[i].get("element", {})
             from .vor_generation.elements import _element_kind as quantity_kind
             kind = quantity_kind(el.get('ifc_class') or '', '', el.get('name') or '')
             name = str(el.get('name') or '')
             tkey = re.sub(r':\d+(?::\d+)?$', '', name) if kind in ('slab', 'foundation_slab') else kb.type_key(name)
-            buckets.setdefault((tkey, str(el.get("material") or "")), []).append(i)
+            from .construction_method import construction_method
+            buckets.setdefault((tkey, str(el.get("material") or ""), construction_method(el)), []).append(i)
         single = len(buckets) == 1
 
-        for (tkey, material), ids in buckets.items():
+        for (tkey, material, method), ids in buckets.items():
             el = elements[ids[0]].get("element", {})
             q = {"volume": 0.0, "area": 0.0, "rebar_kg": 0.0, "fw_hint": 0.0, "area_missing": 0, "formwork_missing": 0, "volume_missing": 0, "volume_estimated": 0, "count": len(ids)}
             if per_el:
@@ -512,7 +515,7 @@ def build_final_from_perechen(tables_json_path: str, run_dir: str, progress=None
             ctx = work_height.context([height_rows[i] for i in floor_ids]) if aligned else None
             rows = finalize_rows(dict(el,height_context=ctx), floor_q, res["works"], subs)
             results.append({"part": part, "element": tkey, "material": material,
-                            "el": {k: el.get(k) for k in ("name", "ifc_class", "mssk_code", "material", "predefined_type")},
+                            "el": {k: el.get(k) for k in ("name", "ifc_class", "mssk_code", "material", "predefined_type", "construction_method")},
                             "count": len(floor_ids), "indices": list(floor_ids), "path": list(path), "quantity": floor_q,
                             "height_context": ctx,
                             "status": res["status"],
@@ -2700,7 +2703,7 @@ def _doc_volume_compare(limit=6):
     for g in _DOC_GROUPS:
         el, q = g.get("el") or {}, g.get("q") or {}
         vol = q.get("volume") or 0
-        if vol <= 0:
+        if vol <= 0 or kb.is_precast(el):
             continue
         key = kb.type_key(el.get("name"))
         if not key or key in seen:
@@ -3017,7 +3020,7 @@ def finalize_rows(el, q, works, subs):
                            'Источник объёма': r.get('volume_source', ''),
                            '_material_base': q.get('volume') if r['is_resource'] and re.search(r'смесь бетон|^бетон', r['title'], re.I) else None} for r in rows])
     if not frame.empty:
-        corrected = _get_corrected_volume(frame)
+        corrected = _get_corrected_volume(frame, concrete_allowance=False)
         for row, (_, result) in zip(rows, corrected.iterrows()):
             if row['is_resource']:
                 previous = row['volume']

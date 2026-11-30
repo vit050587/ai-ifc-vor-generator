@@ -104,6 +104,9 @@ class RebarData:
             if row.normalized_scope:
                 if kind and row.source_kind != kind or part and row.source_part != part:
                     continue
+            elif row.source_part is not None:
+                if part and row.source_part != part or kind and not mapping.vor_section_matches(row.section, kind, None):
+                    continue
             elif kind is not None and not mapping.vor_section_matches(row.section, kind, part):
                 continue
             if thickness is not None and row.thickness != thickness:
@@ -258,6 +261,8 @@ def extract_rebar(rows: List[dict]) -> RebarData:
     для точного отнесения арматуры к геометрическим блокам типового ВОР.
     """
     data = RebarData()
+    from .customer_scope import first_floor_cover_scopes
+    first_floor = first_floor_cover_scopes(rows)
     from .customer_vor import _section_label
     from .thickness import parse
     components = row_components(rows)
@@ -362,7 +367,7 @@ def extract_rebar(rows: List[dict]) -> RebarData:
                                   rebar_class=rebar_class, volume=volume,
                                   group=group, thickness=thickness,
                                   component=components.get((section, block, pos), ""),
-                                  source_kind=None if row.get("external_scope") else row.get("construction_kind"), source_part=row.get("building_part"),
+                                  source_kind=None if row.get("external_scope") else row.get("construction_kind"), source_part="above" if (section, block) in first_floor else row.get("building_part"),
                                   normalized_scope=row.get("normalized_scope", False),
                                   thickness_spec=row.get('thickness_spec') if row.get('normalized_scope') else thickness_specs.get((section,block)),
                                   source_context=' / '.join(dict.fromkeys(filter(None, [section, block, row.get('construction')]))),

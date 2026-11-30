@@ -132,6 +132,8 @@ def _group_header(elements: List[Element], param: Optional[str], label: Optional
         if 'приям' not in name.lower():
             name = 'Приямки' + (': ' + name if name else '')
     if name:
+        if param == 'section' and label:
+            return name + f' (сечение: {label})'
         if param == "thickness" and label:
             from .thickness import parse
             named = parse(name,bare=True)
@@ -146,9 +148,11 @@ def _group_header(elements: List[Element], param: Optional[str], label: Optional
 # =====================================================================
 
 def _model_quantity(el, value, expression=None):
-    source = ', '.join(filter(None, [el.name or el.group_name or el.mge_name, el.storey,
+    source = ', '.join(filter(None, [el.guid, el.storey,
                                     el.quantity_sources.get('volume')]))
-    return Quantity(value, f'{expression or f"{value:g}"} [{source}]', (source,), (el.guid,))
+    if expression and not re.fullmatch(r'[\d\s.eE+*/×()−-]+', expression):
+        expression = None
+    return Quantity(value, expression or f'{value:g}', (source,), (el.guid,))
 
 
 def _foundation_formwork_area(elements: List[Element]) -> Optional[float]:
@@ -299,7 +303,20 @@ class _Context:
         return f"{label}: {file_name}" if file_name else label
 
 
-def _fill_work(row: template.TemplateRow, elements: List[Element],
+def _fill_work(row, elements, agg, ctx, share=1.0, thickness=None, component=""):
+    value, reason = _calculate_work(row, elements, agg, ctx, share, thickness, component)
+    if reason and row.element_kind in ('foundation_slab', 'crane_foundation'):
+        rule = {
+            'formwork': 'п. 2.8: площадь опалубливаемой поверхности, м²; условия контакта подтверждаются проектом',
+            'concrete': 'п. 2.10: объём бетона по проекту, м³',
+            'rebar': 'п. 2.9: масса укладываемых арматурных изделий, т',
+        }.get(mapping.classify_work(row.name))
+        if rule:
+            reason += '. ТСН-2001.3-6, техническая часть, ' + rule + '.'
+    return value, reason
+
+
+def _calculate_work(row: template.TemplateRow, elements: List[Element],
                agg: Dict[str, object], ctx: _Context,
                share: float = 1.0,
                thickness: Optional[int] = None,
@@ -688,7 +705,7 @@ def _fill_rows(rows: List[template.TemplateRow], elements: List[Element],
             i += 1
             continue
 
-        ref = ctx.ref_vor if category == "rebar" else ctx.ref_ifc
+        ref = fills[row.index][1] or (ctx.ref_vor if category == "rebar" else ctx.ref_ifc)
         output.append(template.OutputRow(src_index=row.index,
                                          label=row.number if mapping.rebar_bucket(row.name) == 'releases' else None,
                                          name_override=row.name if mapping.stair_component(row.name) == 'combined' or mapping.rebar_bucket(row.name) == 'releases' else None,
@@ -775,6 +792,8 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
     и т. п.) — для отображения в интерфейсе.
     """
     template_path = template_path or template.DEFAULT_TEMPLATE_PATH
+    from .section_reports import rollup_documents
+    docs = rollup_documents(docs)
     _say(progress, "Разбор типового шаблона ВОР")
     rows = prepared_template if prepared_template is not None else template.parse_template(template_path, sheet_name)
     _say(progress, "Индексация элементов модели IFC")
@@ -827,7 +846,7 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
             elements = index.select(row.element_kind, part)
             children = block_rows.get(row.index, [])
             # Slab area bands are intentionally combined in one labelled block.
-            if elements and (row.geometry in ("thickness", "section") or row.element_kind == 'foundation_slab'):
+            if elements and row.element_kind != 'parapet' and (row.geometry in ("thickness", "section") or row.element_kind == 'foundation_slab'):
                 groups = _geometry_groups(elements, row.geometry, index)
                 total_volume = sum(el.quantity("volume") for el in elements)
                 for label, group_elements in groups:
@@ -846,6 +865,8 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
                 label = None
                 header_label = _format_header(_block_text(row), row.geometry, label) \
                     if row.geometry else _block_text(row)
+                if row.element_kind == 'parapet':
+                    header_label = 'Парапеты — все секции'
                 output.append(template.OutputRow(src_index=row.index, label=header_label))
                 for out_row in _fill_rows(children, elements, ctx, row.element_kind, part):
                     if out_row.volume is not None:
@@ -908,15 +929,18 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
     pending_rebar = copy_rebar(output, rows, docs.rebar, ctx.ref_vor, shared_scopes=shared_rebar_scopes)
     from .source_auxiliary import copy_auxiliary
     copy_auxiliary(output, source_rows, rows, ctx.ref_vor)
+    from .customer_scope import assign_subsections, preserve_remaining
+    extras = assign_subsections([r for r in source_rows if r.category not in
+                                ('concrete', 'preparation', 'formwork', 'rebar', 'count')], rows)
+    preserve_remaining(output, extras, rows, ctx.ref_vor)
     filled = sum(item.volume is not None for item in output)
     _say(progress, "Запись заполненного ВОР")
-    from .stair_report import records as stair_records, completeness
+    from .stair_report import records as stair_records, completeness, element_records
     stair_rows = stair_records(index)
     stair_control = completeness(stair_rows, docs.rebar)
-    apply_mix_norms(output, rows)
     template.render_template(output, path=template_path, sheet_name=sheet_name,
                              output_path=output_path, stair_rows=stair_rows,
-                             stair_control=stair_control)
+                             stair_control=stair_control, stair_elements=element_records(index))
     from .rates import enrich
     enrich(output_path)
 
@@ -933,39 +957,3 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
     }
     logger.info("ВОР сформирован: строк %d, заполнено объёмов %d", len(output), filled)
     return stats
-
-
-def apply_mix_norms(output, rows):
-    """Apply mixture allowance only to generated resource rows, once."""
-    from ..works_cost import typical_mix_factor
-    by_index = {row.index: row for row in rows}
-    factors = {}
-    parent = ''
-    for item in output:
-        source = by_index[item.src_index]
-        name = item.name_override or source.name
-        if source.kind in ('part', 'section', 'subsection', 'block'):
-            parent = ''
-            continue
-        dynamic_resource = bool(item.label and '.' in item.label and item.name_override)
-        if source.kind == 'work' and not dynamic_resource:
-            parent = name
-            continue
-        if item.volume is None or source.kind != 'resource' and not dynamic_resource:
-            continue
-        if source.element_kind and source.element_kind.startswith('precast'):
-            continue
-        if mapping.classify_resource(name) != 'concrete':
-            continue
-        if 'koefs.xlsx:' in (item.justification or ''):
-            continue
-        preparation = bool(re.search(r'подготов|подстилающ', parent, re.I))
-        if preparation not in factors:
-            factors[preparation] = typical_mix_factor(preparation)
-        factor, rates = factors[preparation]
-        if factor is None:
-            item.justification = (item.justification or '') + '; koefs.xlsx: однозначная норма расхода не найдена; требуется проверка'
-            continue
-        base = item.volume
-        item.volume = round(base * factor, 2)
-        item.justification = (item.justification or '') + f'; koefs.xlsx: {rates}; объём бетонирования × {factor:g} = {float(item.volume):g} м³'

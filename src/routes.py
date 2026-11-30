@@ -39,7 +39,8 @@ from src.schemas import (
 
 logger = setup_logger(__name__)
 
-bp = Blueprint("main", __name__, url_prefix="/ifc-vor")
+bp = Blueprint("main", __name__, url_prefix="/ifc-vor",
+               static_folder="static/final_report", static_url_path="/final-report-assets")
 
 # ---------- Авторизация ----------
 
@@ -117,7 +118,7 @@ def logout():
 
 @bp.before_request
 def protect():
-    if request.endpoint in ('main.login', 'main.logout', 'flasgger.apispec', 'flasgger.static'):
+    if request.endpoint in ('main.login', 'main.logout', 'main.static', 'flasgger.apispec', 'flasgger.static'):
         return None
 
     init_login_manager()
@@ -894,12 +895,26 @@ def get_session(session_id: str):
     if not session_id or len(session_id) < 8:
         return _err(ErrorResponse(detail="Некорректный ID сессии"), 400)
 
-    s = _get_manager().get(session_id)
-    if not s:
+    manager = _get_manager()
+    if not manager.get(session_id):
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
 
-    # processing_type сессии и запусков — в публичных кодах CS/AI
-    return _ok(SessionFull(**public_session(s)))
+    manager.ensure_project_address(session_id)
+    return _ok(SessionFull(**public_session(manager.get(session_id))))
+
+
+@bp.route("/api/session/<session_id>", methods=["PATCH"])
+def rename_session(session_id: str):
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or set(payload) != {"title"}:
+        return _err(ErrorResponse(detail="Передайте поле title с названием проекта"), 400)
+    try:
+        session = _get_manager().rename(session_id, payload["title"])
+    except ValueError as exc:
+        return _err(ErrorResponse(detail=str(exc)), 400)
+    except KeyError:
+        return _err(ErrorResponse(detail="Сессия не найдена"), 404)
+    return _ok(SessionFull(**public_session(session)))
 
 
 @bp.route("/api/session/<session_id>", methods=["DELETE"])
@@ -1104,6 +1119,8 @@ def preview_excel(session_id: str):
     except Exception as e:
         return _err(ErrorResponse(detail=f"Ошибка чтения файла: {str(e)}"), 500)
 
+    from .services.column_section import enrich_frame
+    df = enrich_frame(df)
     headers = df.columns.tolist()
     rows = df.fillna("-").astype(str).values.tolist()
     saved_types = s.get("construction_types", {})
@@ -3184,6 +3201,38 @@ def typical_vor(session_id: str):
     except Exception as e:
         logger.error(f"typical_vor: {e}", exc_info=True)
         return _pd_jsonify({"status": "error", "detail": str(e)})
+
+
+@bp.route('/api/session/<session_id>/final-report', methods=['GET'])
+@bp.route('/api/session/<session_id>/final-report/review', methods=['POST'])
+@bp.route('/api/session/<session_id>/final-report/export', methods=['POST'])
+def session_final_report(session_id):
+    from pathlib import Path
+    from src.services import final_report
+    manager = _get_manager()
+    if not manager.get(session_id):
+        return jsonify(detail='Сессия не найдена'), 404
+    base = Path(manager.output_folder) / session_id
+    folder = _vor_comparison_run_dir(str(base), session_id)
+    if not folder and (base / 'typical_vor').is_dir():
+        folder = str(base / 'typical_vor')
+    if not folder:
+        return jsonify(detail='Сначала сформируйте типовые ВОР для итогового отчёта'), 409
+    try:
+        if request.method == 'GET':
+            return jsonify(final_report.build(folder))
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(detail='Некорректные данные итогового отчёта'), 400
+        if request.path.endswith('/export'):
+            output = final_report.export(folder, data.get('rowIds'), data.get('tolerances'))
+            return send_file(output, as_attachment=True, download_name='Итоговый_отчёт.xlsx',
+                             mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        if not all(isinstance(data.get(k), str) for k in ('rowId','reason','decision')):
+            return jsonify(detail='Укажите строку, причину и решение экспертизы'), 400
+        return jsonify(final_report.save(folder, data['rowId'], data['reason'], data['decision']))
+    except ValueError as error:
+        return jsonify(detail=str(error)), 400
 
 
 def _pd_find_docs(session_id):

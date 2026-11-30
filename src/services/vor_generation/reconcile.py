@@ -288,7 +288,7 @@ def write_excel(rows: List[dict], summary: dict, path: str, *, workbook=None) ->
     for row in ws.iter_rows(min_row=2, min_col=7, max_col=9):
         for cell in row:
             cell.number_format = "0.00000" if str(ws.cell(cell.row,6).value or "").rstrip(".") == "т" else "0.00"
-    ws.freeze_panes = "E2"
+    ws.freeze_panes = None
     ws.auto_filter.ref = f"A1:{get_column_letter(len(head))}{ws.max_row}"
 
     ws2 = wb.create_sheet("Итог")

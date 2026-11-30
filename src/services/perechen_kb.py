@@ -41,7 +41,7 @@ OLLAMA_URL = load_config().ollama_url
 KB_MODEL = os.getenv("KB_LLM_MODEL", os.getenv("LLM_MODEL", load_config().model_ollama))
 TREE_JSON = os.getenv("TREE_WORK_PATH", str(Path(__file__).resolve().parents[2] / "data" / "tree_work_compact.json"))
 CACHE_PATH = os.getenv("KB_CACHE_PATH", str(Path(__file__).resolve().parents[2] / "data" / "kb_cache.json"))
-CACHE_VERSION = 18
+CACHE_VERSION = 19
 
 PARTS = ("Подземная", "Цоколь", "Надземная")
 
@@ -400,14 +400,19 @@ def filter_by_thickness(sub: Dict[str, Any], thickness: Optional[float]) -> Dict
 
 
 def is_precast(el: Dict[str, Any]) -> bool:
-    text = " ".join(str(el.get(k) or "") for k in ("material", "construction_method", "name")).lower()
-    return "сборн" in text or "precast" in text
+    from .construction_method import construction_method
+    return construction_method(el) == 'precast'
 
 
 def _is_precast_work(w: Dict[str, Any]) -> bool:
     """Работа относится к сборному железобетону (монтаж/установка сборных конструкций)."""
+    from .construction_method import is_monolithic_work
+    rates = [r for r in w['rates'] if not r.get('is_resource')]
+    if is_monolithic_work(w['name']) or any(is_monolithic_work(r['title'], r['pressmark']) for r in rates):
+        return False
     text = (w["name"] + " " + " ".join(r["title"] for r in w["rates"])).lower()
-    return "сборн" in text
+    return "сборн" in text or (bool(re.search(r'установк|монтаж|укладк|устройств', w['name'], re.I))
+                               and any(r['pressmark'].startswith('3.7-') for r in rates))
 
 
 def building_height_for_run(run_json_path: str, data: Dict[str, Any]) -> Optional[float]:
@@ -626,7 +631,11 @@ def review_selection(el: Dict[str, Any], part: str, sub: Dict[str, Any],
     if is_precast(el):
         # Для сборного ж/б контролёр видит только работы по сборным конструкциям,
         # чтобы не вернуть монолитные опалубку/арматуру/бетонирование.
-        visible = [w for w in visible if _is_precast_work(w)] or visible
+        visible = [w for w in visible if _is_precast_work(w)]
+        chosen = [w for w in chosen if _is_precast_work(w)]
+        chosen_ids = {w['wid'] for w in chosen}
+        if not visible:
+            return [], 'Нет подходящих работ для сборных конструкций'
     selected = "\n".join(_work_line(w) for w in visible if w["wid"] in chosen_ids)
     rest = "\n".join(_work_line(w) for w in visible if w["wid"] not in chosen_ids) or "(нет)"
     prompt = (
@@ -667,7 +676,7 @@ def review_selection(el: Dict[str, Any], part: str, sub: Dict[str, Any],
                 and not re.search(r"праймер|огрунт", w["name"].lower())]
         if not main:
             return chosen, "контролёр оставил бы только вспомогательные работы — выбор сохранён"
-    if _is_concrete(el):  # обязательные работы бетонного элемента контролёр не удаляет
+    if _is_concrete(el) and not is_precast(el):  # только для монолитного тела конструкции
         new_ids |= {w["wid"] for w in chosen
                     if any(k in w["name"].lower() for k in ("опалуб", "бетонир", "арматур"))}
     if not new_ids:
@@ -771,7 +780,8 @@ def type_key(name: Any) -> str:
 def _signature(el: Dict[str, Any], part: str, height: Optional[float]) -> str:
     stamp = int(os.path.getmtime(PERECHEN_XLSX)) if os.path.exists(PERECHEN_XLSX) else 0
     key = json.dumps([CACHE_VERSION, stamp, KB_MODEL, part, type_key(el.get("name")),
-                      el.get("ifc_class"), el.get("material"), el.get("mssk_code"), height],
+                      el.get("ifc_class"), el.get("material"), el.get("mssk_code"),
+                      el.get('construction_method'), is_precast(el), height],
                      ensure_ascii=False)
     return hashlib.md5(key.encode("utf-8")).hexdigest()
 
@@ -898,6 +908,8 @@ def search_full(el: Dict[str, Any], part: str, height: Optional[float]) -> Dict[
     if not keywords:
         raise RuntimeError(f"Модель {KB_MODEL} не вернула ключевые слова для поиска работ; повторите подбор")
     cands = _search_candidates(keywords, height)
+    if is_precast(el):
+        cands = [r for r in cands if _is_precast_work(_works_from_rates([dict(r, unit=r.get('unitOfMeasure', ''))])[0])]
     if not cands:
         return {"works": [], "reason": f"по словам {keywords} в справочнике ничего не найдено"}
     lines = "\n".join(f"{i}: {w['pressmark']} | {w.get('unitOfMeasure', '')} | {(w.get('title') or '')[:170]}"
@@ -944,6 +956,8 @@ def pick_for_element(el: Dict[str, Any], part: str, subs: List[Dict[str, Any]],
         c = cache[sig]
         if c.get("sub_id") == "search":
             works = _works_from_rates(c.get("rates") or [])
+            if is_precast(el):
+                works = [w for w in works if _is_precast_work(w)]
             return {"status": "cached", "subsection": _search_sub(part, works),
                     "works": works, "reason": c.get("reason", "")}
         sub = next((s for s in subs if s["id"] == c.get("sub_id")), None)
@@ -953,10 +967,14 @@ def pick_for_element(el: Dict[str, Any], part: str, subs: List[Dict[str, Any]],
         by_wid = {x["wid"]: set(x["rates"]) for x in (c.get("works") or []) if isinstance(x, dict)}
         works = [dict(w, rates=[r for r in w["rates"] if r["pressmark"] in by_wid[w["wid"]]] or w["rates"])
                  for w in subf["works"] if w["wid"] in by_wid]
+        if is_precast(el):
+            works = [w for w in works if _is_precast_work(w)]
         return {"status": "cached", "subsection": subf, "works": works, "reason": c.get("reason", "")}
 
     def fallback(why: str) -> Dict[str, Any]:
         res = search_full(el, part, height)
+        if is_precast(el):
+            res['works'] = [w for w in res['works'] if _is_precast_work(w)]
         reason = f"{why} → ПОИСК ПО СПРАВОЧНИКУ: {res['reason']}"
         if res["works"]:
             cache[sig] = {"sub_id": "search", "reason": reason, "element": type_key(el.get("name")),
@@ -983,7 +1001,7 @@ def pick_for_element(el: Dict[str, Any], part: str, subs: List[Dict[str, Any]],
             reason += f" | КОНТРОЛЁР: {r_reason}"
     is_body = any(re.search(r"бетонир", (w["name"] + " " + " ".join(r["title"] for r in w["rates"])).lower())
                   for w in chosen)
-    if _is_concrete(el) and is_body:
+    if _is_concrete(el) and not is_precast(el) and is_body:
         # только для ТЕЛА конструкции (есть бетонирование), не для подготовки и т.п.
         # по перечню сметчиков: работы «не моделируется», арматура и закладные —
         # обязательная часть бетонной конструкции
@@ -996,8 +1014,11 @@ def pick_for_element(el: Dict[str, Any], part: str, subs: List[Dict[str, Any]],
         if implied:
             chosen = sorted(chosen + implied, key=lambda w: w["wid"])
             reason += " | ПО ПЕРЕЧНЮ добавлено: " + "; ".join(w["name"][:40] for w in implied)
-    chosen = _apply_rebar_rule(subf, chosen)
+    if not is_precast(el):
+        chosen = _apply_rebar_rule(subf, chosen)
     chosen = _attach_parent_works(subf, chosen)
+    if is_precast(el):
+        chosen = [w for w in chosen if _is_precast_work(w)]
     if not _is_concrete(el):
         chosen = [w for w in chosen if not _is_concrete_work(w)]
         if not chosen:

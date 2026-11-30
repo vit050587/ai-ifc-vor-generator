@@ -8,7 +8,8 @@ import torch.nn.functional as F
 import numpy as np
 import hashlib
 from scipy import ndimage
-from joblib import Memory
+from joblib import Memory, hash as joblib_hash
+from hashlib import sha256
 
 import debug_manager
 
@@ -51,50 +52,34 @@ class HatchingDetector:
         tile_size = self.detection_settings.image_size
         overlap = self.detection_settings.mask_offset / 2
 
-        width = max(tile["x1"] for tile in tiles)
-        height = max(tile["y1"] for tile in tiles)
-
         channel_id_2_entry_id = self._get_channel_id_2_entry_id_dict(legend_entries)
 
         # Если не найдено ни одной стены в легенде
         if not channel_id_2_entry_id:
             return {"walls": [], "matrix_debug_object": None}
 
-        result_matrix = torch.zeros((len(channel_id_2_entry_id), height, width), device=settings.DEVICE, dtype=torch.float16)
         mask_image = self._create_inner_mask(tile_size, tile_size, overlap)
 
-        if settings.USE_TILES_CACHE:
-            self._calculate_symbols_hash(legend_entries)
-            mask_hash = self._image_hash(mask_image)
-            model_version = self.get_model_version(settings.HATCH_FINDER_MODEL)
+        self._calculate_symbols_hash(legend_entries)
+        mask_hash = self._image_hash(mask_image)
+        model_version = self.get_model_version(settings.HATCH_FINDER_MODEL)
+        tiles_hash = self._tiles_hash(tiles)
 
-        for tile_index, tile in enumerate(tqdm(tiles, desc="Обработка плиток", unit="tile")):
-            if settings.USE_TILES_CACHE:
-                tile_hash = self._image_hash(tile["image"])
-            for channel_id, entry_id in channel_id_2_entry_id.items():
-                legend_entry = legend_entries[entry_id]
-                accumulated_matrix = torch.zeros((tile_size, tile_size), device=settings.DEVICE, dtype=torch.float16)
-                for symbol in legend_entry["legend_symbols"]:
-                    symbol_image = symbol["image"]
-                    for scale in settings.HATCHINGS_SCALES:
-                        resized_symbol_image = resize_image(symbol_image, scale)
-                        if settings.USE_TILES_CACHE:
-                            resized_symbol_hash = self._image_hash(resized_symbol_image)
-                            tile_matrix = self.infer_tile(tile_hash, mask_hash, resized_symbol_hash, model_version, tile["image"], mask_image, resized_symbol_image)
-                        else:
-                            tile_matrix = (
-                                self.hatch_finder
-                                .infer(tile["image"], mask_image, resized_symbol_image)
-                                .squeeze()
-                                .to(
-                                    device=accumulated_matrix.device,
-                                    dtype=accumulated_matrix.dtype,
-                                )
-                            )
-                        accumulated_matrix = torch.maximum(accumulated_matrix, tile_matrix)
-                self.insert_patch(result_matrix, accumulated_matrix, channel_id, tile["x0"], tile["y0"], overlap)
-
-        result_matrix = self.resize_probability_matrix(result_matrix, settings.DPI, settings.MATRIX_COMPRESSION_DPI)
+        result_matrix = HatchingDetector.calculate_probability_matrix_cached(
+            self,
+            tiles,
+            mask_hash,
+            channel_id_2_entry_id,
+            legend_entries,
+            tile_size,
+            mask_image,
+            overlap,
+            model_version,
+            tiles_hash,
+            settings.DPI,
+            settings.MATRIX_COMPRESSION_DPI,
+            settings.HATCHINGS_SCALES
+            )
 
         if settings.SAVE_PROBABILITY_HEATMAPS:
             debug_manager.save_probability_heatmaps_by_material(
@@ -137,6 +122,71 @@ class HatchingDetector:
 
         return {"walls": polygons_and_obb, "matrix_debug_object": {"matrix": debug_matrix.cpu(), "channel_id_2_entry_id": channel_id_2_entry_id}}
 
+    @memory.cache(
+    ignore=[
+        "self",
+        "tiles",
+        "mask_image",
+    ]
+    )
+    def calculate_probability_matrix_cached(
+            self, 
+            tiles: list[dict[str, Any]], 
+            mask_hash: str, 
+            channel_id_2_entry_id: dict, 
+            legend_entries: list[dict[str, Any]],
+            tile_size,
+            mask_image: Image.Image,
+            overlap: float,
+            model_version,
+            tiles_hash,
+            DPI,
+            MATRIX_COMPRESSION_DPI,
+            HATCHINGS_SCALES
+            ):
+        width = max(tile["x1"] for tile in tiles)
+        height = max(tile["y1"] for tile in tiles)
+
+        result_matrix = torch.zeros((len(channel_id_2_entry_id), height, width), device=settings.DEVICE, dtype=torch.float16)
+
+        for tile_index, tile in enumerate(tqdm(tiles, desc="Обработка плиток", unit="tile")):
+            tile_hash = self._image_hash(tile["image"])
+            mask_tile_hash = tile_hash + mask_hash
+            for channel_id, entry_id in channel_id_2_entry_id.items():
+                legend_entry = legend_entries[entry_id]
+                accumulated_matrix = torch.zeros((tile_size, tile_size), device=settings.DEVICE, dtype=torch.float16)
+                for symbol in legend_entry["legend_symbols"]:
+                    symbol_image = symbol["image"]
+                    for scale in HATCHINGS_SCALES:
+                        resized_symbol_image = resize_image(symbol_image, scale)
+                        resized_symbol_hash = self._image_hash(resized_symbol_image)
+
+                        tile_matrix = (
+                            self.hatch_finder
+                            .infer(tile["image"], mask_image, resized_symbol_image, drawing_key=mask_tile_hash, hatch_key=resized_symbol_hash, precision="bf16")
+                            .squeeze()
+                            .to(
+                                device=accumulated_matrix.device,
+                                dtype=accumulated_matrix.dtype,
+                            )
+                        )
+                        accumulated_matrix = torch.maximum(accumulated_matrix, tile_matrix)
+                self.insert_patch(result_matrix, accumulated_matrix, channel_id, tile["x0"], tile["y0"], overlap)
+
+        result_matrix = self.resize_probability_matrix(result_matrix, DPI, MATRIX_COMPRESSION_DPI)
+
+        return result_matrix
+
+    def _tiles_hash(self, tiles) -> str | None:
+        tiles_hash = joblib_hash([
+            (
+                tile["x0"], tile["y0"], tile["x1"], tile["y1"],
+                sha256(tile["image_base64"].encode("ascii")).digest(),
+            )
+            for tile in tiles
+        ])
+        return tiles_hash
+
     def _get_channel_id_2_entry_id_dict(self, legends: list[dict[str, Any]]):
         channel_id_2_entry_id = {}
         channel_id_current = 0
@@ -146,54 +196,6 @@ class HatchingDetector:
                 channel_id_current += 1
 
         return channel_id_2_entry_id
-
-    def infer_tile(
-            self, 
-            tile_hash: str,
-            mask_hash: str,
-            symbol_hash: str,
-            model_version: str,
-            tile_image,
-            mask_image,
-            symbol_image,):
-        matrix = self._infer_cached(
-            tile_hash,
-            mask_hash,
-            symbol_hash,
-            model_version,
-            self.hatch_finder.infer,
-            tile_image,
-            mask_image,
-            symbol_image,
-        )
-        return torch.from_numpy(matrix).to(settings.DEVICE)
-
-    @staticmethod
-    @memory.cache(
-        ignore=[
-            "infer_function",
-            "tile_image",
-            "mask_image",
-            "symbol_image",
-        ]
-    )
-    def _infer_cached(
-        tile_hash,
-        mask_hash,
-        symbol_hash,
-        model_version,
-        infer_function,
-        tile_image,
-        mask_image,
-        symbol_image,
-    ):
-        result = infer_function(
-            tile_image,
-            mask_image,
-            symbol_image,
-        ).squeeze()
-
-        return result.detach().cpu().to(torch.float16).numpy()
 
     def _create_inner_mask(
         self,

@@ -305,19 +305,6 @@ def _stair_id(name: str) -> str:
     return m.group(1) if m else ""
 
 
-def _is_first_floor(storey: str) -> bool:
-    """Является ли этаж «первым» (числовой индикатор значения «Этаж» = 1).
-
-    Плита перекрытия первого этажа — это перекрытие над подвалом (потолок
-    подземной части), поэтому её объём относится к подземной части здания
-    (в типовом ВОР — подраздел «Плиты перекрытия» подземной части).
-    """
-    for segment in re.split(r"[_\s]+", (storey or "").lower()):
-        if re.fullmatch(r"\d+", segment.strip()):
-            return int(segment) == 1
-    return False
-
-
 def _stair_parent_storeys(raw: List[dict]) -> Dict[str, Tuple[str, str]]:
     """Этажи родительских лестниц: ``{номер лестницы: (этаж, отметка)}``.
 
@@ -365,19 +352,12 @@ class ElementIndex:
             if isinstance(elevation, (float, int)):
                 levels_by_building.setdefault(raw_row.get('Здание_IFC_ID', ''), set()).add(elevation)
         stair_parents = _stair_parent_storeys(raw)
-        assemblies = set()
-        for row in raw:
-            match = re.fullmatch(r'(.+:\d+)\s+(?:Run|Landing)(?:\s+\d+)?', _text(row.get('Name')), re.I)
-            if match:
-                assemblies.add(match.group(1))
         for row in raw:
             if not isinstance(row, dict):
                 continue
             ifc_class = _text(row.get("IfcClass"))
             mge_name = _first_key(row, "MGE_Name")
             name = _text(row.get("Name"))
-            if ifc_class == 'IfcStair' and name in assemblies:
-                continue  # Parent storey was retained; quantities belong to its children.
             group_name = _text(row.get("ObjectType")) or re.sub(r":\d+$", "", name)
             storey = _text(row.get("Этаж"))
             elevation = _text(row.get("Отметка_этажа"))
@@ -465,6 +445,12 @@ class ElementIndex:
                 elif kind == 'wall':
                     geometry['thickness'] = classification_check['a_mm']
             if kind == "column" or kind == "beam":
+                prefix = 'Column' if kind == 'column' else 'Beam'
+                width = _num(row.get(f'QTO::Qto_{prefix}BaseQuantities::Width'))
+                depth = _num(row.get(f'QTO::Qto_{prefix}BaseQuantities::Depth'))
+                if width and depth:
+                    geometry.setdefault('section_w', min(width, depth))
+                    geometry.setdefault('section_h', max(width, depth))
                 section = _first_key(row, "MGE_Section")
                 area = _num(row.get("QTO::Qto_BeamBaseQuantities::CrossSectionArea"))
                 if section:
@@ -519,14 +505,6 @@ class ElementIndex:
                 component=_element_component(ifc_class, name + ' ' + mge_name, group_name)
                 if kind in ("stair", "precast") else "",
             ))
-
-        # Плита перекрытия первого этажа — перекрытие над подвалом (потолок
-        # подземной части): при наличии подземной части её объём относится к
-        # подразделу «Плиты перекрытия» подземной части (как в ВОР заказчика).
-        if any(el.part == "underground" for el in elements):
-            for el in elements:
-                if el.kind == "slab" and el.part == "above" and _is_first_floor(el.storey):
-                    el.part = "underground"
 
         logger.info("Индекс элементов IFC построен: элементов %d", len(elements))
         index = cls(elements)
@@ -653,14 +631,12 @@ class ElementIndex:
                 return f"{int(round(value))}"
             return None
         if param == "section":
-            label = element.geometry.get("section_label")
-            if label:
-                return label
             w = element.geometry.get("section_w")
             h = element.geometry.get("section_h")
             if w and h:
-                return f"{int(w)}х{int(h)}"
-            return None
+                a, b = sorted((w, h))
+                return f"{a:g}х{b:g}; периметр {2 * (a + b):g} мм"
+            return element.geometry.get("section_label")
         if param == "area":
             value = element.geometry.get("area")
             if value:

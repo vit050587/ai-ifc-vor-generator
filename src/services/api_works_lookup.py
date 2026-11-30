@@ -1076,7 +1076,7 @@ def build_final_works_from_api(
 
     # Корректировка объёмов по нормам расхода (koefs.xlsx)
     try:
-        df_works = _get_corrected_volume(df_works)
+        df_works = _get_corrected_volume(df_works, concrete_allowance=False)
     except Exception as exc:
         logger.error(f"Ошибка при корректировке объёма работ: {exc}")
 

@@ -437,6 +437,7 @@ def prepare(folder, *, project_name='', detail_provider=None, coefficient_provid
     data, metadata = _metadata(folder)
     period = _period(folder, data)
     source_rows = _rows(source, metadata)
+    _apply_mix_allowance(source_rows)
     if not any('code' in row for row in source_rows):
         raise ValueError('Сформированный перечень пока не содержит работ для сметной формы')
     details = (detail_provider or _details)(folder, source_rows, period)
@@ -482,8 +483,11 @@ def prepare(folder, *, project_name='', detail_provider=None, coefficient_provid
     raw = _find_session_dir(str(folder), 'IFC_исходные_параметры.json')
     if raw:
         from .vor_generation.elements import ElementIndex
-        from .vor_generation.stair_report import records as stair_records
-        result['stairs'] = stair_records(ElementIndex.from_raw_dump(raw))
+        from .vor_generation.stair_report import records as stair_records, element_records, completeness
+        index = ElementIndex.from_raw_dump(raw)
+        result['stairs'] = stair_records(index)
+        result['stair_elements'] = element_records(index)
+        result['stair_control'] = completeness(result['stairs'])
     from .estimate_formulas import round_costs
     round_costs(result)
     return result
@@ -559,6 +563,10 @@ def write_workbook(data, path):
         position+=1
         parent_row = i
         record['estimate_row'] = i
+        from .quantity_comments import annotate, quantity_note
+        annotate(sheet.cell(i,5), quantity_note(record),
+                 'Объём не определён; позиция не имеет подтверждённого количества.' if record['quantity_exact'] is None else None,
+                 warning=record['quantity_exact'] is None)
         if record['code'].startswith('1.'):
             for column,value in enumerate([position,record['code'],record['title'],record['unit'],record['quantity_exact']],1):
                 sheet.cell(i,column,value)
@@ -573,7 +581,10 @@ def write_workbook(data, path):
         for column,value in enumerate([position,record['code'],record['title'],record['unit'],record['quantity_exact']],1):
             sheet.cell(i,column,value)
         sheet.row_dimensions[i].height=max(42,14*(len(record['title'])//45+1))
-        _comment(sheet.cell(i,5),f"Количество уже приведено к единице расценки в исходном перечне, строка {record['source_row']}. Повторное умножение на объём и норму расхода не выполняется.")
+        annotate(sheet.cell(i,5),
+                 f"Количество уже приведено к единице расценки в исходном перечне, строка {record['source_row']}. Повторное умножение на объём и норму расхода не выполняется.",
+                 'Объём не определён; позиция не имеет подтверждённого количества.' if record['quantity_exact'] is None else None,
+                 warning=record['quantity_exact'] is None)
         i+=1
         _,comment_notes=_corrections(record.get('decisions',[]),record)
         for key in comment_notes:
@@ -601,6 +612,9 @@ def write_workbook(data, path):
         for resource_number,resource in enumerate(resources,1):
             for column,value in enumerate([f'{position}.{resource_number}',resource['code'],resource['title'],resource['unit'],resource['quantity_exact']],1):
                 sheet.cell(i,column,value)
+            annotate(sheet.cell(i,5), quantity_note(resource),
+                     'Количество ресурса не определено.' if resource['quantity_exact'] is None else None,
+                     warning=resource['quantity_exact'] is None)
             sheet.row_dimensions[i].height=max(42,14*(len(resource['title'])//45+1))
             _,resource_notes=_corrections(resource.get('decisions',[]),resource)
             resource_notes['materials'] = list(dict.fromkeys([
@@ -668,8 +682,10 @@ def write_workbook(data, path):
     from .estimate_formulas import apply, cache_results
     formula_cache = apply(book,data,layout)
     if 'stairs' in data:
-        from .vor_generation.stair_report import write as write_stairs
+        from .vor_generation.stair_report import write as write_stairs, write_elements
         write_stairs(book, data['stairs'])
+        if 'stair_elements' in data:
+            write_elements(book, data['stair_elements'])
     try:
         book.save(path)
     finally:
@@ -688,6 +704,7 @@ def _fingerprint(folder, project_name):
     paths.update(p/name for p in (folder,folder.parent) for name in names if (p/name).is_file())
     paths.update(Path(tsn_coeffs.TSN_DIR).glob('*.json'))
     paths.add(Path(__file__).parent / 'vor_generation' / 'stair_report.py')
+    paths.add(Path(__file__).with_name('quantity_comments.py'))
     from .vor_comparison import _find_session_dir
     raw = _find_session_dir(str(folder), 'IFC_исходные_параметры.json')
     if raw:
@@ -732,3 +749,30 @@ def build(folder, *, project_name='', detail_provider=None, coefficient_provider
         else:
             manifest.unlink(missing_ok=True)
         return result
+
+
+def _apply_mix_allowance(rows):
+    """Consumption allowance belongs to estimates; work lists retain design volume."""
+    import pandas as pd
+    from .works_cost import _get_corrected_volume
+    measured = [r for r in rows if 'code' in r]
+    if not any(r['code'].startswith('1.') and re.search(r'смесь бетон|^бетон', r['title'], re.I) for r in measured):
+        return
+    frame = pd.DataFrame([{'Шифр ТСН':r['code'], 'Наименование расценки/ресурса':r['title'],
+                           'Объём работ':r['quantity_exact'], '_norm_group':r['group_id'],
+                           'Источник объёма':r['work'].get('volume_source', '')} for r in measured])
+    corrected = _get_corrected_volume(frame)
+    for row, (_, value) in zip(measured, corrected.iterrows()):
+        if not row['code'].startswith('1.') or not re.search(r'смесь бетон|^бетон', row['title'], re.I):
+            continue
+        before, after = row['quantity_exact'], number(value['Объём работ'])
+        if before is None or after is None or before == float(after):
+            continue
+        row['quantity_exact'] = float(after)
+        row['work'] = dict(row['work'], volume_source=value['Источник объёма'])
+        if before:
+            ratio = after / number(before)
+            row['amounts'] = {key: money(number(amount) * ratio) if amount is not None else None
+                              for key, amount in row['amounts'].items()}
+            if row['source_total'] is not None:
+                row['source_total'] = money(number(row['source_total']) * ratio)

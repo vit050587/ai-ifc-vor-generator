@@ -2238,6 +2238,8 @@ def zero_step(ifc_file, output_folder=None, write_full_data=True, processing_typ
         logger.warning(f"Не удалось записать {ifc_constants_file}: {exc}")
 
     with pd.ExcelWriter(output_file, engine='openpyxl') as writer:
+        from .column_section import enrich_frame
+        df_smetchik = enrich_frame(df_smetchik)
         df_smetchik.to_excel(writer, sheet_name='Данные', index=False)
         df_summary.to_excel(writer, sheet_name='Сводка_по_типам', index=False)
 

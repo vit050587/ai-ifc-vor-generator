@@ -333,16 +333,6 @@ def _storey_type(row: Dict[str, Any]) -> str:
     return classify_storey_type(storey, elevation_value)
 
 
-def _is_first_floor(row: Dict[str, Any]) -> bool:
-    """Первый этаж (числовой индикатор значения «Этаж» = 1)."""
-    storey = _text(row.get("Этаж")) or _text(row.get("RUS_Level"))
-    for segment in re.split(r"[_\s]+", storey.lower()):
-        segment = segment.strip()
-        if re.fullmatch(r"\d+", segment):
-            return int(segment) == 1
-    return False
-
-
 def _part_and_block(row: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     """Часть здания и блок «подземная/надземная» (для автостоянки)."""
     if _PARKING_RE.search(_row_text(row)):
@@ -523,17 +513,6 @@ def _subsection_key(
     if kind == "thermoliner":
         # Термовкладыши относятся к плитам перекрытий соответствующей части.
         kind = "slab"
-
-    # Плита перекрытия первого этажа — перекрытие над подвалом (потолок
-    # подземной части). Как в типовом ВОР, при наличии подземной части она
-    # относится к подразделу плит подземной части.
-    if (
-        kind == "slab"
-        and part == "above"
-        and has_underground
-        and _is_first_floor(row)
-    ):
-        part = "underground"
 
     if part == "parking":
         if kind == "seam_foundation":

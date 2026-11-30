@@ -1081,6 +1081,8 @@ def _get_corrected_volume(df):
 
     for _, koef_row in koefs_filtered_by_material.iterrows():
         resource_name = koef_row[resource_col]
+        if re.search(r'смесь бетон|^бетон', str(resource_name), re.I):
+            continue
         matching_indices = df_copy[
             df_copy["Наименование расценки/ресурса"] == resource_name
         ].index

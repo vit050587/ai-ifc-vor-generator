@@ -745,6 +745,7 @@
         #checkModelGroupsCard .table-wrap { max-height: 70vh; overflow: auto; }
         #checkModelGroupsCard tr.cm-group { cursor: pointer; }
     </style>
+<link rel="stylesheet" href="{{ url_for('main.static', filename='final_report.css') }}">
 </head>
 <body>
     <div class="container">
@@ -759,6 +760,7 @@
 
         <!-- Вкладка Обработка -->
         <div class="tab-content active" id="processTab">
+            <div class="card" id="projectHeading" style="display:none"></div>
             <div class="card" id="step0">
                 <div class="step-title">
                     <span class="step-number" id="step0Number">1</span>
@@ -987,6 +989,7 @@
 
         <!-- Вкладка Проверка ЦИМ модели -->
         <div class="tab-content" id="checkmodelTab">
+            <div class="card" id="checkProjectHeading" style="display:none"></div>
             <div class="card">
                 <div class="step-title">
                     <span class="step-number">🧩</span>
@@ -2018,6 +2021,7 @@ async function startCheckModel() {
         const data = await response.json();
         if (generation !== checkModelPollGeneration) return;
         checkModelSessionId = data.sessionId;
+        showProjectHeading(checkModelSessionId, 'checkProjectHeading');
         document.getElementById('checkModelSessionId').textContent = checkModelSessionId;
         document.getElementById('checkModelStatusBox').style.display = 'block';
         document.getElementById('checkModelStatusBox').className = 'reference-status';
@@ -2057,7 +2061,7 @@ async function pollCheckModelSession(generation = checkModelPollGeneration) {
         document.getElementById('checkModelProgressBar').style.width = `${Math.max(0, Math.min(100, progress))}%`;
         document.getElementById('checkModelProgressText').textContent = status.progressMessage || `Обработка: ${progress}%`;
         if (status.status === 'error') { showCheckModelError(status.error || 'Неизвестная ошибка проверки'); return; }
-        if (status.status === 'completed') { await loadCheckModelResult(generation); return; }
+        if (status.status === 'completed') { showProjectHeading(checkModelSessionId, 'checkProjectHeading'); await loadCheckModelResult(generation); return; }
         document.getElementById('checkModelStatusText').textContent = 'В обработке';
         scheduleCheckModelPoll(generation);
     } catch (error) {
@@ -2212,6 +2216,31 @@ function renderCheckModelResult(data) {
             '<th title="Красным выделены параметры, не заполненные хотя бы у части элементов; наведите курсор на параметр для подробностей">Заполнено</th>' +
             '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>' + skippedNote;
     }
+    if (report.nonstandard_fields?.length) {
+        const statuses = {unknown:'Не установлен',ambiguous:'Неоднозначно',small_sample:'Мало данных',
+            inconsistent:'Неоднородные данные',probable:'Вероятно',by_name:'По имени поля',verified:'Подтверждено численно'};
+        const meanings = report.nonstandard_fields.map(item => {
+            const best = (item.candidates || [])[0];
+            const comparison = item.comparison || (best ? `${Number(best.matched)} из ${Number(item.numeric)}: ${best.meaning}` : 'Нет независимых данных');
+            const detail = [item.reason, ...(item.candidates || []).filter(c => c.matched).map(c =>
+                `${c.meaning}: ${c.matched} из ${c.checked}; единица поля: ${c.unit}. ` +
+                (c.examples || []).map(e => `GUID ${e.guid}: ${e.formula}; расчёт ${e.calculated}, значение ${e.normalized_value}, отклонение ${e.error_percent}%`).join(' '))].join('\n');
+            return `<tr><td title="${_cmEscape(item.field)}">${_cmEscape(item.field)}</td><td>${_cmEscape(item.ifc_class)}</td>` +
+                `<td title="${_cmEscape(detail)}">${_cmEscape(item.meaning)}</td>` +
+                `<td>${_cmEscape(statuses[item.status] || item.status)}</td><td>${_cmEscape(comparison)}</td></tr>`;
+        }).join('');
+        classesBox.innerHTML += '<details style="margin-top:12px"><summary>Смысл нестандартных полей</summary>' +
+            '<p>Гипотезы проверены по исходным полям того же элемента с допуском 1%, без bbox. Статус «По имени поля» означает, что смысл определён по названию; числовая проверка показана отдельно. Наведите на смысл поля для формул и примеров. Это не подтверждённая формула автора модели.</p>' +
+            '<div class="table-wrap"><table><thead><tr><th>Поле</th><th>IFC-класс</th>' +
+            '<th>Вероятный смысл</th><th>Статус</th><th>Числовая проверка</th></tr></thead><tbody>' + meanings + '</tbody></table></div></details>';
+    }
+    if (report.field_audit) {
+        const audit = report.field_audit;
+        classesBox.innerHTML += `<div style="margin-top:12px;padding:10px;background:#fffaf0;border:1px solid #ecc94b;border-radius:6px;">` +
+            `Поля ЦИМ: стандартных значений — ${Number(audit.standard || 0)}, альтернативных источников — ${Number(audit.alternative || 0)}, ` +
+            `противоречий — ${Number(audit.conflict || 0)}, без значения — ${Number(audit.missing || 0)}. ` +
+            `В Excel источники и причины выбора указаны в комментариях к ячейкам; поля вне справочника собраны на листе «Нестандартные поля».</div>`;
+    }
 }
 
 function showCheckModelError(message) {
@@ -2238,6 +2267,7 @@ function openCheckModelSession(sessionId) {
     stopCheckModelPolling();
     checkModelSelectedFile = null;
     checkModelSessionId = sessionId;
+    showProjectHeading(sessionId, 'checkProjectHeading');
     switchTab('checkmodel');
     document.getElementById('checkModelFileInfo').style.display = 'none';
     document.getElementById('checkModelResultsCard').style.display = 'none';
@@ -2871,6 +2901,7 @@ async function uploadFile() {
         }
         const data = await response.json();
         currentSessionId = data.sessionId;
+        showProjectHeading(currentSessionId, 'projectHeading');
         isNewRunMode = false;
         // Сбрасываем ссылки позиций от предыдущей сессии
         positionLinks = {};
@@ -2922,6 +2953,7 @@ function startStatusPolling(sessionId) {
 }
 
 async function onIfcProcessed(sessionId) {
+    showProjectHeading(sessionId, 'projectHeading');
     // Защита от повторного входа: наложенные тики поллинга или повторный
     // вызов (например, из restoreSession) не должны перерисовывать превью
     // заново — это приводило к «самопроизвольной» разгруппировке и спаму toast.
@@ -3291,7 +3323,9 @@ function cleanElementName(name) {
     return cleaned || name.trim();
 }
 
-function getIfcType(typeRu, name) {
+function getIfcType(typeRu, name, msskName = '') {
+    // A known MSSK column/pylon keeps its geometry rule even when exported as a wall.
+    if (/^(?:колонн|пилон)/i.test(msskName.trim())) return 'IfcColumn';
     const nameLower = (name || '').toLowerCase();
     const typeLower = (typeRu || '').toLowerCase();
     if (typeLower.includes('ifcproxy') || typeLower.includes('proxy')) return 'IfcProxyElement';
@@ -3301,8 +3335,8 @@ function getIfcType(typeRu, name) {
     if (typeLower.includes('ifcstairflight')) return 'IfcStairFlight';
     if (nameLower.includes('сва')) return 'IfcPile';
     if (nameLower.includes('плм') || nameLower.includes('лмн') || nameLower.includes('площадк')) return 'IfcSlab';
-    if (nameLower.includes('стен') || nameLower.includes('парапет')) return 'IfcWall';
     if (nameLower.includes('колонн') || nameLower.includes('пилон')) return 'IfcColumn';
+    if (nameLower.includes('стен') || nameLower.includes('парапет')) return 'IfcWall';
     if (nameLower.includes('балк') || nameLower.includes('ригел') || nameLower.includes('перемычк')) return 'IfcBeam';
     if (nameLower.includes('лестн') || nameLower.includes('марш')) return 'IfcStair';
     if (nameLower.includes('площадк')) return 'IfcSlab';
@@ -3909,11 +3943,11 @@ function groupRowsCommon(mode) {
             fieldIdx = data.headers.indexOf('Периметр, м');
             scale = 1000;
         }
-        if (fieldIdx === -1) return isPdfSource ? null : getVolume(rowIndex);
+        if (fieldIdx === -1) return null;
         const raw = data.rows[rowIndex]?.[fieldIdx];
-        if (isPdfSource && (raw == null || String(raw).trim() === '' || String(raw).trim() === '-')) return null;
+        if (raw == null || String(raw).trim() === '' || String(raw).trim() === '-') return null;
         const value = safeParseFloat(raw) * scale;
-        return isPdfSource && !Number.isFinite(Number(String(raw).replace(/\s/g, '').replace(',', '.'))) ? null : value;
+        return !Number.isFinite(Number(String(raw).replace(/\s/g, '').replace(',', '.'))) || value <= 0 ? null : value;
     };
 
     const getNameKey = (rowIndex) => {
@@ -3939,7 +3973,7 @@ function groupRowsCommon(mode) {
         const name = nameIdx !== -1 ? (data.rows[index]?.[nameIdx] || '') : '';
         const mssk = resolveMsskGroup(index);
 
-        rowData.push({ tr, index, part, typeRu, nameKey: getNameKey(index), ifcType: getIfcType(typeRu, name), mssk });
+        rowData.push({ tr, index, part, typeRu, nameKey: getNameKey(index), ifcType: getIfcType(typeRu, name, mssk.code ? mssk.name : ''), mssk });
     });
 
     body.innerHTML = '';
@@ -4300,9 +4334,9 @@ function groupRowsCommon(mode) {
             }
 
             // Не относим неизвестные размеры чертежа к самому малому диапазону.
-            const unknownRows = isPdfSource ? ifcRows.filter(rd =>
+            const unknownRows = ifcRows.filter(rd =>
                 getGeometryValue(rule, rd.index) === null ||
-                (rule.sub_ranges && getGeometryValue(rule.sub_ranges, rd.index) === null)) : [];
+                (rule.sub_ranges && getGeometryValue(rule.sub_ranges, rd.index) === null));
             if (unknownRows.length) addGeoGroup(currentParent, unknownRows, geoLevel, padding, 'Геометрия не указана');
             const unknownIndices = new Set(unknownRows.map(rd => rd.index));
             const mainGroups = rule.ranges.map(r => ({
@@ -6157,6 +6191,56 @@ function toggleAxes() {
     viewer3d.axesHelper.visible = !viewer3d.axesHelper.visible;
 }
 
+async function refreshHistoryAddresses(sessions, container) {
+    const firstCard = container.firstElementChild;
+    for (const session of sessions) {
+        if (!container.isConnected || container.firstElementChild !== firstCard) return;
+        if (session.sourceType !== 'ifc' || session.projectAddressVersion >= 2 ||
+            ['ifc_processing', 'check_model_processing'].includes(session.status)) continue;
+        const heading = container.querySelector(`[data-project-session="${session.sessionId}"]`);
+        if (!heading) return;
+        try {
+            const response = await fetch(`${API_BASE}/session/${session.sessionId}`);
+            if (response.ok) heading.innerHTML = projectHeading(await response.json());
+        } catch (error) { console.error('History address:', error); }
+    }
+}
+
+function projectHeading(session) {
+    return `<h3 style="overflow-wrap:anywhere">${_cmEscape(session.title)}</h3>${session.projectAddress ? `<p>${_cmEscape(session.projectAddress)}</p>` : ''}<button class="btn btn-sm btn-secondary" onclick="renameProject('${session.sessionId}')">Изменить название</button>`;
+}
+
+async function showProjectHeading(sessionId, elementId) {
+    try {
+        const response = await fetch(`${API_BASE}/session/${sessionId}`);
+        if (!response.ok) return;
+        const session = await response.json();
+        if (sessionId !== (elementId === 'projectHeading' ? currentSessionId : checkModelSessionId)) return;
+        const element = document.getElementById(elementId);
+        element.innerHTML = projectHeading(session);
+        element.style.display = 'block';
+    } catch (error) { console.error('Project heading:', error); }
+}
+
+async function renameProject(sessionId) {
+    try {
+        const response = await fetch(`${API_BASE}/session/${sessionId}`);
+        if (!response.ok) throw new Error(await parseApiError(response, 'Не удалось загрузить проект'));
+        const session = await response.json();
+        const title = prompt('Название проекта (до 200 символов)', session.title);
+        if (title === null) return;
+        if (!title.trim() || title.trim().length > 200) throw new Error('Название должно содержать от 1 до 200 символов');
+        const saved = await fetch(`${API_BASE}/session/${sessionId}`, {
+            method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({title:title.trim()})
+        });
+        if (!saved.ok) throw new Error(await parseApiError(saved, 'Не удалось сохранить название'));
+        if (currentSessionId === sessionId) await showProjectHeading(sessionId, 'projectHeading');
+        if (checkModelSessionId === sessionId) await showProjectHeading(sessionId, 'checkProjectHeading');
+        await loadHistory();
+        showToast('Название сохранено', 'success');
+    } catch (error) { showToast(error.message, 'error'); }
+}
+
 // ========== История ==========
 async function loadHistory() {
     const container = document.getElementById('sessionsList');
@@ -6184,8 +6268,9 @@ async function loadHistory() {
                 : isArchivedWorkflow
                     ? ((s.files||[]).length ? `<button class="btn btn-sm btn-primary" onclick="downloadAllFiles('${s.sessionId}')">Скачать результаты</button>` : '<span class="progress-text">Архивная сессия</span>')
                     : `<button class="btn btn-sm btn-primary" onclick="restoreSession('${s.sessionId}')">Восстановить</button>`;
-            return `<div class="session-item"><div class="top"><span class="id">${s.sessionId.substring(0,8)}…</span><span class="status ${cls}">${txt}</span></div><div class="info"><span>📅 ${new Date(s.createdAt).toLocaleString('ru-RU')}</span>${s.ifcFileName?` · 📄 ${s.ifcFileName}`:''}${s.buildingHeight?` · 📏 ${s.buildingHeight}м`:''}${(s.files||[]).length?` · 📦 ${s.files.length} файлов`:''} · ${ptIcon} ${ptLabel}${isComparison?' · ⚖️ Сравнение':isReference?' · 🧪 Справочник':isCheckModel?' · 🧩 Проверка ЦИМ':''}</div><div class="actions">${primaryAction}${!isArchivedWorkflow&&(s.files||[]).length?`<button class="btn btn-sm btn-success" onclick="downloadAllFiles('${s.sessionId}')">Скачать всё</button>`:''}<button class="btn btn-sm btn-danger" onclick="deleteSession('${s.sessionId}')">Удалить</button></div></div>`;
+            return `<div class="session-item"><div data-project-session="${s.sessionId}">${projectHeading(s)}</div><div class="top"><span class="id">${s.sessionId.substring(0,8)}…</span><span class="status ${cls}">${txt}</span></div><div class="info"><span>📅 ${new Date(s.createdAt).toLocaleString('ru-RU')}</span>${s.ifcFileName?` · 📄 ${_cmEscape(s.ifcFileName)}`:''}${s.buildingHeight?` · 📏 ${s.buildingHeight}м`:''}${(s.files||[]).length?` · 📦 ${s.files.length} файлов`:''} · ${ptIcon} ${ptLabel}${isComparison?' · ⚖️ Сравнение':isReference?' · 🧪 Справочник':isCheckModel?' · 🧩 Проверка ЦИМ':''}</div><div class="actions">${primaryAction}${!isArchivedWorkflow&&(s.files||[]).length?`<button class="btn btn-sm btn-success" onclick="downloadAllFiles('${s.sessionId}')">Скачать всё</button>`:''}<button class="btn btn-sm btn-danger" onclick="deleteSession('${s.sessionId}')">Удалить</button></div></div>`;
         }).join('');
+        refreshHistoryAddresses(data.sessions, container);
     } catch (e) { container.innerHTML = `<p style="color:#fc8181;">Ошибка: ${e.message}</p>`; }
 }
 
@@ -6675,12 +6760,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const card=$('resultsCard'); if(!card || $('vorCmpBtnBox')) return;
     const box=document.createElement('div'); box.id='vorCmpBtnBox'; box.style.cssText='margin:0 0 16px';
     box.innerHTML='<button class="btn btn-primary" id="vorCmpBtn">⚖️ Сравнить с ВОР исполнителя</button> <span id="vorCmpMsg" style="color:#718096;font-size:13px;margin-left:8px">сформированный перечень ↔ ВОР исполнителя: где совпадает, кто прав и почему</span>'
-      +'<div style="margin-top:8px"><button class="btn btn-primary" id="typVorBtn">📋 Разложить в типовую ВОР и сравнить</button> <span id="typVorMsg" style="color:#718096;font-size:13px;margin-left:8px">оба типовых ВОР по модели IFC и документам, с общей сверкой</span></div>'
+      +'<div style="margin-top:8px"><button class="btn btn-primary" id="typVorBtn">📋 Разложить в типовую ВОР и сравнить</button> <button class="btn btn-primary" id="finalReportBtn" type="button">Итоговый отчёт</button> <span id="typVorMsg" style="color:#718096;font-size:13px;margin-left:8px">оба типовых ВОР по модели IFC и документам, с общей сверкой</span></div>'
       +'<div style="margin-top:8px"><button class="btn btn-primary" id="estimateBtn">📄 Смета по сформированному перечню</button> <span id="estimateMsg" style="color:#718096;font-size:13px;margin-left:8px">отдельный Excel в сметной форме; обоснования коэффициентов — в комментариях</span></div>'
       +'<div style="margin-top:8px"><button class="btn btn-primary" id="estimateCompareBtn">⚖️ Сравнить смету заказчика с нашей ЛСР</button><input type="file" id="estimateCompareFile" accept=".pdf,.xlsx,.json" hidden> <span id="estimateCompareMsg" style="color:#718096;font-size:13px;margin-left:8px">смета PDF, XLSX или расчётный JSON; объёмы, стоимость и начисления</span></div>';
     const title=card.querySelector('.step-title'); (title||card.firstChild).after(box);
     $('vorCmpBtn').onclick=showCompare;
     $('typVorBtn').onclick=showTypical;
+    $('finalReportBtn').onclick=()=>window.openFinalReport(currentSessionId, API_BASE);
     $('estimateBtn').onclick=showEstimate;
     $('estimateCompareBtn').onclick=()=>$('estimateCompareFile').click();
     $('estimateCompareFile').onchange=compareEstimate;
@@ -6964,5 +7050,6 @@ document.addEventListener('DOMContentLoaded', () => {
 })();
 </script>
 
+<script src="{{ url_for('main.static', filename='final_report.js') }}"></script>
 </body>
 </html>

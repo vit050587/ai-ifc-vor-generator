@@ -11,6 +11,8 @@ def _copy_source(book, path, title, source_sheet=template.DEFAULT_SHEET):
     from ..comparison_layout import copy_cell_style
     source_book = load_workbook(path)
     try:
+        if source_sheet not in source_book.sheetnames:
+            return
         source = source_book[source_sheet]
         target = book.create_sheet(title)
         for row in source:
@@ -34,7 +36,7 @@ def _copy_source(book, path, title, source_sheet=template.DEFAULT_SHEET):
         source_book.close()
 
 
-def _compare_sources(generated, customer, output_path, llm):
+def _compare_sources(generated, customer, output_path, llm, section_context=None):
     from ..comparison_typical import compare_workbooks
     from ..comparison_layout import typical_views
     from ..comparison_ai_reason import add_ai_reasons
@@ -49,8 +51,12 @@ def _compare_sources(generated, customer, output_path, llm):
     display_rows = [row for row in typical['rows'] if not row.get('sourceOnly') and not row.get('coveredByAggregate')]
     summary = reconcile.explain(display_rows)
     try:
+        from .section_reports import write as write_sections
+        section_summary = write_sections(book, include_ai='aiReasonVersion' in typical, **(section_context or {}))
         _copy_source(book, generated, 'Сформированная ВОР')
         _copy_source(book, customer, 'ВОР заказчика')
+        from .stair_report import ELEMENTS_TITLE
+        _copy_source(book, generated, ELEMENTS_TITLE, source_sheet=ELEMENTS_TITLE)
         from .stair_report import read_records, write_comparison
         stair_generated = read_records(generated)
         stair_customer = read_records(customer)
@@ -60,7 +66,7 @@ def _compare_sources(generated, customer, output_path, llm):
     finally:
         book.close()
     rows = [row for row in typical['rows'] if not row.get('isSeparator')]
-    return {'file':str(output_path), 'comparisonApproach':'original_workbooks',
+    return {'file':str(output_path), 'comparisonApproach':'original_workbooks', 'sectionComparison':section_summary,
             'aiReasonSummary':typical.get('aiReasonSummary', {}),
             'template_rows':len(rows), 'verdicts':dict(summary['counts']),
             'filled_ours':sum(row.get('generatedQuantity') is not None for row in rows),
@@ -116,7 +122,9 @@ def _build(run_dir, output_path=None, template_path=None, session=None, llm=None
         generated_stats = builder.build_vor(str(raw), docs, str(generated), template_path=template_path,
             ifc_name=session.get('original_filename') or 'Модель IFC', prepared_index=index,
             prepared_template=prepared_template, shared_rebar_scopes=shared)
-    result = _compare_sources(generated, customer, output_path or root / OUTPUT_FILENAME, llm)
+    result = _compare_sources(generated, customer, output_path or root / OUTPUT_FILENAME, llm,
+        section_context=dict(index=index, docs=docs, template_path=template_path, prepared_template=prepared_template,
+                             vor_path=str(vor_path), ifc_name=session.get('original_filename') or 'Модель IFC'))
     result.update(source_files=[{'kind':'generated','file':str(generated)},
                                 {'kind':'customer','file':str(customer)}],
                   generated=generated_stats, customer=customer_stats, formation='ifc_documents',

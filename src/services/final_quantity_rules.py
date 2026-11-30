@@ -22,6 +22,8 @@ def allocations(groups, run_dir, raw_rows=None, *, return_pending=False):
     rows, output = [], []
     for number, group in enumerate(groups):
         name, kind, part = group
+        if kind and kind.startswith('precast'):
+            continue
         index = number * 2
         rows.extend([
             template.TemplateRow(index=index, kind='block', number=name, element_kind=kind, part=part),
@@ -56,6 +58,11 @@ def group_scope(element, name, part):
     actual = element.get('name') or name
     name = actual + (' ' + name if actual != name else '')
     kind = _element_kind(cls, '', name, element.get('predefined_type') or '')
+    from .construction_method import construction_method
+    if construction_method(element) == 'precast':
+        if not kind or not kind.startswith('precast'):
+            kind = 'precast' if kind == 'stair' else 'precast_' + (kind or 'unknown')
+        return name, kind, mapping.detect_part(part)
     return name, element.get('source_kind') or kind or mapping.detect_kind(name), mapping.detect_part(part)
 
 
@@ -101,6 +108,9 @@ def apply_legacy_rebar(groups, run_dir, raw_rows=None):
     scopes = [group_scope(g.get('el') or {}, g.get('element') or '', g.get('part') or '') for g in groups]
     for group, amount in zip(groups, allocations(scopes, run_dir, raw_rows)):
         rows = group['rows']
+        if str(group_scope(group.get('el') or {}, '', '')[1] or '').startswith('precast'):
+            rows[:] = [r for r in rows if not is_rebar(r)]
+            continue
         rows[:] = [r for r in rows if not (is_rebar(r) and r.get('is_resource'))]
         installation = [r for r in rows if is_rebar(r) and not r.get('is_resource')]
         categories = amount['categories']
@@ -138,6 +148,9 @@ def apply_api_rebar(entries, run_dir, raw_rows=None):
                          (e.get('element') or {}).get('name') or '', e.get('part') or '') for e in entries]
     for entry, amount in zip(entries, allocations(scopes, run_dir, raw_rows)):
         works = entry.get('selected_works') or []
+        if str(group_scope(entry.get('element') or {}, '', '')[1] or '').startswith('precast'):
+            entry['selected_works'] = [w for w in works if not is_rebar(w)]
+            continue
         prior = {(w.get('pressmark'), w.get('title')): w for w in works if w.get('is_resource')}
         works[:] = [w for w in works if not (is_rebar(w) and (w.get('is_resource') or str(w.get('pressmark') or '').startswith('1.')))]
         installation = [w for w in works if is_rebar(w)]
@@ -348,6 +361,8 @@ def ensure_source_scopes(entries, raw_rows):
     sections = catalog().sections
     for row in pending:
         kind, part, _ = source_scope(row)
+        if kind.startswith('precast'):
+            continue
         if not part and kind in ('foundation_slab', 'crane_foundation', 'equipment_foundation'):
             part = 'underground'
         elif not part and kind == 'parapet':
@@ -386,6 +401,6 @@ def api_concrete_resources(entries):
                     'quantity': dict(entry.get('group_quantity') or concrete.get('quantity') or {}),
                     'salary': 0, 'cur_salary': 0, 'operation_of_machines': 0, 'cur_operation_of_machines': 0,
                     'cost_of_material_resources': price.get('price_base'), 'cur_cost_of_material_resources': price.get('price'),
-                    'reason': 'Смесь по классу бетона; расход по koefs.xlsx от объёма бетонирования'}
+                    'reason': 'Смесь по классу бетона; объём равен объёму бетонирования'}
         works.insert(works.index(concrete) + 1, resource)
         entry['selected_works'] = works

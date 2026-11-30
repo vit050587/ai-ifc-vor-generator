@@ -28,6 +28,9 @@ class SessionFile(CamelModel):
 
 
 class SessionFull(CamelModel):
+    title: str = ""
+    project_address: Optional[str] = None
+    project_address_version: int = 0
     session_id: str
     created_at: str
     status: str

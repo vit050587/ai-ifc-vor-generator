@@ -70,7 +70,7 @@ def safe_float(value, default=0.0):
     return default
 
 
-def _get_corrected_volume(df):
+def _get_corrected_volume(df, *, concrete_allowance=True):
     koefs = pd.read_excel(KOEFS_FILE)
     df_copy = df.copy()
 
@@ -102,6 +102,8 @@ def _get_corrected_volume(df):
     for position, (index, row) in enumerate(df_copy.iterrows()):
         key = (str(row.get("Шифр ТСН") or "").strip(), str(row.get("Наименование расценки/ресурса") or "").strip())
         group = row.get("_norm_group", 0)
+        if not concrete_allowance and re.search(r"смесь бетон|^бетон", key[1], re.I):
+            continue
         factors = set()
         for (parent, resource, name), values in norms.items():
             if resource == key[0] and name == key[1] and (not resource_code_col or parent in groups[group]):

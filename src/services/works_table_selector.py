@@ -278,6 +278,11 @@ def _element_from_row(row: dict, raw_by_gid: Dict[str, dict]) -> dict:
         if ck:
             construction_method = _clean(merged.get(ck))
 
+    from .construction_method import construction_method as detect_method
+    method = detect_method(merged)
+    if method != 'unknown':
+        construction_method = method
+
     # Этаж / часть здания
     storey = _clean(merged.get("Этаж"))
     storey_type = _clean(merged.get("Тип_этажа"))
@@ -393,7 +398,7 @@ def _detect_technology_collection(el: dict, candidates: List[str]) -> Optional[s
         return pick(8)
     if "precast" in cm:
         return pick(7)
-    if "insitu" in cm:
+    if "insitu" in cm or "monolithic" in cm:
         return pick(6)
     if "сборн" in mat:
         return pick(7)

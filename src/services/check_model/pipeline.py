@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -160,6 +161,7 @@ def _write_xlsx(
     path: Path,
     rows: List[Dict[str, Any]],
     columns: List[str],
+    *, audits=(), raw_rows=(), requirements=None, meanings=(),
 ) -> None:
     full_rows = [{column: row.get(column, "") for column in columns} for row in rows]
     frame = pd.DataFrame(full_rows, columns=columns)
@@ -167,6 +169,9 @@ def _write_xlsx(
         frame = frame.fillna("")
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         frame.to_excel(writer, sheet_name="Проверка_ЦИМ", index=False)
+        if requirements is not None:
+            from .field_audit import write
+            write(writer.book, audits, raw_rows, requirements, meanings)
 
 
 def _count_filled(
@@ -221,7 +226,9 @@ def run_check_model(
                 logger.debug("Ошибка callback прогресса", exc_info=True)
 
     report_progress(45, "Чтение параметров элементов IFC...")
-    raw_rows = _read_raw_dump(session_path)
+    from .field_meaning import is_bbox
+    raw_rows = [{key: value for key, value in row.items() if not is_bbox(key)}
+                for row in _read_raw_dump(session_path)]
 
     requirements = load_requirements()
     grouped = group_by_ifc_class(requirements)
@@ -277,6 +284,7 @@ def run_check_model(
     total_groups = max(1, len(groups))
     mappings: Dict[str, MappingResult] = {}
     values_by_code: Dict[str, List[Dict[str, Any]]] = {}
+    audits_by_code = {}
     llm_disabled = llm_client is None
     llm_errors: Dict[str, str] = {}
 
@@ -304,10 +312,18 @@ def run_check_model(
                     )
 
         mappings[code] = mapping_result
-        values_by_code[code] = [
-            apply_mapping(requirement, mapping_result.mapping, row)
-            for row in rows
-        ]
+        from .field_audit import explain
+        from .mapping import deterministic_mapping
+        baseline = deterministic_mapping(requirement, mapping_result.candidates)
+        values_by_code[code], audits_by_code[code] = [], []
+        for row in rows:
+            traces = {}
+            values_by_code[code].append(apply_mapping(requirement, mapping_result.mapping, row, traces=traces))
+            for name, trace in traces.items():
+                trace['selection'] = ('Сопоставление предложено моделью; соответствие смыслу параметра требует проверки.'
+                                      if mapping_result.llm_used and mapping_result.mapping.get(name) != baseline.get(name)
+                                      else 'Источник выбран правилом сопоставления: порядок шаблонов имени, затем приоритет типа исходной колонки.')
+            audits_by_code[code].append({'guid': row.get('GlobalId', ''), 'fields': explain(requirement, row, traces)})
 
     # 3. Формируем итоговые строки.
     report_progress(86, "Формирование результата проверки...")
@@ -400,7 +416,12 @@ def run_check_model(
     report_path = session_path / CHECK_MODEL_REPORT_JSON
 
     _write_json(result_json_path, result_rows)
-    _write_xlsx(result_xlsx_path, result_rows, ordered_columns)
+    audits = [audit for code in sorted(groups) for audit in audits_by_code[code]]
+    from .field_meaning import analyse
+    expected = {name for requirement in requirements.values() for name in requirement.attribute_names}
+    meanings = analyse(raw_rows, expected)
+    _write_xlsx(result_xlsx_path, result_rows, ordered_columns, audits=audits,
+                raw_rows=raw_rows, requirements=requirements, meanings=meanings)
 
     mapping_payload: Dict[str, Any] = {}
     for code, mapping_result in sorted(mappings.items()):
@@ -413,6 +434,7 @@ def run_check_model(
             "from_cache": mapping_result.from_cache,
             "llm_error": mapping_result.llm_error,
             "mapping": mapping_to_json(mapping_result.mapping),
+            "elements": audits_by_code[code],
         }
     _write_json(mapping_path, mapping_payload)
 
@@ -447,6 +469,8 @@ def run_check_model(
         "elements_skipped": len(raw_rows) - len(result_rows),
         "skipped_classes": dict(sorted(skipped_classes.items())),
         "required_attributes": len(required_names),
+        "nonstandard_fields": meanings,
+        "field_audit": dict(Counter(item['status'] for audit in audits for item in audit['fields'].values())),
         "required_values": required_values,
         "filled_values": filled_values,
         "empty_values": required_values - filled_values,

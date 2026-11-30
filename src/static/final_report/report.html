@@ -1,0 +1,13 @@
+<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Итоговый отчёт — сравнение ВОР</title><link rel="stylesheet" href="report.css"></head><body>
+<header><div><h1>Сравнение ВОР: проектировщик (ПД) ↔ экспертиза (ЦИМ, ПД)</h1><small>Итоговый отчёт · объёмы и решения экспертизы</small></div><div class="actions"><button type="button" data-export>Скачать Excel</button><button type="button" data-close aria-label="Закрыть итоговый отчёт">Закрыть</button></div></header>
+<main><section>
+<div class="tolbar"><b>Допуски по типам ресурсов:</b><span id="tol" style="display:contents"></span></div>
+<div class="kpis" id="kpis"></div>
+<div class="bar"><label><input type="checkbox" id="onlyBad"> только отклонения по составу и объёму</label><label><input type="checkbox" id="hideEmpty" checked> скрыть строки без данных</label><input type="search" id="q" placeholder="Поиск по позиции"></div>
+<label class="slider">Прокрутка таблицы<input type="range" data-horizontal-scroll min="0" max="100" step="0.1" value="0" aria-label="Горизонтальная прокрутка таблицы"></label>
+<div class="wrap"><table><colgroup><col style="width:5%"><col style="width:3%"><col style="width:16%"><col style="width:3%"><col style="width:3%"><col style="width:6%"><col style="width:6%"><col style="width:5%"><col style="width:4%"><col style="width:8%"><col style="width:11%"><col style="width:7%"><col style="width:7%"><col style="width:8%"><col style="width:8%"></colgroup><thead><tr><th scope="col">Раздел / корпус</th><th scope="col">№ п/п</th><th scope="col">Позиция типового ВОР</th><th scope="col">Ед. заказчика</th><th scope="col">Ед. эксп.</th><th scope="col">Объём заказчика</th><th scope="col">Объём экспертизы</th><th scope="col">Δ абс.</th><th scope="col">Δ, %</th><th scope="col">Статус</th><th scope="col">Причина отклонения</th><th scope="col">Причина ошибки</th><th scope="col">Решение экспертизы</th><th scope="col">Обоснование объёма<br>заказчик (ВОР)</th><th scope="col">Обоснование объёма<br>экспертиза (ЦИМ, ПД)</th></tr></thead><tbody id="tb"></tbody></table></div>
+<p class="hint" id="message" role="status">Разность = экспертиза − заказчик. Нажмите на работу, чтобы открыть источники, расчёты и решение.</p>
+</section></main>
+<div id="tip"></div>
+<aside id="aside"><button class="x" data-close-card aria-label="Закрыть карточку работы">×</button><div id="card"></div></aside>
+<script src="final_report.js"></script></body></html>

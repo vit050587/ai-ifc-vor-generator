@@ -479,7 +479,7 @@ def prepare_report(report, models=None):
         allocations=[p.get('quantityCalculation',{}).get('allocation') for p in display_gp if isinstance(p.get('quantityCalculation'),dict) and p['quantityCalculation'].get('allocation')]
         if allocations:comments.append('Часть исходной группы выделена по GUID и привязке элементов к этажам. Объём распределён по исходным измерителям элементов; суммы частей равны объёму исходного ВОР.')
         if any(a.get('role') == 'basement_cover' and a.get('basis') == 'storey_name' for a in allocations):
-            comments.append('Плиты первого этажа отнесены к перекрытию подвала по привязке IFC; проектные отметки требуют проверки.')
+            comments.append('Плиты подземных этажей отнесены к подземной части по привязке IFC; проектные отметки требуют проверки.')
         if any(p.get('_cs_operation_family') for p in display_gp):
             comments.append('Альтернативные расценки ЦС на одну операцию. Общий объём учитывается один раз; применимость конкретной расценки этим сравнением не определяется.')
             if all(p.get('_cs_operation_primary') is False for p in display_gp):

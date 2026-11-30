@@ -1556,6 +1556,10 @@ def _select_works_for_element(
     building_height, llm_client, group_count,
     group_quantity, group_formwork_area, group_joint_length_m,
 ):
+    from .construction_method import construction_method, is_monolithic_work
+    from .api_works_lookup import _is_precast_group
+    precast = (_is_precast_group(element_payload) or _is_precast_group(element_payload.get('element') or {})
+               or construction_method(element_payload.get('element') or {}) == 'precast')
     tables_with_works = []
     for tbl_meta in element_payload.get("works", []) or []:
         code = str(tbl_meta.get("code") or "").strip()
@@ -1567,6 +1571,8 @@ def _select_works_for_element(
             "role": tbl_meta.get("role") or "additional",
         }
         all_works = list((works_by_table.get(code, {}) or {}).get("works", []) or [])
+        if precast:
+            all_works = [w for w in all_works if not is_monolithic_work(w.get('title'), w.get('pressmark'))]
         if not all_works:
             continue
 
@@ -2441,7 +2447,7 @@ def build_final_works_xlsx(result_elements, xlsx_path):
             })
     if flat_records:
         try:
-            df_corrected = _get_corrected_volume(pd.DataFrame(flat_records))
+            df_corrected = _get_corrected_volume(pd.DataFrame(flat_records), concrete_allowance=False)
             corrected_volumes = [
                 ("" if v is None or (isinstance(v, float) and v != v)
                  else str(v))

@@ -13,6 +13,7 @@ from werkzeug.utils import secure_filename
 from src.core.logger import setup_logger
 from src.services.zero_step import zero_step, IFC_CONSTANTS_FILENAME
 from src.services.pdf_processor import process_pdf
+from src.services.ifc_project import ADDRESS_VERSION, extract_address, session_title
 from src.services.serializer import _make_glb_file
 from src.services.group_excel import process_ifc_excel_ar, process_ifc_excel_mssk
 
@@ -192,6 +193,37 @@ class SessionManager:
             self._decorate_files(s)
             return s
     
+    def rename(self, session_id: str, title: str):
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
+            raise ValueError("Название должно содержать от 1 до 200 символов")
+        with self._state_lock:
+            if session_id not in self._sessions:
+                raise KeyError("Сессия не найдена")
+            self._update(session_id, title=title.strip())
+            return self.get(session_id)
+
+    def _set_project_address(self, session_id, model):
+        try:
+            self._update(session_id, project_address=extract_address(model), project_address_version=ADDRESS_VERSION)
+        except Exception:
+            logger.warning("Не удалось извлечь адрес IFC для %s", session_id, exc_info=True)
+
+    def ensure_project_address(self, session_id):
+        session = self.get(session_id)
+        if not session or session.get('source_type') != 'ifc':
+            return
+        if session.get('project_address_version') == ADDRESS_VERSION:
+            return
+        if session.get('status') in ('ifc_processing', 'check_model_processing'):
+            return
+        path = self._get_ifc_path(session_id)
+        if path:
+            try:
+                import ifcopenshell
+                self._set_project_address(session_id, ifcopenshell.open(path))
+            except Exception:
+                logger.warning("Не удалось прочитать адрес старой сессии %s", session_id, exc_info=True)
+
     def list_sessions(self) -> List[Dict[str, Any]]:
         with self._state_lock:
             items = [dict(s) for s in self._sessions.values() if not s.get("parent_session_id")]
@@ -233,6 +265,9 @@ class SessionManager:
     
     def _decorate_files(self, session: Dict[str, Any]) -> None:
         sid = session.get("session_id")
+        if session.get("project_address_version", 0) < ADDRESS_VERSION:
+            session["project_address"] = None
+        session["title"] = session_title(session)
         
         current_run_id = session.get("current_run_id")
         if current_run_id:
@@ -449,6 +484,7 @@ class SessionManager:
             # экономит повторные открытия (несколько секунд каждое).
             import ifcopenshell
             ifc_model = ifcopenshell.open(ifc_path)
+            self._set_project_address(session_id, ifc_model)
 
             # Сохраняем в корень сессии XLSX/JSON со всеми элементами IFC и их
             # параметрами в исходном виде (без нормализации).
@@ -713,6 +749,7 @@ class SessionManager:
 
             import ifcopenshell
             ifc_model = ifcopenshell.open(ifc_path)
+            self._set_project_address(session_id, ifc_model)
 
             self._update_progress(
                 session_id, 10,

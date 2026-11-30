@@ -48,6 +48,7 @@ def hydrate_index(index, raw_path, ifc_path=None):
     indexed = {element.guid for element in index.elements if element.guid}
     removable = {guid for guid, children in containers.items() if children.issubset(indexed)}
     if removable:
+        index.excluded_stair_containers = [dict(guid=guid, children=sorted(containers[guid])) for guid in sorted(removable)]
         index.elements[:] = [element for element in index.elements if element.guid not in removable]
         index._names_cache.clear()
         logger.info('Excluded geometry-free stair containers with indexed children: %d', len(removable))

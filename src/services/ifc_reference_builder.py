@@ -913,6 +913,8 @@ def extract_elements_from_ifc(ifc_path: str, output_folder: str, processing_type
     # Этот файл нужен как промежуточный для process_ifc_excel на этапе B.
     xlsx_path = os.path.join(output_folder, 'ifc_raw_elements.xlsx')
     with pd.ExcelWriter(xlsx_path, engine='openpyxl') as writer:
+        from .column_section import enrich_frame
+        df_smetchik = enrich_frame(df_smetchik)
         df_smetchik.to_excel(writer, sheet_name='Данные', index=False)
     logger.info(f"Сохранён {xlsx_path} (лист 'Данные', {len(df_smetchik.columns)} колонок)")
 

@@ -130,7 +130,7 @@ def split_slab_roles(models):
             for member in members:
                 match=re.search(r'(?<!\d)(-?\d+)\s*[-_ ]*(?:го|й|ый)?\s*[-_ ]*этаж',member['storey'].lower())
                 if is_slab:
-                    role='basement_cover' if match and int(match.group(1))<=1 else 'upper_slabs' if match or re.search(r'крыш|кров', member['storey'], re.I) else 'unresolved'
+                    role='basement_cover' if match and int(match.group(1))<0 else 'upper_slabs' if match or re.search(r'крыш|кров', member['storey'], re.I) else 'unresolved'
                 else:
                     role='under' if (match and int(match.group(1))<0) or re.search(r'подвал|подзем', member['storey'], re.I) else 'above' if match or re.search(r'надзем', member['storey'], re.I) else 'unresolved'
                 buckets.setdefault(role,[]).append(member)

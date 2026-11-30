@@ -281,7 +281,7 @@ def with_kind(rows, kind):
 
 def render_template(output_rows: List[OutputRow], path: str = None,
                     sheet_name: str = DEFAULT_SHEET, output_path: str = None, stair_rows=None,
-                    stair_control=None) -> str:
+                    stair_control=None, stair_elements=None) -> str:
     """Записывает заполненный ВОР в копию шаблона.
 
     Структура листа (заголовки, порядок разделов, форматирование) сохраняется:
@@ -318,6 +318,7 @@ def render_template(output_rows: List[OutputRow], path: str = None,
     if max_row >= FIRST_DATA_ROW:
         ws.delete_rows(FIRST_DATA_ROW, max_row - FIRST_DATA_ROW + 1)
 
+    output_rows = compact_resources(output_rows, parse_template(path, sheet_name))
     model_links = []
     for offset, row in enumerate(output_rows):
         target = FIRST_DATA_ROW + offset
@@ -346,7 +347,7 @@ def render_template(output_rows: List[OutputRow], path: str = None,
             cell = ws.cell(row=target, column=4)
             cell.value = float(row.volume)
             unit = str(row.extra.get(3,ws.cell(target,3).value) or "").strip().lower().rstrip(".")
-            cell.number_format = "0.00000" if unit in ("т","тонн","тонна","тн") else "0.00"
+            cell.number_format = "0.000" if unit in ("т","тонн","тонна","тн") else "0.00"
         if row.justification is not None:
             ws.cell(row=target, column=6).value = row.justification
         if isinstance(row.volume, Quantity):
@@ -354,6 +355,13 @@ def render_template(output_rows: List[OutputRow], path: str = None,
             write_text(target, 6, source_summary(row.justification, row.volume.sources))
         for col, value in row.extra.items():
             ws.cell(row=target, column=col).value = value
+        if row.volume is not None or row.justification:
+            from ..quantity_comments import annotate
+            reason = row.justification or ''
+            count = len(row.volume.element_guids) if isinstance(row.volume, Quantity) else 0
+            group_note = f'В расчёте {count} элементов IFC. Состав группы сохранён в связи строки с моделью.' if count > 1 else None
+            annotate(ws.cell(target, 4), ws.cell(target, 5).value, reason, group_note,
+                     warning=row.volume is None or any(word in reason.lower() for word in ('неполны', 'оценка', 'противореч')))
         from .stair_grouping import BAND_NAMES
         if row.name_override == '' and row.label:
             from openpyxl.styles import Alignment
@@ -386,18 +394,53 @@ def render_template(output_rows: List[OutputRow], path: str = None,
                 width = 28 if cell.column == 7 else 55
                 lines = sum(max(1, (len(line) + width - 1) // width) for line in str(cell.value).splitlines())
                 ws.row_dimensions[cell.row].height = max(ws.row_dimensions[cell.row].height or 15, lines * 15)
+    ws.freeze_panes = None
     ws.print_area = f'A1:H{ws.max_row}'
     os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
     out.remove(src_ws)
     if stair_rows is not None:
         from .stair_report import write as write_stairs
         write_stairs(out, stair_rows)
-    if stair_control is not None:
-        from .stair_report import write_control
-        write_control(out, stair_control)
+    if stair_elements is not None:
+        from .stair_report import write_elements
+        write_elements(out, stair_elements)
     out.save(output_path)
     out.close()
     from .model_links import save as save_model_links
     save_model_links(output_path, sheet_name, model_links)
     logger.info("ВОР сохранён: %s (строк %d)", output_path, len(output_rows))
     return output_path
+
+
+def compact_resources(output, rows):
+    """Inline a sole measured resource; retain multiple specifications as children."""
+    from dataclasses import replace
+    by_index = {r.index: r for r in rows}
+    result = []
+    for item in output:
+        source = by_index[item.src_index]
+        label = str(item.label if item.label is not None else source.number)
+        is_resource = bool(re.fullmatch(r'\d+[.,]\d+', label))
+        if is_resource and result:
+            result[-1][1].append(item)
+        else:
+            result.append((item, []))
+    flattened = []
+    for parent, children in result:
+        filled = [r for r in children if r.volume is not None and not r.hidden]
+        if len(filled) == 1 and parent.volume is not None and not parent.hidden:
+            child = filled[0]
+            source = by_index[child.src_index]
+            name = child.name_override or source.name
+            unit = child.extra.get(3, source.unit)
+            parent_source = by_index[parent.src_index]
+            same = unit == parent.extra.get(3, parent_source.unit) and abs(float(parent.volume)-float(child.volume)) < 1e-8
+            detail = name if same else f'{name} ({float(child.volume):g} {unit})'
+            parent = replace(parent, name_override=(parent.name_override or parent_source.name) + '; Ресурс: ' + detail,
+                             justification='; '.join(dict.fromkeys(filter(None, [parent.justification, child.justification]))))
+            # Keep material provenance even when the work itself lacks model links.
+            if same and isinstance(child.volume, Quantity) and not isinstance(parent.volume, Quantity):
+                parent.volume = child.volume
+            children = [r for r in children if r.hidden]
+        flattened.extend([parent, *children])
+    return flattened

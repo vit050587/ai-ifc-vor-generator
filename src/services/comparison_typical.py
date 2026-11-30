@@ -105,6 +105,7 @@ def scope(row):
 def identity(row):
     # Resource numbering changes as diameters/grades are inserted; its name and owning work do not.
     def work_key(value):
+        value = str(value or '').split('; Ресурс:', 1)[0]
         from .vor_generation.mapping import classify_work, rebar_bucket
         if classify_work(value) == 'rebar':
             return 'армирование:'+rebar_bucket(value)

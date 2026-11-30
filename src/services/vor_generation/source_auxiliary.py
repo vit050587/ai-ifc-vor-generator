@@ -5,9 +5,79 @@ import re
 from .template import OutputRow
 
 
+def _material_role(name):
+    name = name.lower().replace('ё', 'е')
+    for role, pattern in (
+            ('cold_joint', r'холодн.*шва?|холодн.*шов'),
+            ('thermoliner', r'термовкладыш'),
+            ('primer', r'праймер|грунтовк'),
+            ('protection', r'профилирован.*мембран|плантер|planter|^защита гидроизоляции$'),
+            ('pvc', r'пвх|тпо'), ('geotextile', r'геотекст'),
+            ('film', r'полиэтилен.*пленк'), ('eps', r'пенополист'),
+            ('thermal', r'теплоизоляц|утеплен'), ('fillet', r'галтел'),
+            ('screed', r'стяжк'), ('roll', r'рулонн|техноэласт|битум')):
+        if re.search(pattern, name):
+            return role
+    return None
+
+
+def _quantity_for(row, candidate):
+    from .customer_vor import _unit_family
+    original, target = _unit_family(row.unit), _unit_family(candidate.unit)
+    if original == target:
+        return row.volume, ''
+    role = _material_role(row.name)
+    if original == 'm3' and target == 'm2' and role == 'screed':
+        sizes = re.findall(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*мм', row.name, re.I)
+        if len(sizes) == 1:
+            thickness = float(sizes[0].replace(',', '.')) / 1000
+            expected = re.search(r'толщин\w*\s*(\d+(?:[.,]\d+)?)\s*мм', candidate.name, re.I)
+            if expected and abs(float(expected[1].replace(',', '.')) / 1000 - thickness) > 1e-9:
+                return None, ''
+            if thickness > 0:
+                return row.volume * (1 / thickness), f'Площадь стяжки = исходный объём / {thickness:g} м; толщина явно указана в исходной позиции.'
+    if original == 'm3' and target == 'm' and role == 'fillet' and re.search('треугольн', row.name, re.I):
+        match = re.search(r'(\d+(?:[.,]\d+)?)\s*[*xх×]\s*(\d+(?:[.,]\d+)?)\s*мм', row.name, re.I)
+        if match:
+            a, b = (float(v.replace(',', '.')) / 1000 for v in match.groups())
+            if a > 0 and b > 0:
+                return row.volume * (2 / (a * b)), f'Длина галтели = исходный объём / (0,5 × {a:g} × {b:g}) м²; треугольное сечение явно указано в источнике.'
+    return None, ''
+
+
+def _destination(row, sample, template_rows):
+    role = _material_role(row.name)
+    if not role or (row.kind != 'insulation' and role not in ('cold_joint', 'thermoliner')):
+        return None
+    matches = []
+    for candidate in template_rows:
+        if (candidate.kind not in ('work', 'resource') or candidate.parking
+                or candidate.part != sample.part or candidate.subsection != sample.subsection
+                or _quantity_for(row, candidate)[0] is None
+                or _material_role(candidate.name) != role):
+            continue
+        # Known, contradictory grades/thicknesses cannot become one template item.
+        grades = lambda text: set(re.findall(r'\b[МM]\s*(\d+)', text, re.I))
+        if role != 'fillet' and grades(row.name) and grades(candidate.name) and grades(row.name) != grades(candidate.name):
+            continue
+        if row.thickness and re.search(r'толщин', candidate.name, re.I):
+            from .mapping import parse_thickness
+            thickness = parse_thickness(candidate.name)
+            if thickness and thickness != row.thickness:
+                continue
+        matches.append(candidate)
+    preferred_kind = 'resource' if role in ('primer', 'roll', 'eps', 'geotextile', 'film') else 'work'
+    preferred = [candidate for candidate in matches if candidate.kind == preferred_kind]
+    matches = preferred or matches
+    return matches[0] if len(matches) == 1 else None
+
+
 def copy_auxiliary(output, rows, template_rows, reference):
+    from .customer_scope import assign_subsections
+    rows = assign_subsections(rows, template_rows)
     by_index = {r.index:r for r in template_rows}
-    source = [r for r in rows if r.kind in ('insulation','seam')
+    source = [r for r in rows if (r.kind in ('insulation','seam','thermoliner')
+              or _material_role(r.name) == 'cold_joint')
               and r.category not in ('concrete','preparation','rebar','formwork')]
     sources = {s for r in source for s in getattr(r.volume,'sources',())}
     contexts = defaultdict(set)
@@ -19,10 +89,13 @@ def copy_auxiliary(output, rows, template_rows, reference):
             item.volume = None
             item.justification = ''
     groups = defaultdict(list)
+    matched = defaultdict(list)
     for row in source:
         part = row.part or 'underground'
+        role = _material_role(row.name)
+        kind = 'insulation' if role == 'cold_joint' else 'slab' if role == 'thermoliner' else row.kind
         candidates = [r for r in template_rows if r.kind == 'work' and not r.parking
-                      and r.element_kind == row.kind and r.part == part]
+                      and r.element_kind == kind and r.part == part]
         if not candidates:
             continue
         def priority(item):
@@ -30,13 +103,57 @@ def copy_auxiliary(output, rows, template_rows, reference):
             orientation = 'горизонтальн' if row.orientation == 'horizontal' else 'вертикальн'
             thermal = bool(re.search('тепло|утеплен|пенополист', row.name, re.I))
             return (bool(row.target_subsection and row.target_subsection == item.subsection),
+                    bool(role == 'cold_joint' and 'фундамент' in row.source_context.lower() and 'горизонтальн' in name),
                     bool(row.orientation and orientation in name),
                     bool(thermal and 'теплоизоляц' in name),
                     bool('стен' in row.source_context.lower() and 'подземная часть' in name))
         # Ties choose a canonical template subsection for the *source group*,
         # never a model construction. Each fact is emitted only here.
         sample = max(candidates, key=priority)
+        destination = _destination(row, sample, template_rows)
+        existing = [item for item in output if destination and item.src_index == destination.index and not item.hidden]
+        if len(existing) == 1:
+            specification = (row.thickness, tuple(re.findall(r'\d+(?:[.,]\d+)?', row.name)))
+            matched[(destination.index, specification)].append(row)
+            continue
         groups[(sample.index, row.source_context or row.section, part)].append(row)
+    for (index, specification), members in matched.items():
+        item = next(item for item in output if item.src_index == index and not item.hidden)
+        if sum(key[0] == index for key in matched) > 1:
+            variant = OutputRow(index, label=by_index[index].number, name_override=members[0].name,
+                                extra={3: by_index[index].unit})
+            output.insert(output.index(item) + 1, variant)
+            item = variant
+        elif _material_role(members[0].name) == 'protection' and by_index[index].name.lower() == 'защита гидроизоляции':
+            item.name_override = 'Защита гидроизоляции профилированной мембраной'
+        elif _material_role(members[0].name) == 'primer':
+            item.name_override = members[0].name
+        if _material_role(members[0].name) == 'thermoliner':
+            item.name_override = 'Устройство термовкладышей: ' + members[0].name
+            following = False
+            for original in template_rows:
+                if original.index == index:
+                    following = True
+                    continue
+                if not following:
+                    continue
+                if original.kind not in ('resource', 'variant', 'empty'):
+                    break
+                for child in output:
+                    if child.src_index == original.index:
+                        child.volume = None
+                        child.justification = ''
+        converted = [_quantity_for(row, by_index[index]) for row in members]
+        item.volume = sum(value for value, note in converted)
+        if _material_role(members[0].name) == 'fillet':
+            grade = re.search(r'\b[МM]\s*(\d+)', members[0].name, re.I)
+            if grade:
+                item.name_override = re.sub(r'\bМ\d+', 'М' + grade[1], by_index[index].name)
+        item.justification = reference + '. Исходные позиции объединены один раз: ' + '; '.join(
+            dict.fromkeys(' / '.join(filter(None, (row.source_context or row.section, row.name))) for row in members))
+        notes = '; '.join(dict.fromkeys(note for value, note in converted if note))
+        if notes:
+            item.justification += '. ' + notes
     for (index, context, part), members in groups.items():
         sample = by_index[index]
         additions = []

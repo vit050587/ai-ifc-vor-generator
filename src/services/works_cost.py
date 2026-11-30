@@ -70,7 +70,7 @@ def safe_float(value, default=0.0):
     return default
 
 
-def _get_corrected_volume(df):
+def _get_corrected_volume(df, *, concrete_allowance=True):
     koefs = pd.read_excel(KOEFS_FILE)
     df_copy = df.copy()
 
@@ -104,6 +104,8 @@ def _get_corrected_volume(df):
         group = row.get("_norm_group", 0)
         # Document reinforcement is a finished mass, never a consumption base.
         if re.search(r'арматур|стержн|каркас|выпуск', key[1], re.I):
+            continue
+        if not concrete_allowance and re.search(r'смесь бетон|^бетон', key[1], re.I):
             continue
         factors = set()
         for (parent, resource, name), values in norms.items():
@@ -337,24 +339,3 @@ def add_total_row(df):
         total_row[col] = format_money(total)
 
     return pd.concat([df, pd.DataFrame([total_row])], ignore_index=True)
-
-
-def typical_mix_factor(preparation=False):
-    """Read the unambiguous mix allowance for the typical VOR's work family.
-
-    The typical VOR has no TSN position codes. Its monolithic work families
-    use the corresponding tables; preparation has its own separate norm.
-    """
-    koefs = pd.read_excel(KOEFS_FILE)
-    name = 'Наименование открытой группы ресурсов/\nресурса в составе открытой группы'
-    tables = {'3.6-1'} if preparation else {'3.6-73', '3.6-77', '3.6-81', '3.6-85', '3.6-89', '3.6-93', '3.6-97'}
-    factors, parents = set(), set()
-    for _, row in koefs.iterrows():
-        parent = str(row.get('Шифр ТСН') or '')
-        if parent.rsplit('-', 1)[0] not in tables or not re.search(r'смесь бетон|^бетон', str(row.get(name) or ''), re.I):
-            continue
-        norm = safe_float(row.get('Норма расхода'), default=None)
-        if norm is not None and norm > 0:
-            factors.add(norm / 100 if norm >= 100 else norm)
-            parents.add(parent)
-    return (next(iter(factors)), ', '.join(sorted(parents))) if len(factors) == 1 else (None, '')

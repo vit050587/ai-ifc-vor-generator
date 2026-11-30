@@ -358,7 +358,10 @@ def clean_element_name(name: str) -> str:
 
 
 # ========== Classification Functions ==========
-def get_ifc_type(type_ru: str, name: str) -> str:
+def get_ifc_type(type_ru: str, name: str, mssk_name: str = "") -> str:
+    # Geometry follows the known MSSK group even when exported as IfcWall.
+    if re.search(r"^(?:колонн|пилон)", mssk_name.strip(), re.I):
+        return 'IfcColumn'
     name_lower = name.lower() if name else ''
     type_lower = type_ru.lower() if type_ru else ''
     
@@ -515,6 +518,8 @@ def determine_subsection(type_ru: str, name: str, part: str) -> str:
 # ========== Core Grouping Logic (КР) ==========
 class ElementData:
     def __init__(self, index: int, row: Dict[str, Any], headers: List[str]):
+        from src.services.column_section import enrich
+        row = enrich(row)
         self.index = index
         self.row = row
         type_ru_idx = headers.index('Тип элемента') if 'Тип элемента' in headers else -1
@@ -989,7 +994,7 @@ def group_elements_mssk(rows: List[Dict[str, Any]], headers: List[str],
                     row = rows[idx]
                     e = ElementData(idx, row, headers)
                     e.part = part
-                    e.ifc_type = get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')))
+                    e.ifc_type = get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')), mssk_name=name)
                     elems.append(e)
 
                 # level_offset=0 (родитель — группа материала L3):
@@ -1051,9 +1056,9 @@ def _add_geometry_groups(parent_group, elems, headers, volume_col, use_new_group
         if not rule or not rule.get('field'):
             return get_volume(elem)
         field = rule['field']
-        if field not in headers:
-            return get_volume(elem)
-        return safe_parse_float(elem.row.get(field, 0))
+        from src.services.ifc_quantities import number
+        value = number(elem.row.get(field))
+        return value if value is not None and value > 0 else None
     
     def create_geo_group(name, level, elems_list):
         if not elems_list:
@@ -1194,8 +1199,12 @@ def _add_geometry_groups(parent_group, elems, headers, volume_col, use_new_group
         for rg in rule['ranges']:
             geo_groups[rg['label']] = []
         
+        geo_groups['Геометрия не указана'] = []
         for e in ifc_elements:
             value = get_geometry_value(rule, e)
+            if value is None or (rule.get('sub_ranges') and get_geometry_value(rule['sub_ranges'], e) is None):
+                geo_groups['Геометрия не указана'].append(e)
+                continue
             assigned = False
             for rg in rule['ranges']:
                 if value <= rg['max']:
@@ -1214,7 +1223,7 @@ def _add_geometry_groups(parent_group, elems, headers, volume_col, use_new_group
             geo_name = f'{rule_label}: {geo_label}' if rule_label else geo_label
             
             # Если есть sub_ranges и элементов больше 1 (старая логика)
-            if rule.get('sub_ranges') and len(geo_elements) > 1:
+            if rule.get('sub_ranges') and len(geo_elements) > 1 and geo_label != 'Геометрия не указана':
                 sub_rule = rule['sub_ranges']
                 sub_geo_groups = defaultdict(list)
                 
@@ -1599,7 +1608,9 @@ def _get_cached_or_compute(input_excel_path: str, output_dir: str,
     json_output = output_dir / f"{base_name}_grouped{suffix}.json"
     
     if not force_recompute and os.path.exists(str(excel_output)) and os.path.exists(str(json_output)):
-        input_mtime = os.path.getmtime(str(input_path))
+        from src.services import column_section
+        input_mtime = max(os.path.getmtime(str(input_path)), os.path.getmtime(__file__),
+                          os.path.getmtime(column_section.__file__))
         output_mtime = os.path.getmtime(str(excel_output))
         
         if output_mtime >= input_mtime:

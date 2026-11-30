@@ -154,6 +154,7 @@ def round_costs(data):
 def apply(book, data, layout):
     """Author live formulas and return independently calculated initial caches."""
     from .estimate_export import _comment
+    from .quantity_comments import annotate
     round_costs(data)
     sheet = book[MAIN]
     cache = {MAIN:{}}
@@ -216,11 +217,11 @@ def apply(book, data, layout):
         if sheet[quantity].data_type == 'f':
             sheet[quantity].number_format = '0.00########'
         source_rows = ', '.join(str(row) for row in record.get('source_rows', [record['source_row']]))
-        _comment(sheet[quantity],f"Количество единиц расценки из строк {source_rows} сформированного перечня. "+
+        annotate(sheet[quantity],f"Количество единиц расценки из строк {source_rows} сформированного перечня. "+
                  ('Объём не определён: укажите количество для расчёта.' if record['quantity_exact'] is None else 'Повторное деление на 100 и норму расхода не выполняется.')+
                  ' Объём редактируемый; оба уровня цен пересчитываются.')
         if parent is not None and sheet[f'E{p}'].data_type == 'f':
-            _comment(sheet[f'E{p}'],'Количество ресурса связано с объёмом работы и пересчитывается вместе с ним. Расход на единицу работы определён по исходным количествам перечня; повторно норма расхода не применяется. Для отдельного изменения количества замените формулу числом.')
+            annotate(sheet[f'E{p}'],'Количество ресурса связано с объёмом работы и пересчитывается вместе с ним. Расход на единицу работы определён по исходным количествам перечня; повторно норма расхода не применяется. Для отдельного изменения количества замените формулу числом.')
         refs = []
         complete_checks = [f'ISNUMBER({quantity})']
         for key,delta in ([('materials',0)] if resource else [('labor',1),('machines',2),('drivers',3),('materials',4)]):
