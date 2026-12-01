@@ -964,11 +964,6 @@
                     <span id="currentRunBadge" class="run-badge active" style="display:none;"></span>
                 </div>
 
-                <div id="resultsFiles"></div>
-                <div class="flex mt-12">
-                    <button class="btn btn-success" id="downloadAllBtn" onclick="downloadAll()">📥 Скачать все файлы</button>
-                </div>
-
                 <div class="new-run-section">
                     <h4>🔄 Новая обработка</h4>
                     <p style="font-size:13px;color:#718096;margin-bottom:12px;">
@@ -984,6 +979,11 @@
                         </button>
                     </div>
                 </div>
+                <div id="resultsFiles"></div>
+                <div class="flex mt-12">
+                    <button class="btn btn-success" id="downloadAllBtn" onclick="downloadAll()">📥 Скачать все файлы</button>
+                </div>
+
             </div>
         </div>
 
@@ -3162,6 +3162,8 @@ function startProcessingPolling(sessionId) {
             if (!response.ok) throw new Error('Ошибка');
             const data = await response.json();
             if (gen !== pollingGeneration) return;
+            renderResultFiles(data.files||[]);
+            if(data.files?.length)document.getElementById('resultsCard').style.display='block';
             const progressBar = document.getElementById('processingProgressBar');
             const progressText = document.getElementById('processingProgressText');
             progressBar.style.width = data.progress + '%';
@@ -3284,6 +3286,10 @@ async function onRunSelectChange() {
 
 function renderResults(files, sessionData) {
     if (window.restoreVorComparisons) window.restoreVorComparisons();
+    renderResultFiles(files);
+}
+
+function renderResultFiles(files) {
     const container = document.getElementById('resultsFiles');
     if (!files || files.length === 0) { container.innerHTML = '<p style="color:#718096;">Нет файлов</p>'; return; }
     container.innerHTML = files.map(f => {
@@ -3300,6 +3306,22 @@ function renderResults(files, sessionData) {
         </div>`;
     }).join('');
 }
+
+async function refreshResultFiles() {
+    const sid=currentSessionId,run=currentRunId;
+    if(!sid)return;
+    try {
+        const response=await fetch(`${API_BASE}/session/${sid}/status`);
+        if(!response.ok || sid!==currentSessionId || run!==currentRunId)return;
+        const data=await response.json();
+        if(sid!==currentSessionId || run!==currentRunId)return;
+        renderResultFiles(data.files||[]);
+        if(data.files?.length)document.getElementById('resultsCard').style.display='block';
+    } catch(error) { console.error('Не удалось обновить список файлов:',error); }
+}
+setInterval(()=>{
+    if(!currentStatusInterval && (window._calcRunning || ['typVorBtn','estimateBtn','estimateCompareBtn','vorCmpBtn'].some(id=>document.getElementById(id)?.disabled)))refreshResultFiles();
+},2000);
 
 function downloadAll() { if (!currentSessionId) return; window.location.href = `${API_BASE}/session/${currentSessionId}/download_all`; }
 
@@ -3323,7 +3345,26 @@ function cleanElementName(name) {
     return cleaned || name.trim();
 }
 
-function getIfcType(typeRu, name, msskName = '') {
+function structuralKind(row, typeRu, name) {
+    if(!row || !/IfcWall|IfcColumn/i.test(typeRu) || /парапет|приям|фундамент|кругл|оваль|тавров|двутавр|[Ø⌀]/i.test(name))return null;
+    const bearing=Object.entries(row).filter(([key,value])=>/(?:^|::|_)(?:LoadBearing|Несущая|Несущий)$/i.test(key)&&String(value).trim()!=='').map(([,value])=>String(value).toLowerCase());
+    if(!bearing.some(value=>['true','1','да','yes'].includes(value)) || bearing.some(value=>['false','0','нет','no'].includes(value)))return null;
+    const first=keys=>{for(const key of keys){const value=Number(String(row[key]??'').replace(',','.'));if(Number.isFinite(value)&&value>0)return value;}return null;};
+    const wall=/Wall/i.test(typeRu);
+    const a=first(wall?['QTO::Qto_WallBaseQuantities::Width','RUS_Thickness','RUS_Width','QTO_Qto_WallBaseQuantities_Длина_Width_мм','Толщина, мм','Ширина, мм']:['QTO::Qto_ColumnBaseQuantities::Width','RUS_Width','QTO_Qto_ColumnBaseQuantities_Длина_Width_мм','Ширина_сечения_мм','Ширина, мм']);
+    const b=first(wall?['QTO::Qto_WallBaseQuantities::Length','RUS_Length','QTO_Qto_WallBaseQuantities_Длина_Length_мм','Длина, мм']:['QTO::Qto_ColumnBaseQuantities::Depth','RUS_Height','QTO_Qto_ColumnBaseQuantities_Длина_Depth_мм','Глубина_сечения_мм']);
+    if(!a||!b)return null;
+    const height=first(['Высота_этажа_в_свету_мм','RUS_ClearStoreyHeight','Свойство::Geometry::ClearStoreyHeight_mm'])
+        || first(['Высота_этажа_в_свету_м','Свойство::Geometry::ClearStoreyHeight_m'])*1000
+        || first(wall?['QTO::Qto_WallBaseQuantities::Height','RUS_Height','QTO_Qto_WallBaseQuantities_Длина_Height_мм','Высота, мм']:['QTO::Qto_ColumnBaseQuantities::Height','RUS_Length','QTO_Qto_ColumnBaseQuantities_Длина_Height_мм','Высота, мм']);
+    if(!height)return null;
+    const ratio=Math.max(a,b)/Math.min(a,b);
+    return ratio<=2.5 || height/Math.max(a,b)>3?'column':ratio<=4?'pylon':'wall';
+}
+
+function getIfcType(typeRu, name, msskName = '', row = null) {
+    const kind=structuralKind(row,typeRu,name);
+    if(kind)return kind==='wall'?'IfcWall':'IfcColumn';
     // A known MSSK column/pylon keeps its geometry rule even when exported as a wall.
     if (/^(?:колонн|пилон)/i.test(msskName.trim())) return 'IfcColumn';
     const nameLower = (name || '').toLowerCase();
@@ -3335,7 +3376,8 @@ function getIfcType(typeRu, name, msskName = '') {
     if (typeLower.includes('ifcstairflight')) return 'IfcStairFlight';
     if (nameLower.includes('сва')) return 'IfcPile';
     if (nameLower.includes('плм') || nameLower.includes('лмн') || nameLower.includes('площадк')) return 'IfcSlab';
-    if (nameLower.includes('колонн') || nameLower.includes('пилон')) return 'IfcColumn';
+    if (typeLower.includes('ifccolumn')) return 'IfcColumn';
+    if (typeLower.includes('ifcwall')) return 'IfcWall';
     if (nameLower.includes('стен') || nameLower.includes('парапет')) return 'IfcWall';
     if (nameLower.includes('балк') || nameLower.includes('ригел') || nameLower.includes('перемычк')) return 'IfcBeam';
     if (nameLower.includes('лестн') || nameLower.includes('марш')) return 'IfcStair';
@@ -3971,9 +4013,12 @@ function groupRowsCommon(mode) {
         const part = rowParts[index] || 'Надземная';
         const typeRu = typeRuIdx !== -1 ? (data.rows[index]?.[typeRuIdx] || 'Неизвестно') : 'Неизвестно';
         const name = nameIdx !== -1 ? (data.rows[index]?.[nameIdx] || '') : '';
-        const mssk = resolveMsskGroup(index);
+        let mssk = resolveMsskGroup(index);
+        const row=Object.fromEntries(data.headers.map((key,i)=>[key,data.rows[index]?.[i]]));
+        const kind=structuralKind(row,typeRu,name);
+        if(kind){const label={wall:'Стена',column:'Колонна',pylon:'Пилон'}[kind];mssk={...mssk,key:'geometry__'+kind,name:label};}
 
-        rowData.push({ tr, index, part, typeRu, nameKey: getNameKey(index), ifcType: getIfcType(typeRu, name, mssk.code ? mssk.name : ''), mssk });
+        rowData.push({ tr, index, part, typeRu, nameKey: getNameKey(index), ifcType: getIfcType(typeRu, name, mssk.code ? mssk.name : '', row), mssk });
     });
 
     body.innerHTML = '';
@@ -4556,7 +4601,7 @@ function groupRowsCommon(mode) {
             // Уровень 2: Код МССК внутри части здания
             const msskGroups = {};
             partRows.forEach(rd => {
-                const key = rd.mssk.code ? `${rd.mssk.code}__${rd.mssk.name}` : '__OTHER__';
+                const key = rd.mssk.key || (rd.mssk.code ? `${rd.mssk.code}__${rd.mssk.name}` : '__OTHER__');
                 if (!msskGroups[key]) msskGroups[key] = { ...rd.mssk, rows: [] };
                 msskGroups[key].rows.push(rd);
             });
@@ -4793,7 +4838,7 @@ function groupRowsCommon(mode) {
 
         const msskGroups = {};
         partRows.forEach(rd => {
-            const key = rd.mssk.code ? `${rd.mssk.code}__${rd.mssk.name}` : '__OTHER__';
+            const key = rd.mssk.key || (rd.mssk.code ? `${rd.mssk.code}__${rd.mssk.name}` : '__OTHER__');
             if (!msskGroups[key]) msskGroups[key] = { ...rd.mssk, rows: [] };
             msskGroups[key].rows.push(rd);
         });
@@ -6511,7 +6556,7 @@ document.addEventListener('DOMContentLoaded', () => {
 <script>
 /* TSN_UI_V1 — панель «Сборники ТСН» и режим «поправки: учитывать / не учитывать» (режим ИИ) */
 (function(){
-  let docs=null, mode='on', lastSid=null, lastTry=0;
+  let docs=null, mode='on', lastSid=null, lastTry=0, lastType=null;
   const base=()=> (typeof API_BASE!=='undefined')?API_BASE:'';
   function esc(t){ return String(t).replace(/[&<>]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
   async function setMode(v){
@@ -6541,12 +6586,14 @@ document.addEventListener('DOMContentLoaded', () => {
     box.querySelectorAll('input[name=tsnMode]').forEach(r=>r.onchange=()=>setMode(r.value));
   }
   async function tick(){
+    const processingType=typeof currentProcessingType!=='undefined'?currentProcessingType:'AI';
+    if(processingType!==lastType){lastType=processingType;docs=null;render();}
     // не кэшируем ошибки/401 и пустой список: перепроверяем раз в 10с
     if(docs===null || (!docs.length && Date.now()-lastTry>10000)){
       lastTry=Date.now();
       try{
-        const r=await fetch(base()+'/tsn/docs');
-        if(r.ok) docs=(await r.json()).docs||[];
+        const r=await fetch(base()+'/tsn/docs?processing_type='+encodeURIComponent(processingType));
+        if(r.ok && processingType===lastType){docs=(await r.json()).docs||[];render();}
       }catch(e){}
     }
     const sid=(typeof currentSessionId!=='undefined')?currentSessionId:null;
@@ -6590,8 +6637,9 @@ document.addEventListener('DOMContentLoaded', () => {
       if(d.status!=='ready' || d.mtime===lastM) return;
       lastM=d.mtime;
       const c=card(); if(!c) return;
-      let h='<b>📋 Справка по расчёту</b> <span style="color:#666">('+d.elements+' типов элементов, '+d.rows+' позиций; '
-        +(d.with_pd?'с учётом ПОС/ПЗ':'без учёта ПОС/ПЗ')+'; '+(d.with_tsn===false?'без сборников ТСН':'со сборниками ТСН')+')</span>';
+      const opened=c.querySelector('details')?.open||false;
+      let h='<details'+(opened?' open':'')+'><summary style="cursor:pointer"><b>📋 Справка по расчёту</b> <span style="color:#666">('+d.elements+' типов элементов, '+d.rows+' позиций; '
+        +(d.with_pd?'с учётом ПОС/ПЗ':'без учёта ПОС/ПЗ')+'; '+(d.with_tsn===false?'без сборников ТСН':'со сборниками ТСН')+')</span> — раскрыть / свернуть</summary>';
       const G=d.groups||{ok:[{src:'Учтено',items:d.ok||[]}],doubt:[{src:'Проверить',items:(d.doubt||[]).map(x=>x.text||x)}]};
       h+='<div style="margin-top:10px;font-weight:700;color:#198754">✓ Учтено в перечне</div>'+groups(G.ok,'#146c43');
       if((G.doubt||[]).length) h+='<div style="margin-top:12px;font-weight:700;color:#b26a00">⚠ Проверить</div>'+groups(G.doubt,'#8a5300');
@@ -6600,7 +6648,7 @@ document.addEventListener('DOMContentLoaded', () => {
         h+='<div style="margin-top:12px;font-weight:700;color:#0a58ca">ℹ Не входит в перечень</div><ul style="margin:2px 0 0 26px;padding:0">';
         d.info.forEach(t=>h+='<li>'+esc(t)+'</li>'); h+='</ul>';
       }
-      c.innerHTML=h;
+      c.innerHTML=h+'</details>';
     }catch(e){}
   }
   setInterval(load, 5000);
@@ -6785,8 +6833,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if($('estimateCompareCard'))$('estimateCompareCard').remove();
       const card=document.createElement('div');card.id='estimateCompareCard';card.className='file-info';
       const label=document.createElement('span');label.textContent='Сравнение нашей ЛСР и сметы заказчика';
-      const link=document.createElement('a');link.className='btn btn-sm btn-primary';link.textContent='Скачать сравнение';link.href=d.download_url;link.setAttribute('download','');
-      card.append(label,link);$('vorCmpBtnBox').after(card);
+      card.append(label);$('vorCmpBtnBox').after(card);await refreshResultFiles();
       msg.textContent=`Сопоставление завершено: ${d.positions} строк.`+(d.priceBasisComparable?'':' Разница рассчитана по указанным суммам; сопоставимость периодов и уровней цен не подтверждена.');
     }catch(error){if(viewIsCurrent(sid,run,generation))msg.textContent=error.message;}
     finally{btn.disabled=false;input.value='';}
@@ -6803,8 +6850,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if($('estimateCard'))$('estimateCard').remove();
       const card=document.createElement('div');card.id='estimateCard';card.className='file-info';
       const label=document.createElement('span');label.textContent='Смета по сформированному перечню';
-      const link=document.createElement('a');link.className='btn btn-sm btn-primary';link.textContent='Скачать Excel';link.href=d.download_url;link.setAttribute('download','');
-      card.append(label,link);$('vorCmpBtnBox').after(card);
+      card.append(label);$('vorCmpBtnBox').after(card);await refreshResultFiles();
       msg.textContent=`Сформировано позиций: ${d.positions}.`+(d.warnings.length?' Есть замечания к исходным данным — они указаны в файле.':'');
     }catch(error){if(viewIsCurrent(sid,run,generation))msg.textContent=error.message;}
     finally{btn.disabled=false;btn.textContent='📄 Смета по сформированному перечню';}
@@ -6818,7 +6864,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const d=await (await fetch(`${API_BASE}/session/${sid}/typical_vor`)).json();
       if(!viewIsCurrent(sid,run,generation)) return;
       if(d.status!=='ready'){ if(msg) msg.textContent=d.detail||'Не удалось разложить.'; return; }
-      renderTypical(d);
+      renderTypical(d);await refreshResultFiles();
       if(msg) msg.textContent='Готово. При изменении исходных данных ведомости будут обновлены.';
     }catch(e){ if(msg) msg.textContent='Не удалось: '+e.message; }
     finally{ if(btn){ btn.disabled=false; btn.textContent='📋 Разложить в типовую ВОР и сравнить'; } }
@@ -6848,7 +6894,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const r=await fetch(`${API_BASE}/session/${sid}/compare_vor?rebuild=1`);
       const d=await r.json(); if(!viewIsCurrent(sid,run,generation)) return; if(!r.ok)throw new Error(d.detail||'Не удалось выполнить сравнение'); const card=$('resultsCard'); if(!card) return;
       if(d.status!=='ready'){ if(msg) msg.textContent=d.detail||'Сравнение пока недоступно. Проверьте состояние перечня и ВОР заказчика.'; return; }
-      renderCompare(d);
+      renderCompare(d);await refreshResultFiles();
       if(msg) msg.textContent='Готово. Повторное нажатие — пересчитать сверку.';
     }catch(e){ if(msg) msg.textContent='Не удалось сравнить: '+e.message; }
     finally{ if(btn){ btn.disabled=false; btn.textContent='⚖️ Сравнить с ВОР исполнителя'; } }
@@ -6856,14 +6902,13 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderTypical(d){
     if($('resultsCard')) $('resultsCard').style.display='block';
     if($('typVorCard')) $('typVorCard').remove();
-      const cnt=d.verdicts||{};
+      const summary=d.reportSummary||{},cnt=summary.counts||{};
       const c=document.createElement('div'); c.id='typVorCard'; c.style.cssText='border:1px solid #cbd5e0;border-radius:10px;padding:14px 16px;margin:0 0 16px;background:#f7fafc';
       c.innerHTML=`<h4 style="margin:0 0 8px;font-size:16px">📋 Типовые ВОР: сформированная ВОР и ВОР исполнителя</h4>`
-        +`<div>Строк сравнения: <b>${d.template_rows??'—'}</b> · заполнено в сформированной ВОР: <b>${d.filled_ours}</b> · из ВОР исполнителя: <b>${d.filled_vor}</b> · с обеих сторон: <b>${d.filled_both}</b></div>`
-        +`<div style="margin-top:4px">${Object.keys(V).map(k=>`<span style="margin-right:14px">${V[k]}: <b>${cnt[k]??'—'}</b></span>`).join('')}</div>`
-
-        +`<div style="margin-top:6px;padding:6px 8px;background:#f7fafc;border-left:3px solid #a0aec0;color:#4a5568;font-size:13px">Геометрия и бетон — из IFC. Арматура, деформационные швы, гидроизоляция и теплоизоляция — из ВОР заказчика с указанием источников. Расхождение = объём исполнителя − сформированный объём. Заимствованные объёмы не являются независимой проверкой по модели.</div>`
-        +`<a class="btn btn-sm btn-primary" style="margin-top:8px" href="${esc(d.download_url)}" download>Скачать общий ВОР со сверкой (Excel)</a>`;
+        +`<div>Строк сравнения: <b>${summary.total??'—'}</b> · заполнено в сформированной ВОР: <b>${summary.filled_ours??'—'}</b> · из ВОР исполнителя: <b>${summary.filled_vor??'—'}</b> · с обеих сторон: <b>${summary.filled_both??'—'}</b></div>`
+        +`<div style="margin-top:4px">${Object.entries(summary.labels||{}).map(([key,label])=>`<span style="margin-right:14px">${esc(label)}: <b>${cnt[key]??0}</b></span>`).join('')}</div>`
+        +`<div style="margin-top:6px;color:#4a5568;font-size:13px">${esc(summary.explanation||'Откройте итоговый отчёт для сравнения объёмов и параметров.')}</div>`
+        +`<div style="margin-top:4px;color:#718096;font-size:13px">Сводка при допуске 3% (штучные позиции — 0%). В итоговом отчёте допуски можно изменить.</div>`;
       if(d.documentImport?.status==='partial'){
         const warning=document.createElement('div');
         warning.style.cssText='margin:8px 0;padding:8px;border-left:3px solid #b7791f;background:#fffaf0;color:#744210';
@@ -6876,9 +6921,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const label=document.createElement('span');label.className='name';label.textContent=file.label;
         const preview=document.createElement('button');preview.className='btn btn-sm btn-secondary';preview.textContent='Просмотр';
         preview.onclick=()=>showTypicalSource(file);
-        const download=document.createElement('a');download.className='btn btn-sm btn-primary';download.textContent='Скачать';
-        download.href=file.download_url;download.setAttribute('download','');
-        row.append(label,preview,download);c.appendChild(row);
+        row.append(label,preview);c.appendChild(row);
       });
       ($('vorCmpCard')||$('vorCmpBtnBox')).after(c);
   }
@@ -6893,7 +6936,7 @@ document.addEventListener('DOMContentLoaded', () => {
       c.innerHTML=`<h4>⚖️ Сверка сформированного перечня с ВОР исполнителя</h4>
         <div class="cnt">${Object.keys(V).map(k=>`<span>${V[k]}: <b>${cnt[k]??'—'}</b></span>`).join('')}</div>
         ${rows.length?`<div style="margin-top:8px;font-weight:600">Главное, на что посмотреть:</div><ul style="margin:4px 0 8px 18px;padding:0">${rows.map(x=>`<li><b>${esc(x.label)} — ${esc(x.category_name)}</b>: в сформированном перечне ${num(x.model_volume)}, у исполнителя ${num(x.vor_volume)} ${esc(x.unit)} → ${V[x.verdict]}. ${esc(x.why)}</li>`).join('')}</ul>`:''}
-        <a class="btn btn-sm btn-primary" href="${esc(d.download_url)}" download>Скачать сверку (Excel: «Итог», «Вывод», «Почему»)</a>`;
+        <div style="color:#718096;font-size:13px">Файл сверки — в списке файлов ниже.</div>`;
       ($('vorCmpBtnBox')||card.querySelector('.step-title')||card.firstChild).after(c);
   }
   let viewGeneration=0;

@@ -15,7 +15,10 @@ def _material_role(name):
             ('pvc', r'пвх|тпо'), ('geotextile', r'геотекст'),
             ('film', r'полиэтилен.*пленк'), ('eps', r'пенополист'),
             ('thermal', r'теплоизоляц|утеплен'), ('fillet', r'галтел'),
-            ('screed', r'стяжк'), ('roll', r'рулонн|техноэласт|битум')):
+            ('screed', r'стяжк'), ('roll', r'рулонн|техноэласт|битум'),
+            ('waterstop', r'гидрошпонк|аквастоп'), ('cord', r'вилатерм|уплотнительн.*шнур'),
+            ('sealant', r'герметик'), ('polyurethane_film', r'полиуретанов.*пл[её]нк'),
+            ('reinforcement', r'усиливающ.*гидроизоляц')):
         if re.search(pattern, name):
             return role
     return None
@@ -27,15 +30,8 @@ def _quantity_for(row, candidate):
     if original == target:
         return row.volume, ''
     role = _material_role(row.name)
-    if original == 'm3' and target == 'm2' and role == 'screed':
-        sizes = re.findall(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*мм', row.name, re.I)
-        if len(sizes) == 1:
-            thickness = float(sizes[0].replace(',', '.')) / 1000
-            expected = re.search(r'толщин\w*\s*(\d+(?:[.,]\d+)?)\s*мм', candidate.name, re.I)
-            if expected and abs(float(expected[1].replace(',', '.')) / 1000 - thickness) > 1e-9:
-                return None, ''
-            if thickness > 0:
-                return row.volume * (1 / thickness), f'Площадь стяжки = исходный объём / {thickness:g} м; толщина явно указана в исходной позиции.'
+    if original == 'm3' and role == 'screed':
+        return row.volume, ''
     if original == 'm3' and target == 'm' and role == 'fillet' and re.search('треугольн', row.name, re.I):
         match = re.search(r'(\d+(?:[.,]\d+)?)\s*[*xх×]\s*(\d+(?:[.,]\d+)?)\s*мм', row.name, re.I)
         if match:
@@ -47,7 +43,7 @@ def _quantity_for(row, candidate):
 
 def _destination(row, sample, template_rows):
     role = _material_role(row.name)
-    if not role or (row.kind != 'insulation' and role not in ('cold_joint', 'thermoliner')):
+    if not role or (row.kind not in ('insulation', 'seam') and role not in ('cold_joint', 'thermoliner')):
         return None
     matches = []
     for candidate in template_rows:
@@ -113,21 +109,19 @@ def copy_auxiliary(output, rows, template_rows, reference):
         destination = _destination(row, sample, template_rows)
         existing = [item for item in output if destination and item.src_index == destination.index and not item.hidden]
         if len(existing) == 1:
-            specification = (row.thickness, tuple(re.findall(r'\d+(?:[.,]\d+)?', row.name)))
+            specification = (row.unit, row.thickness, tuple(re.findall(r'\d+(?:[.,]\d+)?', row.name)))
             matched[(destination.index, specification)].append(row)
             continue
-        groups[(sample.index, row.source_context or row.section, part)].append(row)
+        context = ' / '.join(piece.strip() for piece in (row.source_context or row.section).split(' / ')
+                             if piece.strip() and piece.strip() != row.name.strip())
+        groups[(sample.index, context, part)].append(row)
     for (index, specification), members in matched.items():
         item = next(item for item in output if item.src_index == index and not item.hidden)
         if sum(key[0] == index for key in matched) > 1:
-            variant = OutputRow(index, label=by_index[index].number, name_override=members[0].name,
+            variant = OutputRow(index, label=by_index[index].number,
                                 extra={3: by_index[index].unit})
             output.insert(output.index(item) + 1, variant)
             item = variant
-        elif _material_role(members[0].name) == 'protection' and by_index[index].name.lower() == 'защита гидроизоляции':
-            item.name_override = 'Защита гидроизоляции профилированной мембраной'
-        elif _material_role(members[0].name) == 'primer':
-            item.name_override = members[0].name
         if _material_role(members[0].name) == 'thermoliner':
             item.name_override = 'Устройство термовкладышей: ' + members[0].name
             following = False
@@ -145,10 +139,8 @@ def copy_auxiliary(output, rows, template_rows, reference):
                         child.justification = ''
         converted = [_quantity_for(row, by_index[index]) for row in members]
         item.volume = sum(value for value, note in converted)
-        if _material_role(members[0].name) == 'fillet':
-            grade = re.search(r'\b[МM]\s*(\d+)', members[0].name, re.I)
-            if grade:
-                item.name_override = re.sub(r'\bМ\d+', 'М' + grade[1], by_index[index].name)
+        if _material_role(members[0].name) == 'screed':
+            item.extra[3] = members[0].unit
         item.justification = reference + '. Исходные позиции объединены один раз: ' + '; '.join(
             dict.fromkeys(' / '.join(filter(None, (row.source_context or row.section, row.name))) for row in members))
         notes = '; '.join(dict.fromkeys(note for value, note in converted if note))
@@ -165,12 +157,19 @@ def copy_auxiliary(output, rows, template_rows, reference):
                 additions.append(OutputRow(header.index))
         parents = additions
         additions = []
-        additions.append(OutputRow(index, label='По ВОР заказчика: '+context, name_override='',
-                                   extra={c:None for c in range(3,9)}))
+        number = 1 + max((int(str(item.label or by_index[item.src_index].number))
+                          for item in output if by_index[item.src_index].subsection == sample.subsection
+                          and by_index[item.src_index].part == part
+                          and str(item.label or by_index[item.src_index].number).isdigit()), default=0)
+        work_name = re.sub(r'^\d+(?:\.\d+)*\.?\s*', '', context.split(' / ')[-1]).strip()
+        if not work_name or re.search(r'ведомост|^секци', work_name, re.I):
+            work_name = sample.name
+        additions.append(OutputRow(index, label=str(number), name_override=work_name,
+                                   extra={3:'', 7:None, 8:None}))
         quantities = defaultdict(list)
         for row in members:
             quantities[(row.name,row.unit)].append(row)
-        for number, ((name,unit), items) in enumerate(quantities.items(),1):
+        for resource_number, ((name,unit), items) in enumerate(quantities.items(),1):
             existing = [item for item in output if by_index[item.src_index].subsection == sample.subsection
                         and by_index[item.src_index].part == part
                         and (item.name_override or by_index[item.src_index].name) == name
@@ -179,10 +178,31 @@ def copy_auxiliary(output, rows, template_rows, reference):
                 existing[0].volume = sum(r.volume for r in items)
                 existing[0].justification = reference
                 continue
-            additions.append(OutputRow(index, label=str(number), name_override=name,
+            additions.append(OutputRow(index, label=f'{number}.{resource_number}', name_override=name,
                                        volume=sum(r.volume for r in items), justification=reference,
                                        extra={3:unit,7:None,8:None}))
         if any(item.volume is not None for item in additions):
             from .source_blocks import place_block
             place_block(output, parents, additions, template_rows)
+    # The work measures the installed layer; primer and other supporting layers are not added.
+    from .customer_vor import _unit_family
+    primary_roles = {'roll': 'roll', 'pvc': 'pvc', 'thermal': 'eps'}
+    for position, item in enumerate(output):
+        work = by_index[item.src_index]
+        primary = primary_roles.get(_material_role(work.name))
+        if (work.kind != 'work' or work.element_kind != 'insulation'
+                or item.hidden or item.volume is not None or not primary):
+            continue
+        quantities = []
+        for child in output[position + 1:]:
+            material = by_index[child.src_index]
+            if material.kind not in ('resource', 'variant', 'empty'):
+                break
+            if (not child.hidden and child.volume is not None
+                    and _material_role(child.name_override or material.name) == primary
+                    and _unit_family(child.extra.get(3, material.unit)) == _unit_family(work.unit)):
+                quantities.append(child.volume)
+        if quantities:
+            item.volume = sum(quantities)
+            item.justification = reference + '. Объём основной работы по основному изоляционному материалу; вспомогательные слои не суммируются.'
     return len(source)

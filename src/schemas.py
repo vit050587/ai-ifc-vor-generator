@@ -116,6 +116,7 @@ class StatusResponse(CamelModel):
     progress_message: str = ""
     error: Optional[str] = None
     has_results: bool = False
+    files: List[SessionFile] = []
 
 
 class DeleteResponse(CamelModel):

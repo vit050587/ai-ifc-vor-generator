@@ -36,7 +36,12 @@ def assign_subsections(rows, template_rows):
         for name in names:
             name_text = (name or '').lower()
             score = 0
-            for word in ('буронабив', 'забив', 'фундамент', 'горизонтальн', 'вертикальн'):
+            if kind == 'seam':
+                if 'стен' in text or 'подвал' in text:
+                    score += 4 if 'подземная часть' in name_text else -4
+                elif 'фундамент' in text or re.search(r'\bфп\b|подготовк', text):
+                    score += 4 if 'подземная часть' not in name_text else -4
+            for word in ('буронабив', 'забив', 'фундамент', 'горизонтальн', 'вертикальн', 'вент', 'инженерн', 'герметизац'):
                 if word in text and word in name_text:
                     score += 1
             if row.orientation and row.orientation in ('horizontal', 'vertical'):
@@ -202,3 +207,62 @@ def first_floor_cover_scopes(rows):
         first = bool(re.search(r'перекрыти\w*\s+(?:подвала|над\s+подвалом)|(?:плит\w*|перекрыти\w*)[^;]*?(?:первого|1[-\s]*го)\s+этажа', name, re.I))
         declarations.setdefault(key, set()).add(first)
     return {key for key, values in declarations.items() if values == {True}}
+
+
+def copy_embedded(output, source_rows, template_rows, reference):
+    """Keep document-only embedded masses in their source geometry on both sides."""
+    from . import mapping
+    from .template import OutputRow
+    from .thickness import label
+    by_index = {r.index: r for r in template_rows}
+    groups = {}
+    prepared = [replace(r, part='above') if not r.part and str(r.kind).startswith('precast') else r for r in source_rows]
+    for row in assign_subsections(prepared, template_rows):
+        if (row.category != 'embedded' and not (row.category == 'count' and 'закладн' in row.name.lower())) or row.external_scope or row.volume == 0:
+            continue
+        sample = next((r for r in template_rows if r.kind == 'work' and not r.parking
+                       and r.part == row.part and r.subsection == row.target_subsection
+                       and mapping.classify_work(r.name) == 'embedded'), None)
+        if sample is None:
+            sample = next((r for r in template_rows if r.kind == 'work' and not r.parking
+                           and r.part == row.part and r.subsection == row.target_subsection), None)
+        if sample is not None:
+            geometry = row.thickness_label or label(row.thickness_spec)
+            groups.setdefault((sample.index, row.kind, geometry), []).append(row)
+    targets = {index for index, _, _ in groups}
+    kept, removing = [], False
+    for item in output:
+        source = by_index[item.src_index]
+        code = str(item.label if item.label is not None else source.number)
+        if item.name_override == '' or source.kind in ('part', 'section', 'subsection', 'block'):
+            removing = False
+        elif code.isdigit():
+            removing = item.src_index in targets and mapping.classify_work(source.name) == 'embedded'
+        if not removing:
+            kept.append(item)
+    output[:] = kept
+    for (index, kind, geometry), members in groups.items():
+        sample = by_index[index]
+        title = {'wall':'Стены', 'slab':'Плиты перекрытия', 'stair':'Лестницы',
+                 'column':'Колонны, пилоны', 'foundation_slab':'Фундаментная плита',
+                 'crane_foundation':'Фундамент под башенный кран', 'precast_vent':'Вентиляционные блоки'}.get(kind, sample.subsection)
+        if geometry:
+            title += ' толщиной ' + geometry + ' мм'
+        parents = [OutputRow(r.index) for level in ('part', 'section', 'subsection')
+                   for r in template_rows if r.kind == level and not r.parking and r.part == sample.part
+                   and (level == 'part' or r.section == sample.section)
+                   and (level != 'subsection' or r.subsection == sample.subsection)]
+        installation = [r for r in members if r.category == 'count'] or members
+        unit = 'шт.' if installation[0].category == 'count' else 'т'
+        block = [OutputRow(index, label=title, name_override='', extra={c:None for c in range(3,9)}),
+                 OutputRow(index, label=sample.number, name_override='Устройство закладных деталей',
+                           volume=sum(r.volume for r in installation),
+                           justification=reference, extra={3:unit})]
+        resources = {}
+        for row in members:
+            resources.setdefault((row.name, row.unit), []).append(row.volume)
+        block.extend(OutputRow(index, label=f'{sample.number}.{number}', name_override=name,
+                               volume=sum(values), justification=reference, extra={3:resource_unit,7:None,8:None})
+                     for number, ((name, resource_unit), values) in enumerate(resources.items(), 1))
+        from .source_blocks import place_block
+        place_block(output, parents, block, template_rows)

@@ -67,7 +67,7 @@ GROUPS_JSON = "Проверка_ЦИМ_модели_группы.json"
 
 # Версия структуры кеша превью: при изменении правил группировки/расчёта
 # площадей кеш пересчитывается, даже если исходный JSON не менялся.
-GROUPS_VERSION = 5
+GROUPS_VERSION = 7
 
 # Справочник МССК-элементов: соответствие кода МССК виду конструкции.
 MSSK_ELEMENTS_JSON = Path(__file__).resolve().parents[3] / "data" / "elements_mssk_nested.json"
@@ -405,8 +405,6 @@ def _element_kind(row: Dict[str, Any]) -> Optional[str]:
         return "slab"
 
     if ifc_class in _WALL_CLASSES:
-        if re.search(r"\bпилон|\bколонн", text):
-            return "column"
         if "парапет" in text:
             return "parapet"
         return "wall"
@@ -727,6 +725,21 @@ def _add_element(
     kind: Optional[str] = None,
 ) -> None:
     """Добавить элемент в подраздел с группировкой по наименованию."""
+    if kind == 'wall':
+        from ..vor_generation.thickness import parse
+        thickness = next((value for key in ('QTO::Qto_WallBaseQuantities::Width', 'RUS_Thickness',
+                          'RUS_Width', 'Толщина, мм', 'Ширина, мм', 'QTO_bbox::Толщина_мм')
+                          if (value := _num(row.get(key))) is not None and value > 0), None)
+        if thickness is None:
+            spec = parse(_element_name(row))
+            thickness = spec['values'][0] if spec and spec['mode'] == 'exact' else None
+        title = f'Толщина: {thickness:g} мм' if thickness is not None else 'Толщина не указана'
+        key = f'thickness:{node.key}:{title}'
+        child = next((child for child in node.children if child.key == key), None)
+        if child is None:
+            child = _GroupNode(level='geometry', key=key, title=title)
+            node.children.append(child)
+        node = child
     name = _element_name(row)
     name_key = f"name:{node.key}:{name}"
     for child in node.children:

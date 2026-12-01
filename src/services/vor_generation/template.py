@@ -425,10 +425,13 @@ def compact_resources(output, rows):
             result[-1][1].append(item)
         else:
             result.append((item, []))
+    from .mapping import classify_work
     flattened = []
     for parent, children in result:
         filled = [r for r in children if r.volume is not None and not r.hidden]
-        if len(filled) == 1 and parent.volume is not None and not parent.hidden:
+        if (len(filled) == 1 and parent.volume is not None and not parent.hidden
+                and classify_work(by_index[parent.src_index].name) != "embedded"
+                and by_index[parent.src_index].element_kind not in ("insulation", "seam")):
             child = filled[0]
             source = by_index[child.src_index]
             name = child.name_override or source.name

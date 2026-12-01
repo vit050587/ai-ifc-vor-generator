@@ -35,6 +35,18 @@ def compact_quantity_comment(cell, row, side, source_file, details, detail_rows)
     """Keep the popup brief and retain its full audit text on a separate sheet."""
     from openpyxl.comments import Comment
 
+    technical = ''
+    if side == 'generated':
+        from .quantity_comments import annotate, quantity_note
+        note = quantity_note({'code': (row.get('generatedRates') or {}).get('code'),
+                              'title': row.get('generatedWork') or row.get('work'),
+                              'volume_sources': [row.get('generatedVolumeSource'), row.get('modelReason'),
+                                                 row.get('generatedCalculation'), cell.comment.text if cell.comment else '']})
+        references = re.findall(r'ТСН(?:[-– ]2001\.3-\d+)?(?:,\s*техническая часть)?[,]?\s*пп?\.\s*\d+(?:\.\d+)*(?:\s*[-–,]\s*\d+(?:\.\d+)*)*', note)
+        if references:
+            technical = 'Техническая часть: ' + '; '.join(dict.fromkeys(references)) + '.'
+            annotate(cell, technical)
+
     key = (id(row), side)
     if key not in detail_rows:
         from openpyxl.styles import Alignment, Font, PatternFill
@@ -96,9 +108,11 @@ def compact_quantity_comment(cell, row, side, source_file, details, detail_rows)
         lines.append('Важно: противоречие в исходных данных; требуется проверка.')
     if quantity is None:
         lines.append('Нет объёма или сопоставленной позиции.')
+    if technical:
+        lines.append(technical)
     lines.append(f"Подробности: лист «Расчёты», строка {detail_rows[key]}.")
     cell.comment = Comment('\n'.join(lines), 'Расчёт объёма')
-    cell.comment.width, cell.comment.height = 420, 180
+    cell.comment.width, cell.comment.height = 420, 230 if technical else 180
 
 
 def reorder_comparison_sheet(sheet, order):

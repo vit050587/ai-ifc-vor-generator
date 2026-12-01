@@ -2466,6 +2466,9 @@ class SessionManager:
 
                 self._update_progress(session_id, 95, f"Запуск {run_number}: Сохранение результатов...")
             
+            result_name = 'ОБЩИЙ_Финальный_перечень_работ.xlsx' if processing_type == 'KR' else 'Финальный_перечень_работ.xlsx'
+            self.register_file(session_id, os.path.join(run_dir, result_name))
+
             # =====================================================================
             #  АВТОМАТИЧЕСКАЯ СБОРКА ФИНАЛЬНОГО JSON (ДО сбора файлов)
             # =====================================================================
@@ -2502,6 +2505,7 @@ class SessionManager:
                 from src.services.estimate_export import build as build_estimate
                 self._update_progress(session_id, 98, f"Запуск {run_number}: Сметная форма и проверка коэффициентов...")
                 estimate = build_estimate(run_dir, project_name=ifc_file_name)
+                self.register_file(session_id, os.path.join(run_dir, 'Смета_по_сформированному_перечню.xlsx'))
                 if estimate['warnings']:
                     logger.warning("Сметная форма: %s предупреждений", len(estimate['warnings']))
             except Exception as exc:

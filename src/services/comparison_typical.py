@@ -8,7 +8,7 @@ from openpyxl import load_workbook
 from .works_comparison.units import normalize_positions
 from .vor_generation.quantity import source_summary
 
-VERSION = 30
+VERSION = 32
 FILES = ('typical_generated.xlsx', 'typical_customer.xlsx')
 NATIVE_FILES = ('Сформированный_ВОР.xlsx', 'ВОР_заказчика.xlsx')
 
@@ -224,7 +224,11 @@ def compare_rows(generated, customer):
             populated = [item for item in equivalent if item.get('quantity') is not None]
             multiple_objects = len({scope(item) for item in populated})>1
             empty_variant = row.get('quantity') is None and bool(populated)
-            index = candidates.pop(0) if candidates and not multiple_objects and not empty_variant else None
+            # Blank template variants must pair with blanks, never consume a measured source row.
+            compatible = [i for i in candidates if (members['customer'][i].get('quantity') is None) == (row.get('quantity') is None)]
+            index = (compatible[0] if compatible else candidates[0] if candidates and not empty_variant else None) if not multiple_objects else None
+            if index is not None:
+                candidates.remove(index)
             if index is None and not empty_variant:
                 fallback = [i for i,candidate in enumerate(members['customer'])
                             if i not in used and (id(candidate) in foundation_links or key in object_targets)

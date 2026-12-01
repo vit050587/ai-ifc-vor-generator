@@ -40,7 +40,7 @@ def fingerprint(folder, template_path, session):
     inputs.extend(package.glob('*.py'))
     inputs.extend((package.parent / 'customer_documents').glob('*.py'))
     inputs.extend(package.parent / name for name in (
-        'comparison_typical.py','comparison_layout.py','comparison_ai_reason.py','comparison_wording.py','quantity_comments.py',
+        'final_report.py','comparison_typical.py','comparison_layout.py','comparison_ai_reason.py','comparison_wording.py','quantity_comments.py',
         'doc_pdf_parser.py','vor_parser.py','vor_comparison.py','pd_parser.py','ifc_quantities.py','construction_method.py',
         'estimate_parameter_comparison.py','stair_formwork.py','wall_formwork.py','tsn_quantity_rules.py',
         'ifc_raw_dump.py','ifc_geometry_quantities.py','group_excel.py','contact_formwork.py',

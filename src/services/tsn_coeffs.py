@@ -162,9 +162,15 @@ def candidates(pressmark):
     return out
 
 
-def docs():
+def docs(processing_type=None):
     _load()
-    return list(_DOCS)
+    if processing_type is None:
+        return list(_DOCS)
+    from src.core.modes import normalize_processing_type
+    mode = normalize_processing_type(processing_type)
+    # Separate the structural and architectural collections loaded by this app.
+    allowed = {'5', '6', '7', '9'} if mode in ('CS', 'AI') else {'8', '10', '11', '12', '13', '15', '26'} if mode == 'ARCH' else set()
+    return [doc for doc in _DOCS if re.search(r'-(\d+)$', doc['code']) and re.search(r'-(\d+)$', doc['code']).group(1) in allowed]
 
 
 def coef_text(it):

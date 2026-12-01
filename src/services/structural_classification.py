@@ -1,8 +1,8 @@
 """Explain the rectangular column/pylon checks quoted in the working-group file.
 
 Geometry takes priority when all conditions are confirmed. Otherwise the
-existing MSSK catalogue supplies the classification. Element height and
-world-axis bounding boxes are not section dimensions.
+existing MSSK catalogue supplies the classification. Missing clear storey
+height falls back to element height; bounding boxes are not section dimensions.
 """
 import math
 import re
@@ -31,19 +31,18 @@ def _first(row, keys):
 def _assess_geometry(row, model_kind=None):
     """Return auditable data for walls/columns, or None for other elements.
 
-    Raw dump QTO and RUS lengths are millimetres. Clear floor height is accepted
-    only from explicitly named properties with an explicit unit. Round/irregular
+    Raw dump QTO and RUS lengths are millimetres. Missing clear floor height
+    uses element height, with its source recorded. Round/irregular
     sections require a separate check and are never treated as rectangles.
     """
     cls = str(row.get('IfcClass') or row.get('Тип элемента') or '')
     text = ' '.join(str(row.get(k) or '') for k in
                     ('Name', 'Имя', 'ObjectType', 'Элемент_ЦИМ', 'RUS_MSSK_Element_Name'))
-    named = 'pylon' if re.search(r'пилон', text, re.I) else 'column' if re.search(r'колонн', text, re.I) else 'wall'
     if cls not in ('IfcWall', 'IfcWallStandardCase', 'IfcWallElementedCase', 'IfcColumn', 'IfcColumnStandardCase'):
         return None
     if re.search(r'парапет|приям|фундамент', text, re.I):
         return None
-    model_kind = model_kind or ('column' if 'Column' in cls or named != 'wall' else 'wall')
+    model_kind = 'column' if 'Column' in cls else 'wall'
     result = dict(guid=str(row.get('GlobalId') or ''), name=str(row.get('Name') or row.get('Имя') or ''),
                   storey=str(row.get('Этаж') or row.get('RUS_Level') or ''), model_kind=model_kind,
                   status='unverified', candidates=[], sources=[], a_mm=None, b_mm=None,
@@ -51,7 +50,7 @@ def _assess_geometry(row, model_kind=None):
     notes = []
     bearing = set()
     for key, value in row.items():
-        if re.search(r'(?:^|::)(?:LoadBearing|Несущая|Несущий|Несущая конструкция)$', str(key), re.I):
+        if re.search(r'(?:^|::|_)(?:LoadBearing|Несущая|Несущий|Несущая конструкция)$', str(key), re.I):
             value = str(value).strip().lower()
             if value in ('true', '1', 'да', 'yes'):
                 bearing.add(True)
@@ -71,11 +70,11 @@ def _assess_geometry(row, model_kind=None):
         result['message'] = 'Прямоугольное сечение не подтверждено; проверка по двум размерам неприменима.'
         return result
     if 'Wall' in cls:
-        first, fs = _first(row, ('QTO::Qto_WallBaseQuantities::Width', 'RUS_Thickness', 'RUS_Width'))
-        second, ss = _first(row, ('QTO::Qto_WallBaseQuantities::Length', 'RUS_Length'))
+        first, fs = _first(row, ('QTO::Qto_WallBaseQuantities::Width', 'RUS_Thickness', 'RUS_Width', 'QTO_Qto_WallBaseQuantities_Длина_Width_мм', 'Толщина, мм', 'Ширина, мм'))
+        second, ss = _first(row, ('QTO::Qto_WallBaseQuantities::Length', 'RUS_Length', 'QTO_Qto_WallBaseQuantities_Длина_Length_мм', 'Длина, мм'))
     else:
-        first, fs = _first(row, ('QTO::Qto_ColumnBaseQuantities::Width', 'RUS_Width'))
-        second, ss = _first(row, ('QTO::Qto_ColumnBaseQuantities::Depth', 'RUS_Height'))
+        first, fs = _first(row, ('QTO::Qto_ColumnBaseQuantities::Width', 'RUS_Width', 'QTO_Qto_ColumnBaseQuantities_Длина_Width_мм', 'Ширина_сечения_мм', 'Ширина, мм'))
+        second, ss = _first(row, ('QTO::Qto_ColumnBaseQuantities::Depth', 'RUS_Height', 'QTO_Qto_ColumnBaseQuantities_Длина_Depth_мм', 'Глубина_сечения_мм'))
     # Names supply a nominal section only if the numerical section is absent.
     if first is None or second is None:
         match = re.search(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xх×*]\s*(\d+(?:[.,]\d+)?)\s*мм\b', text, re.I)
@@ -95,6 +94,12 @@ def _assess_geometry(row, model_kind=None):
     if height is None:
         height_m, hs = _first(row, ('Высота_этажа_в_свету_м', 'Свойство::Geometry::ClearStoreyHeight_m'))
         height = height_m * 1000 if height_m is not None else None
+    if height is None:
+        keys = (('QTO::Qto_WallBaseQuantities::Height', 'RUS_Height', 'QTO_Qto_WallBaseQuantities_Длина_Height_мм', 'Высота, мм')
+                if 'Wall' in cls else ('QTO::Qto_ColumnBaseQuantities::Height', 'RUS_Length', 'QTO_Qto_ColumnBaseQuantities_Длина_Height_мм', 'Высота, мм'))
+        height, hs = _first(row, keys)
+        if height is not None:
+            notes.append('Высота этажа в свету не указана; использована высота элемента')
     result['clear_height_mm'] = height
     result['height_ratio'] = height/b if height is not None else None
     if hs:
@@ -105,18 +110,15 @@ def _assess_geometry(row, model_kind=None):
     candidates = []
     if ratio <= 2.5 or height is not None and height/b > 3:
         candidates.append('column')
-    if 2.5 <= ratio <= 4:
+    elif ratio <= 4:
         candidates.append('pylon')
-    if ratio > 4:
+    else:
         candidates.append('wall')
     result['candidates'] = candidates
     notes.insert(0, f'b/a = {ratio:g}' + (f'; hэт/b = {height/b:g}' if height is not None else ''))
     expected = {'column' if c == 'pylon' else c for c in candidates}
-    if len(expected) > 1:
-        result['status'] = 'ambiguous'
-        notes.append('Критерий hэт/b и критерий вытянутости сечения дают разные подразделы; требуется проверка проектировщиком')
-    elif result['load_bearing'] is True and height is not None and fs != 'Номинальное сечение из наименования, мм':
-        if model_kind not in expected or named != 'wall' and named not in candidates:
+    if result['load_bearing'] is True and height is not None and fs != 'Номинальное сечение из наименования, мм':
+        if model_kind not in expected:
             result['status'] = 'conflict'
             notes.append('Классификация модели расходится с геометрическими критериями')
         else:
@@ -148,7 +150,7 @@ def assess(row, model_kind=None):
     else:
         result['effective_kind'] = result['model_kind']
         result['basis'] = 'model'
-        result['basis_label'] = 'По IFC и наименованию: код МССК не определён'
+        result['basis_label'] = 'По классу IFC: код МССК не определён'
     result['message'] += f'. Итог: {LABELS.get(result["effective_kind"], result["effective_kind"])}. {result["basis_label"]}'
     return result
 

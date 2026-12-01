@@ -74,7 +74,7 @@ def _compare_sources(generated, customer, output_path, llm, section_context=None
             'filled_both':sum(row.get('generatedQuantity') is not None and row.get('customerQuantity') is not None for row in rows)}
 
 
-def _build(run_dir, output_path=None, template_path=None, session=None, llm=None):
+def _build(run_dir, output_path=None, template_path=None, session=None, llm=None, on_file=None):
     from .. import vor_comparison as vc
     from .typical_fill import OUTPUT_FILENAME, GENERATED_FILENAME, CUSTOMER_FILENAME
 
@@ -110,21 +110,29 @@ def _build(run_dir, output_path=None, template_path=None, session=None, llm=None
     generated_stats = builder.build_vor(str(raw), docs, str(generated), template_path=template_path,
                                         ifc_name=session.get('original_filename') or 'Модель IFC',
                                         prepared_index=index, prepared_template=prepared_template)
+    if on_file:
+        on_file(generated)
     customer_stats = customer_vor.build_customer_vor(
         str(vor_path), str(customer), template_path=template_path, elements_json_path=str(raw), raw_rows=vor_rows,
         prepared_rows=prepared_rows, prepared_rebar=docs.rebar, prepared_index=index, prepared_template=prepared_template,
         shared_rebar_scopes=generated_stats.get('shared_rebar_scopes', ()))
     # A source total shared on either side must have the same explicit group
     # in both workbooks. It cannot become a different construction by matching.
+    if on_file:
+        on_file(customer)
     shared = sorted(set(generated_stats.get('shared_rebar_scopes', ())) |
                     set(customer_stats.get('shared_rebar_scopes', ())))
     if set(shared) != set(generated_stats.get('shared_rebar_scopes', ())):
         generated_stats = builder.build_vor(str(raw), docs, str(generated), template_path=template_path,
             ifc_name=session.get('original_filename') or 'Модель IFC', prepared_index=index,
             prepared_template=prepared_template, shared_rebar_scopes=shared)
+        if on_file:
+            on_file(generated)
     result = _compare_sources(generated, customer, output_path or root / OUTPUT_FILENAME, llm,
         section_context=dict(index=index, docs=docs, template_path=template_path, prepared_template=prepared_template,
                              vor_path=str(vor_path), ifc_name=session.get('original_filename') or 'Модель IFC'))
+    if on_file:
+        on_file(result["file"])
     result.update(source_files=[{'kind':'generated','file':str(generated)},
                                 {'kind':'customer','file':str(customer)}],
                   generated=generated_stats, customer=customer_stats, formation='ifc_documents',
@@ -136,7 +144,7 @@ def _build(run_dir, output_path=None, template_path=None, session=None, llm=None
     return result
 
 
-def build(run_dir, output_path=None, template_path=None, session=None, llm=None, force=False):
+def build(run_dir, output_path=None, template_path=None, session=None, llm=None, force=False, on_file=None):
     """Original IFC/document formation and workbook comparison, reusing unchanged results."""
     from . import formation_cache
     root = Path(run_dir)
@@ -150,7 +158,7 @@ def build(run_dir, output_path=None, template_path=None, session=None, llm=None,
             cached = formation_cache.load(root, key)
             if cached is not None:
                 return cached
-        result = _build(run_dir, output_path=output_path, template_path=template_path, session=session, llm=llm)
+        result = _build(run_dir, output_path=output_path, template_path=template_path, session=session, llm=llm, on_file=on_file)
         result['cacheHit'] = False
         if use_cache:
             formation_cache.save(root, key, result)

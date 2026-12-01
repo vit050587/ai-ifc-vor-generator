@@ -535,7 +535,7 @@ def _output_row(row: template.TemplateRow,
 def _fill_rows(rows: List[template.TemplateRow], elements: List[Element],
                ctx: _Context, kind: Optional[str] = None,
                part: Optional[str] = None, share: float = 1.0,
-               thickness: Optional[int] = None, _banded=False) -> List[template.OutputRow]:
+               thickness: Optional[int] = None) -> List[template.OutputRow]:
     """Заполняет строки (работы + ресурсы) одного блока/подраздела.
 
     Строки-работы арматуры («…стержней» / «…каркасов») и бетонирования получают
@@ -553,26 +553,11 @@ def _fill_rows(rows: List[template.TemplateRow], elements: List[Element],
     ``share`` — доля группы в общем объёме конструкций (при разбивке по
     геометрии); ``thickness`` — толщина конструкции блока (мм).
     """
-    from .stair_grouping import needs_bands, source_band, element_band, band_heading, band_rebar, adapt_template
     source_rows = documents.customer_rows(ctx.docs)
     scoped_source = [row for row in source_rows if row.kind == kind and (not part or not row.part or row.part == part)]
-    if not _banded and rows and needs_bands(source_rows, kind, part):
-        from dataclasses import replace
-        bands = {source_band(row.section) for row in scoped_source} | {element_band(el) for el in elements}
-        output = []
-        for band in ('first', 'upper', 'general'):
-            if band not in bands:
-                continue
-            members = [el for el in elements if element_band(el) == band]
-            band_source = [row for row in scoped_source if source_band(row.section) == band]
-            band_docs = replace(ctx.docs, rebar=band_rebar(ctx.docs.rebar, band),
-                                vor_rows=[row for row in ctx.docs.vor_rows if source_band(row.get('section')) == band],
-                                prepared_customer_rows=band_source)
-            output.append(band_heading(rows, band))
-            output.extend(_fill_rows(adapt_template(rows, band_source), members,
-                                     _Context(ctx.index, band_docs, ctx.ifc_name), kind, part, share, thickness, _banded=True))
-        return output
     agg = aggregate(elements)
+    from .customer_vor import _embedded_specs
+    embedded_specs = _embedded_specs(scoped_source)
     buckets = documents.rebar_buckets(ctx.docs.rebar, kind, part, thickness, share)
     rows = template.with_release_work(rows, buckets)
     if kind in ('insulation', 'seam') and ctx.docs.vor_rows:
@@ -698,6 +683,11 @@ def _fill_rows(rows: List[template.TemplateRow], elements: List[Element],
                                                    has_bars_work, has_frames_work)
                 category = "rebar"
                 dynamic = True
+            elif qk == "embedded" and embedded_specs:
+                items = {name: volume * share for name, volume in embedded_specs}
+                category = "embedded"
+                dynamic = True
+                fills[row.index] = (sum(items.values()), ctx.ref_vor)
             elif qk == "concrete":
                 concrete_specs = _concrete_specs(subset(component)[0])
                 if concrete_specs:
@@ -714,21 +704,23 @@ def _fill_rows(rows: List[template.TemplateRow], elements: List[Element],
         output.append(template.OutputRow(src_index=row.index,
                                          label=row.number if mapping.rebar_bucket(row.name) == 'releases' else None,
                                          name_override=row.name if mapping.stair_component(row.name) == 'combined' or mapping.rebar_bucket(row.name) == 'releases' else None,
-                                         volume=round(sum(items.values()), 2) if items else None,
-                                         justification=ref if items else None))
+                                         volume=round(sum(items.values()), 5 if category == "embedded" else 2) if items else None,
+                                         justification=ref if items else None,
+                                         extra={3:"т"} if category == "embedded" else {}))
         sample = _resource_sample(children, category) or row.index
         ordered = sorted(items.items(), key=documents.rebar_sort_key) if category == "rebar" \
             else list(items.items())
         number = 0
         for key, volume in ordered:
             number += 1
-            name = documents.rebar_label(*key) if category == "rebar" \
+            name = documents.rebar_label(*key) if category == "rebar" else key if category == "embedded" \
                 else mapping.concrete_label(key)
             output.append(template.OutputRow(
                 src_index=sample, label=f"{row.number}.{number}", name_override=name,
-                volume=round(volume, 2), justification=ref))
+                volume=round(volume, 5 if category == "embedded" else 2), justification=ref,
+                extra={3:"т"} if category == "embedded" else {}))
         for child in children:
-            if child.kind == "resource" and mapping.classify_resource(child.name) == category:
+            if child.kind == "resource" and (mapping.classify_resource(child.name) == category or category == "embedded"):
                 continue  # заменена динамической строкой
             label = None
             if child.kind == "resource":
@@ -933,6 +925,8 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
 
     from .source_rebar import copy_rebar, shared_heading
     pending_rebar = copy_rebar(output, rows, docs.rebar, ctx.ref_vor, shared_scopes=shared_rebar_scopes)
+    from .customer_scope import copy_embedded
+    copy_embedded(output, source_rows, rows, ctx.ref_vor)
     from .source_auxiliary import copy_auxiliary
     copy_auxiliary(output, source_rows, rows, ctx.ref_vor)
     from .customer_scope import assign_subsections, preserve_remaining

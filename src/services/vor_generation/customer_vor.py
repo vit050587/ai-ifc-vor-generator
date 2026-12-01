@@ -44,7 +44,7 @@ _INSULATION_WORDS = ("праймер", "мембран", "пенополисти
 # Слова-признаки закладных деталей (металлопрокат: пластины, уголки, швеллеры и
 # т. п.). Учитываются только для строк в тоннах — так они не путаются с
 # изоляционными материалами и арматурой.
-_EMBEDDED_WORDS = ("закладн", "пластин", "уголок", "швеллер", "двутавр",
+_EMBEDDED_WORDS = ("закладн", "пластин", "уголок", "уголк", "швеллер", "двутавр",
                    "полос", "прокат", "листов")
 # Слова-признаки материалов деформационного шва. В ВОР заказчика они идут под
 # подзаголовками «Деформационные швы …» (в зоне бетонной подготовки / ФП / стен
@@ -378,6 +378,11 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
             external_scope=row.get("external_scope", ""),
             construction_method=row.get("construction_method", ""),
         ))
+        if 'стяжк' in name.lower() and result[-1].part != 'above':
+            result[-1].kind = 'insulation'
+            result[-1].category = 'insulation'
+            result[-1].orientation = 'horizontal'
+            result[-1].part = result[-1].part or 'underground'
         if 'термовкладыш' not in name.lower() and re.search('теплоизоляц|утеплен|пенополист', name, re.I):
             result[-1].kind = 'insulation'
             result[-1].category = 'insulation'
@@ -746,7 +751,7 @@ def _resource_sample(children: List[template.TemplateRow], category: str) -> Opt
 def _fill_rows(children: List[template.TemplateRow], group_rows: List[CustomerRow],
                fallback_rows: List[CustomerRow], ctx: _Context,
                kind: Optional[str], part: Optional[str],
-               share: float, thickness: Optional[int] = None, _banded=False) -> List[template.OutputRow]:
+               share: float, thickness: Optional[int] = None) -> List[template.OutputRow]:
     """Заполняет строки одного блока/подраздела типового ВОР.
 
     Строки-работы арматуры («…стержней» / «…каркасов»), бетонирования и
@@ -757,20 +762,6 @@ def _fill_rows(children: List[template.TemplateRow], group_rows: List[CustomerRo
     (пластины, уголки и т. п.). Статические строки шаблона под этими работами
     заменяются.
     """
-    from .stair_grouping import needs_bands, source_band, band_heading, band_rebar, adapt_template
-    if not _banded and children and needs_bands([*group_rows, *fallback_rows], kind, part):
-        bands = {source_band(row.section) for row in [*group_rows, *fallback_rows]}
-        output = []
-        for band in ('first', 'upper', 'general'):
-            if band not in bands:
-                continue
-            members = [row for row in group_rows if source_band(row.section) == band]
-            fallback = [row for row in fallback_rows if source_band(row.section) == band]
-            output.append(band_heading(children, band))
-            output.extend(_fill_rows(adapt_template(children, members), members, fallback,
-                                     _Context(band_rebar(ctx.rebar, band), ctx.ref_vor),
-                                     kind, part, share, thickness, _banded=True))
-        return output
     buckets = documents.rebar_buckets(ctx.rebar, kind, part, thickness, share)
     children = template.with_release_work(children, buckets)
     embedded_specs = _embedded_specs(group_rows)
@@ -1271,6 +1262,8 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
     filled = sum(item.volume is not None for item in output)
     from .source_rebar import copy_rebar, shared_heading
     pending_rebar = copy_rebar(output, trows, rebar, ctx.ref_vor, shared_scopes=shared_rebar_scopes)
+    from .customer_scope import copy_embedded
+    copy_embedded(output, rows, trows, ctx.ref_vor)
     from .source_auxiliary import copy_auxiliary
     copy_auxiliary(output, rows, trows, ctx.ref_vor)
     mapped_sources, preserved_sources = preserve_remaining(output, [r for r in rows if r.category != 'rebar'], trows, ctx.ref_vor)

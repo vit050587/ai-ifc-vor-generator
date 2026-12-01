@@ -832,6 +832,10 @@ def get_status(session_id: str):
               type: string
             hasResults:
               type: boolean
+            files:
+              type: array
+              items:
+                $ref: '#/definitions/SessionFile'
       400:
         description: Некорректный ID сессии
       404:
@@ -866,6 +870,7 @@ def get_status(session_id: str):
         progress_message=s.get("progress_message", ""),
         error=s.get("error"),
         has_results=s.get("has_results", False),
+        files=s.get("files", []),
     ))
 
 
@@ -3183,7 +3188,8 @@ def typical_vor(session_id: str):
                 return _pd_jsonify({"status":"none"})
         else:
             res = typical_fill.build(run_dir, session=_get_manager().get(session_id),
-                force=request.args.get("rebuild", "").lower() in ("1", "true", "yes"))
+                force=request.args.get("rebuild", "").lower() in ("1", "true", "yes"),
+                on_file=lambda path: _get_manager().register_file(session_id, str(path)))
             saved_comparisons.save(run_dir, res)
         _get_manager().register_file(session_id, res["file"])
         labels = {"generated":"Сформированная ВОР в типовой форме", "customer":"ВОР заказчика в типовой форме"}
@@ -3195,6 +3201,13 @@ def typical_vor(session_id: str):
                           "download_url":f"/ifc-vor/api/session/{session_id}/download/{filename}",
                           "preview_url":f"/ifc-vor/api/session/{session_id}/preview_result/{filename}"})
         res["files"] = files
+        from src.services import final_report
+        try:
+            res["reportSummary"] = final_report.build(run_dir)["summary"]
+        except ValueError:
+            if not saved_only:
+                raise
+            res["reportSummary"] = None
         name = os.path.basename(res["file"])
         res.update(status="ready", file=name, download_url=f"/ifc-vor/api/session/{session_id}/download/{name}")
         return _pd_jsonify(res)
@@ -3228,9 +3241,9 @@ def session_final_report(session_id):
             output = final_report.export(folder, data.get('rowIds'), data.get('tolerances'))
             return send_file(output, as_attachment=True, download_name='Итоговый_отчёт.xlsx',
                              mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-        if not all(isinstance(data.get(k), str) for k in ('rowId','reason','decision')):
-            return jsonify(detail='Укажите строку, причину и решение экспертизы'), 400
-        return jsonify(final_report.save(folder, data['rowId'], data['reason'], data['decision']))
+        if not all(isinstance(data.get(k), str) for k in ('rowId','decision')) or not isinstance(data.get('reason', 'none'), str):
+            return jsonify(detail='Укажите строку и решение экспертизы'), 400
+        return jsonify(final_report.save(folder, data['rowId'], data.get('reason', 'none'), data['decision'], data.get('comment')))
     except ValueError as error:
         return jsonify(detail=str(error)), 400
 
@@ -3466,7 +3479,7 @@ def get_tsn_docs():
     """
     try:
         from src.services import tsn_coeffs
-        return _pd_jsonify({"docs": tsn_coeffs.docs()})
+        return _pd_jsonify({"docs": tsn_coeffs.docs(request.args.get("processing_type"))})
     except Exception as e:
         return _pd_jsonify({"docs": [], "error": str(e)})
 

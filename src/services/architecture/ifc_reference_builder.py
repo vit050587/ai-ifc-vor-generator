@@ -173,6 +173,10 @@ def _determine_building_element_name(
         лестничная площадка) — название позиции ЦС (см. _CS_SPECIAL_TYPES);
       * иначе — ru_type (или name, если ru_type пуст).
     """
+    from src.services.structural_classification import assess, LABELS
+    check = assess(element_data) if element_data is not None else None
+    if check and check['basis'] == 'geometry':
+        return LABELS[check['candidates'][0]]
     if is_hydro_vertical(ru_type, name, ifc_type):
         return 'Вертикальная гидроизоляция'
     if is_hydro_horizontal(ru_type, name, ifc_type):
@@ -767,6 +771,7 @@ def extract_elements_from_ifc(ifc_path: str, output_folder: str, processing_type
     smetchik_cols.extend(col for col in HEIGHT_FIELDS if col in df.columns)
     smetchik_cols.extend(col for col in df.columns if str(col).startswith(('Количество::', 'ТСН::', 'Свойство::ТСН::', 'QTO_geom::', 'Геометрия_')))
 
+    smetchik_cols.extend(col for col in df.columns if re.search(r'LoadBearing|ClearStoreyHeight|Высота_этажа_в_свету', str(col), re.I) and col not in smetchik_cols)
     # Оставляем только существующие колонки, убираем дубликаты
     existing_cols = []
     seen = set()
@@ -1695,6 +1700,7 @@ def build_reference_from_pdf(df: pd.DataFrame, output_folder: str, processing_ty
         if col in ('Ширина, мм', 'Длина, мм', 'Высота, мм', 'Периметр, м', 'Площадь, м2', 'Объём, м3'):
             smetchik_cols.append(col)
 
+    smetchik_cols.extend(col for col in df.columns if re.search(r'LoadBearing|ClearStoreyHeight|Высота_этажа_в_свету', str(col), re.I) and col not in smetchik_cols)
     # Оставляем только существующие колонки, убираем дубликаты
     existing_cols = []
     seen = set()

@@ -2130,6 +2130,7 @@ def zero_step(ifc_file, output_folder=None, write_full_data=True, processing_typ
     smetchik_cols.extend(col for col in HEIGHT_FIELDS if col in df.columns)
     smetchik_cols.extend(col for col in df.columns if str(col).startswith(('Количество::', 'ТСН::', 'Свойство::ТСН::')))
 
+    smetchik_cols.extend(col for col in df.columns if re.search(r'LoadBearing|ClearStoreyHeight|Высота_этажа_в_свету', str(col), re.I) and col not in smetchik_cols)
     existing_cols = [col for col in smetchik_cols if col in df.columns]
 
     df_smetchik = df[existing_cols].copy()

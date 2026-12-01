@@ -360,7 +360,11 @@ def clean_element_name(name: str) -> str:
 
 
 # ========== Classification Functions ==========
-def get_ifc_type(type_ru: str, name: str, mssk_name: str = "") -> str:
+def get_ifc_type(type_ru: str, name: str, mssk_name: str = "", row=None) -> str:
+    from src.services.structural_classification import assess
+    check = assess(row) if row is not None else None
+    if check and check["basis"] == "geometry":
+        return "IfcWall" if check["effective_kind"] == "wall" else "IfcColumn"
     # Geometry follows the known MSSK group even when exported as IfcWall.
     if re.search(r"^(?:колонн|пилон)", mssk_name.strip(), re.I):
         return 'IfcColumn'
@@ -387,8 +391,10 @@ def get_ifc_type(type_ru: str, name: str, mssk_name: str = "") -> str:
     if any(w in name_lower for w in ['плм', 'лмн', 'площадк']):
         return 'IfcSlab'
     
-    if any(w in name_lower for w in ['колонн', 'пилон']):
+    if 'ifccolumn' in type_lower:
         return 'IfcColumn'
+    if 'ifcwall' in type_lower:
+        return 'IfcWall'
     if any(w in name_lower for w in ['стен', 'парапет']):
         return 'IfcWall'
     if any(w in name_lower for w in ['балк', 'ригел', 'перемычк']):
@@ -432,11 +438,11 @@ def is_hydro_horizontal(type_ru: str, name: str, ifc_type: str) -> bool:
     return has_hydro and has_fundament_or_slab
 
 
-def determine_subsection(type_ru: str, name: str, part: str) -> str:
+def determine_subsection(type_ru: str, name: str, part: str, row=None) -> str:
     name_lower = name.lower() if name else ''
     type_lower = type_ru.lower() if type_ru else ''
     
-    temp_ifc_type = get_ifc_type(type_ru, name)
+    temp_ifc_type = get_ifc_type(type_ru, name, row=row)
     
     if 'ifcproxy' in type_lower or 'proxy' in type_lower:
         return '__OTHER__'
@@ -496,6 +502,9 @@ def determine_subsection(type_ru: str, name: str, part: str) -> str:
                    'Цоколь': 'Цокольная часть здания. Лестницы'}
         return mapping.get(part, 'Надземная часть здания. Лестничные марши')
     
+    if temp_ifc_type in ('IfcWall', 'IfcColumn'):
+        type_lower = temp_ifc_type.lower()
+        name_lower = 'стены' if temp_ifc_type == 'IfcWall' else 'колонны'
     part_structure = SECTION_STRUCTURE.get(part)
     if part_structure:
         for section in part_structure['sections']:
@@ -529,8 +538,8 @@ class ElementData:
         self.type_ru = row.get(headers[type_ru_idx], 'Неизвестно') if type_ru_idx >= 0 else 'Неизвестно'
         self.name = row.get(headers[name_idx], '') if name_idx >= 0 else ''
         self.part = row.get('Часть здания', 'Надземная')
-        self.subsection = determine_subsection(self.type_ru, self.name, self.part)
-        self.ifc_type = get_ifc_type(self.type_ru, self.name)
+        self.subsection = determine_subsection(self.type_ru, self.name, self.part, row=row)
+        self.ifc_type = get_ifc_type(self.type_ru, self.name, row=row)
 
 
 def _find_volume_columns(columns) -> List[str]:
@@ -801,10 +810,10 @@ def group_elements(rows: List[Dict[str, Any]], headers: List[str], use_new_group
         type_ru = str(row.get('Тип элемента', ''))
         name = str(row.get('Имя', ''))
         part = row['_part']
-        return determine_subsection(type_ru, name, part)
+        return determine_subsection(type_ru, name, part, row=row)
 
     def get_ifc_type_row(row):
-        return get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')))
+        return get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')), row=row)
 
     df['_part'] = df['Этаж'].apply(get_part) if 'Этаж' in df.columns else 'Надземная'
     df['_subsection'] = df.apply(get_subsection, axis=1)
@@ -923,7 +932,7 @@ def group_elements(rows: List[Dict[str, Any]], headers: List[str], use_new_group
                         e = ElementData(idx, row, headers)
                         e.part = part
                         e.subsection = subsection['key']
-                        e.ifc_type = get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')))
+                        e.ifc_type = get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')), row=row)
                         elems.append(e)
                     
                     _add_geometry_groups(sub_group, elems, headers, volume_col, use_new_grouping=use_new_grouping)
@@ -1022,7 +1031,7 @@ def group_elements_mssk(rows: List[Dict[str, Any]], headers: List[str],
         df[volume_col] = pd.to_numeric(df[volume_col], errors='coerce').fillna(0)
 
     def get_ifc_type_row(row):
-        return get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')))
+        return get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')), row=row)
 
     # Часть здания — приоритет числового индикатора «Этаж», при его
     # отсутствии — по «Тип_этажа» (см. get_building_part).
@@ -1089,6 +1098,11 @@ def group_elements_mssk(rows: List[Dict[str, Any]], headers: List[str],
             else:
                 key = '__OTHER__'
                 meta = (OTHER_LABEL, float('inf'))
+            from src.services.structural_classification import assess, LABELS
+            check = assess(rows[idx])
+            if check and check['basis'] == 'geometry':
+                label = LABELS[check['candidates'][0]]
+                key, meta = 'geometry__' + label, (label, meta[1])
             mssk_groups[key].append(idx)
             mssk_meta[key] = meta
 
@@ -1135,7 +1149,7 @@ def group_elements_mssk(rows: List[Dict[str, Any]], headers: List[str],
                     row = rows[idx]
                     e = ElementData(idx, row, headers)
                     e.part = part
-                    e.ifc_type = get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')), mssk_name=name)
+                    e.ifc_type = get_ifc_type(str(row.get('Тип элемента', '')), str(row.get('Имя', '')), mssk_name=name, row=row)
                     elems.append(e)
 
                 # level_offset=0 (родитель — группа материала L3):
@@ -1568,6 +1582,11 @@ def group_elements_ar(rows: List[Dict[str, Any]], headers: List[str]) -> List[Di
             else:
                 key = '__OTHER__'
                 meta = (ELEMENTS_OTHER_LABEL, float('inf'))
+            from src.services.structural_classification import assess, LABELS
+            check = assess(rows[idx])
+            if check and check['basis'] == 'geometry':
+                label = LABELS[check['candidates'][0]]
+                key, meta = 'geometry__' + label, (label, meta[1])
             mssk_groups[key].append(idx)
             mssk_meta[key] = meta
 
@@ -1756,9 +1775,9 @@ def _get_cached_or_compute(input_excel_path: str, output_dir: str,
     json_output = output_dir / f"{base_name}_grouped{suffix}.json"
     
     if not force_recompute and os.path.exists(str(excel_output)) and os.path.exists(str(json_output)):
-        from src.services import column_section
+        from src.services import column_section, structural_classification
         input_mtime = max(os.path.getmtime(str(input_path)), os.path.getmtime(__file__),
-                          os.path.getmtime(column_section.__file__))
+                          os.path.getmtime(column_section.__file__), os.path.getmtime(structural_classification.__file__))
         output_mtime = os.path.getmtime(str(excel_output))
         
         if output_mtime >= input_mtime:
