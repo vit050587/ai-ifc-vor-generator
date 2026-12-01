@@ -20,25 +20,23 @@
     if(g==null&&c==null)return 'empty';
     if(g==null)return 'customer';
     if(c==null)return 'expert';
-    if(row.quantityComparisonStatus==='partial_data'||['ifc_quantity_incomplete','project_quantity_incomplete','quantity_estimate'].includes(row.status))return 'different';
     const name=(row.work||row.generatedWork||row.customerWork||'').toLowerCase();
     const family=/арматур|стержн|каркас/.test(name)?'rebar':/опалуб/.test(name)?'formwork':/бетон/.test(name)?'concrete':/шт/.test(row.unit||'')?'pieces':'other';
     const difference=Math.abs(g-c);
-    if(difference<0.000001)return 'matched';
+    if(g===c)return 'matched';
     return c!==0&&difference/Math.abs(c)*100<=tolerances[family]+1e-10?'tolerance':'different';
   }
   function typicalRowState(row, tolerances){
     const state=typicalQuantityState(row,tolerances);
-    return ['matched','tolerance'].includes(state)&&row.parameterComparison&&['mismatch','missing_data'].includes(row.parameterComparison.status)?'different':state;
+    return ['matched','tolerance'].includes(state)&&(['mismatch','missing_data'].includes(row.parameterComparison?.status)||row.status==='group_composition_difference')?'different':state;
   }
   function typicalDeviationReason(row,tolerances){
     const state=typicalQuantityState(row,tolerances),reasons=[];
     if(state==='empty')reasons.push('Нет данных об объёмах');
     else if(state==='customer')reasons.push('Нет объёма экспертизы');
     else if(state==='expert')reasons.push('Нет объёма заказчика');
-    else if(row.status==='quantity_estimate')reasons.push('Объём рассчитан оценочно');
-    else if(row.quantityComparisonStatus==='partial_data'||['ifc_quantity_incomplete','project_quantity_incomplete'].includes(row.status))reasons.push('Неполные данные об объёме');
     else if(state==='different')reasons.push('Объём за пределами допуска');
+    if(row.status==='group_composition_difference')reasons.push('Различается состав группы');
     const parameters=row.parameterComparison||{};
     if(['mismatch','missing_data'].includes(parameters.status)){
       const details=(parameters.differences||[]).map(item=>`${item.label}: у заказчика — ${item.customer||'не указано'}, у экспертизы — ${item.generated||'не указано'}`);
@@ -73,7 +71,7 @@
   function mountReport(data,sid,API_BASE){
     const rows=data.comparisonRows||[],reviews=data.expertReviews||{};
     const reasons=data.reviewReasons||{},decisions=data.reviewDecisions||{};
-    const tolerances={concrete:3,formwork:3,rebar:3,pieces:0,other:3};
+    const tolerances={...(data.summary?.tolerances||{concrete:3,formwork:3,rebar:3,pieces:0,other:3})};
     const labels={matched:'Совпало',tolerance:'В допуске',different:'Отклонение',expert:'Только у экспертизы',customer:'Только у заказчика',empty:'Нет данных'};
     const classes={matched:'s-m',tolerance:'s-t',different:'s-b',expert:'s-o',customer:'s-o',empty:'s-u'};
     const colors={matched:'ok',tolerance:'tol',different:'bad',expert:'only',customer:'only',empty:'unit'};
@@ -82,7 +80,7 @@
     const tbody=byId('tb'),kpis=byId('kpis'),aside=byId('aside'),card=byId('card'),tip=byId('tip');
     const scrollArea=document.querySelector('.wrap'),slider=document.querySelector('[data-horizontal-scroll]');
     let selectedStatus='',selected=null,visibleRowIds=[];
-    const message=byId('message'),hint=message.textContent;
+    const message=byId('message'),hint=data.summary?.explanation||message.textContent;message.textContent=hint;
     const options=(items,value)=>'<option value="">Выберите из списка</option>'+Object.entries(items).map(([key,label])=>`<option value="${esc(key)}" ${key===value?'selected':''}>${esc(label)}</option>`).join('');
     const closeCard=()=>{aside.style.display='none';selected=null;render();};
     const close=()=>parent.postMessage({type:'close-final-report'},location.origin);
@@ -107,36 +105,43 @@
       const counts=Object.fromEntries(Object.keys(labels).map(key=>[key,0]));rows.forEach(row=>counts[typicalRowState(row,tolerances)]++);
       kpis.innerHTML=`<button type="button" class="kpi total ${selectedStatus===''?'on':''}" data-status="" aria-pressed="${selectedStatus===''}" style="border-left-color:var(--navy)"><b>${rows.length}</b><span>Всего позиций<br>с данными: ${rows.length-counts.empty}</span></button>`+Object.entries(labels).map(([key,label])=>`<button type="button" class="kpi ${selectedStatus===key?'on':''}" data-status="${key}" aria-pressed="${selectedStatus===key}" style="border-left-color:var(--${colors[key]})"><b>${counts[key]}</b><span>${label}</span></button>`).join('');
       const query=byId('q').value.toLocaleLowerCase('ru'),onlyBad=byId('onlyBad').checked,hideEmpty=byId('hideEmpty').checked;
-      let html='',scope='';visibleRowIds=[];
+      let html='',scope=['','','',''];visibleRowIds=[];
+      const visible=new Set(rows.filter(row=>{
+        const state=typicalRowState(row,tolerances);
+        return (!selectedStatus||state===selectedStatus)&&!(hideEmpty&&state==='empty'||onlyBad&&['empty','matched','tolerance'].includes(state))&&
+          (!query||['work','generatedWork','customerWork','elementGroup','displayGroup','section','subsection','part','code'].map(k=>row[k]||'').join(' ').toLocaleLowerCase('ru').includes(query));
+      }).map(row=>row.reviewId));
+      rows.forEach(row=>{if(visible.has(row.reviewId)&&row.parentReviewId)visible.add(row.parentReviewId);});
       rows.forEach((row,index)=>{
+        if(!visible.has(row.reviewId))return;
         const state=typicalRowState(row,tolerances),review=typicalReview(row,reviews,tolerances);
-        if(selectedStatus&&state!==selectedStatus)return;
-        if(hideEmpty&&state==='empty'||onlyBad&&['empty','matched','tolerance'].includes(state))return;
-        if(query&&!['work','generatedWork','customerWork','elementGroup','section','subsection','part','code'].map(k=>row[k]||'').join(' ').toLocaleLowerCase('ru').includes(query))return;
         visibleRowIds.push(row.reviewId);
-        const heading=[row.part,row.section,row.subsection].filter(Boolean).join(' / ');
-        if(heading!==scope){scope=heading;html+=`<tr class="sec"><td colspan="15">${esc(heading||'Без раздела')}</td></tr>`;}
+        const hierarchy=[row.part||'',row.section||'',row.subsection||'',row.displayGroup??row.elementGroup??''];
+        const changed=hierarchy.findIndex((value,level)=>value!==scope[level]);
+        if(changed>=0)hierarchy.forEach((value,level)=>{if(level>=changed&&value)html+=`<tr class="sec level-${level}"><td colspan="14">${esc(value)}</td></tr>`;});
+        scope=hierarchy;
         const g=row.generatedQuantity,c=row.customerQuantity,delta=g==null||c==null?null:g-c,percent=delta==null||c===0?null:delta/Math.abs(c)*100;
-        const bad=typicalQuantityState(row,tolerances)==='different',cl=value=>`<div class="cl">${esc(value||'—')}</div>`;
-        html+=`<tr class="r ${selected===index?'sel':''}" data-i="${index}" tabindex="0" aria-label="${esc(row.work||row.generatedWork||row.customerWork||'Работа')}"><td class="c">${cl(row.elementGroup)}</td><td class="c">${esc(row.code||'')}</td><td>${cl(row.work||row.generatedWork||row.customerWork)}</td><td class="c">${esc(c==null?'—':row.unit)}</td><td class="c">${esc(g==null?'—':row.unit)}</td><td class="c">${number(c)}</td><td class="c">${number(g)}</td><td class="c ${bad?'neg':''}">${delta>0?'+':''}${number(delta)}</td><td class="c ${bad?'neg':''}">${percent>0?'+':''}${number(percent)}${percent==null?'':'%'}</td><td class="c"><span class="pill ${classes[state]}">${labels[state]}</span></td><td class="t">${cl(typicalDeviationReason(row,tolerances))}</td><td class="t">${cl(reasons[review.reason]||'Не указана')}</td><td class="t">${cl(decisions[review.decision]||'Не рассмотрено')}</td><td class="t">${cl(row.customerVolumeSource||row.customerReason)}</td><td class="t">${cl(row.generatedVolumeSource||row.modelReason)}</td></tr>`;
+        const quantityState=typicalQuantityState(row,tolerances),volumeClass=['matched','tolerance'].includes(quantityState)?'pos':quantityState==='different'?'neg':'',cl=value=>`<div class="cl">${esc(value||'—')}</div>`;
+        html+=`<tr class="r ${selected===index?'sel':''}" data-i="${index}" tabindex="0" aria-label="${esc(row.work||row.generatedWork||row.customerWork||'Работа')}"><td class="c">${cl(row.sections||'Все секции')}</td><td class="c">${esc(row.displayCode||row.code||'')}</td><td>${cl(row.work||row.generatedWork||row.customerWork)}</td><td class="c">${esc(c==null?'—':row.unit)}</td><td class="c">${esc(g==null?'—':row.unit)}</td><td class="c ${volumeClass}">${number(c)}</td><td class="c ${volumeClass}">${number(g)}</td><td class="c ${volumeClass}">${delta>0?'+':''}${number(delta)}</td><td class="c ${volumeClass}">${percent>0?'+':''}${number(percent)}${percent==null?'':'%'}</td><td class="c"><span class="pill ${classes[state]}">${labels[state]}</span></td><td class="t">${cl(typicalDeviationReason(row,tolerances))}</td><td class="t">${cl(decisions[review.decision]||'Не рассмотрено')}</td><td class="t">${cl(row.customerVolumeSource||row.customerReason)}</td><td class="t">${cl(row.generatedVolumeSource||row.modelReason)}</td></tr>`;
       });
-      tbody.innerHTML=html||'<tr><td colspan="15">По выбранным условиям позиции не найдены</td></tr>';
+      tbody.innerHTML=html||'<tr><td colspan="14">По выбранным условиям позиции не найдены</td></tr>';
       mark();syncSlider();
     }
     function openCard(index){
       selected=index;const row=rows[index],review=typicalReview(row,reviews,tolerances),state=typicalRowState(row,tolerances);
       aside.style.display='block';aside.setAttribute('aria-label','Решение по работе');
       const block=(label,text)=>`<h4>${label}</h4><div class="txt">${esc(text||'—')}</div>`;
-      card.innerHTML=`<h3>${esc(row.work||row.generatedWork||row.customerWork)}</h3><div class="hint">${esc(row.elementGroup)} · № ${esc(row.code)} · <span class="pill ${classes[state]}">${labels[state]}</span></div>`+
+      card.innerHTML=`<h3>${esc(row.work||row.generatedWork||row.customerWork)}</h3><div class="hint">${esc(row.displayGroup??row.elementGroup)} · № ${esc(row.displayCode||row.code)} · <span class="pill ${classes[state]}">${labels[state]}</span></div>`+
+        (row.displayGroup!==undefined&&row.displayGroup!==row.elementGroup?block('Группа в исходных данных',row.elementGroup):'')+
         block('Причина отклонения',typicalDeviationReason(row,tolerances))+
         block('Обоснование — заказчик',row.customerVolumeSource||row.customerReason)+block('Расчёт — заказчик',row.customerCalculation)+
         block('Обоснование — экспертиза',row.generatedVolumeSource||row.modelReason)+block('Расчёт — экспертиза',row.generatedCalculation)+
-        `<form><h4><label for="cs">Причина ошибки</label></h4><select id="cs" name="reason" required>${options(reasons,review.reason)}</select><h4><label for="ds">Решение экспертизы</label></h4><select id="ds" name="decision" required>${options(decisions,review.decision)}</select><button id="saveReview" type="submit">Сохранить решение</button><p id="reviewMessage" role="status"></p></form>`;
+        `<form><h4><label for="cs">Комментарий эксперта к строке</label></h4><textarea id="cs" name="comment" maxlength="10000" rows="5">${esc(review.comment??(review.reason==='none'?'':reasons[review.reason]||''))}</textarea><h4><label for="ds">Решение экспертизы</label></h4><select id="ds" name="decision" required>${options(decisions,review.decision)}</select><button id="saveReview" type="submit">Сохранить решение</button><p id="reviewMessage" role="status"></p></form>`;
       card.querySelector('form').onsubmit=async event=>{
         event.preventDefault();const button=byId('saveReview'),message=byId('reviewMessage'),rowId=row.reviewId;
         button.disabled=true;
         try{
-          const response=await fetch(`${API_BASE}/session/${sid}/final-report/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rowId,reason:byId('cs').value,decision:byId('ds').value})});
+          const response=await fetch(`${API_BASE}/session/${sid}/final-report/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rowId,reason:review.reason||'none',comment:byId('cs').value,decision:byId('ds').value})});
           const result=await response.json();if(!response.ok)throw new Error(result.detail||'Не удалось сохранить решение');
           reviews[rowId]=result;render();message.textContent='Решение сохранено';
         }catch(error){message.textContent=error.message;}finally{button.disabled=false;}

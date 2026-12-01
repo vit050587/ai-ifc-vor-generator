@@ -225,7 +225,7 @@ EXPLANATION = ('Сравнение: часть здания → раздел →
 
 
 def prepare_rows(rows):
-    """Keep template hierarchy and object order; sort numbered items within each object."""
+    """Keep template operation order across all source scopes of the displayed object."""
     from collections import OrderedDict
     import re
     tree = OrderedDict()
@@ -233,15 +233,38 @@ def prepare_rows(rows):
     rows = [r for r in original if not (r.get('isSeparator') or r.get('sourceOnly') or r.get('coveredByAggregate'))]
     restore_parent_works(rows, original)
     display_groups(rows)
+    from .vor_generation import template, mapping
+    from .vor_generation.rates import category, norm
+    template_works = [r for r in template.parse_template() if r.kind == 'work']
+    fields = ('part','section','subsection','elementGroup')
+    owners = {(tuple(r.get(k) or '' for k in fields), str(r.get('code'))): r
+              for r in rows if re.fullmatch(r'\d+', str(r.get('code') or ''))}
+    def work_order(row):
+        code = tuple(int(n) for n in re.findall(r'\d+', str(row.get('code') or ''))) or (float('inf'),)
+        scope = tuple(row.get(k) or '' for k in fields)
+        owner = owners.get((scope, str(code[0])), row)
+        name = row.get('parentWork') if row.get('kind') == 'resource' else None
+        name = name or owner.get('work') or owner.get('generatedWork') or owner.get('customerWork') or ''
+        name = name.split('; Ресурс:', 1)[0]
+        kind = mapping.detect_kind(row.get('subsection')) or mapping.detect_kind(row.get('displayGroup'))
+        kind = 'foundation_slab' if kind == 'crane_foundation' else kind
+        part = mapping.detect_part(row.get('part'))
+        candidates = [r for r in template_works if r.element_kind == kind and (not part or r.part == part)]
+        exact = [r.index for r in candidates if norm(r.name) == norm(name)]
+        operation = category(name)
+        matching = [r.index for r in candidates if operation != 'other' and category(r.name) == operation
+                    and mapping.stair_component(r.name) == mapping.stair_component(name)]
+        rank = min(exact or matching, default=float('inf'))
+        return rank, code[0], scope, code[1:]
     for row in rows:
         branch = tree
         for field in ('part','section','subsection'):
             branch = branch.setdefault(row.get(field) or '', OrderedDict())
-        branch.setdefault(row['displayGroup'], OrderedDict()).setdefault(row.get('elementGroup') or '', []).append(row)
+        branch.setdefault(row['displayGroup'], []).append(row)
     def walk(branch):
         for value in branch.values():
             if isinstance(value, list):
-                yield from sorted(value, key=lambda row: tuple(int(n) for n in re.findall(r'\d+', str(row.get('code') or ''))) or (float('inf'),))
+                yield from sorted(value, key=work_order)
             else:
                 yield from walk(value)
     result = identify(list(walk(tree)))

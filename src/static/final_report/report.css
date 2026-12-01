@@ -19,11 +19,11 @@ tr.r:hover{background:#f8fafc;cursor:pointer}tr.sel{outline:2px solid var(--navy
 tr.sec td{background:#e8edf4;font-weight:600}
 .pill{display:inline-block;padding:1px 6px;border-radius:10px;font-size:11px;line-height:13px}
 .s-m{background:var(--ok)}.s-t{background:var(--tol)}.s-b{background:var(--bad)}.s-o{background:var(--only)}.s-u{background:var(--unit)}
-.neg{color:#b42318;font-weight:600}
+.neg{color:#b42318;font-weight:600}.pos{color:#198754;font-weight:600}
 aside{background:var(--card);border-left:1px solid var(--line);box-shadow:-6px 0 18px rgba(0,0,0,.15);padding:14px;position:fixed;top:0;right:0;width:380px;height:100vh;overflow:auto;z-index:10;display:none}.tolbar{display:flex;gap:14px;align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid #e3e6eb;border-radius:8px;padding:8px 12px;margin-bottom:12px}.tolbar b{font-size:13px}.tolbar label{display:flex;gap:6px;align-items:center}.tolbar input{width:56px;padding:4px;text-align:right;border:1px solid #cfd5dd;border-radius:6px}.x{float:right;cursor:pointer;font-size:18px;border:0;background:none}
 aside h3{margin:0 0 8px;font-size:15px}aside h4{margin:12px 0 4px;font-size:12px;color:var(--mut);text-transform:uppercase}
 .txt{background:#f6f7f9;border:1px solid #e3e6eb;border-radius:6px;padding:6px 8px;font-size:12px;max-height:130px;overflow:auto;white-space:pre-wrap;word-break:break-word}
-select{width:100%;padding:6px;border:1px solid #cfd5dd;border-radius:6px;margin-top:4px}
+select,textarea{width:100%;padding:6px;border:1px solid #cfd5dd;border-radius:6px;margin-top:4px;font:inherit}textarea{resize:vertical}
 
 .hint{color:var(--mut);font-size:12px;margin-top:8px}
 

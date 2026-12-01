@@ -96,8 +96,30 @@ def add_totals(rows, generated, customer):
             buckets[context+(operation,)][side].append(row)
             spec = from_row(row)
             if side==1 and spec and spec['mode']=='upper': upper_limits[context].add(spec['high'])
+    comparisons = []
+    for key, (ours, theirs) in buckets.items():
+        if not ours or not theirs:
+            continue
+        if ours[0].get('kind') != 'resource' or classify_resource(ours[0].get('work')) != 'concrete':
+            comparisons.append((key, (ours, theirs)))
+            continue
+        from ..estimate_parameter_comparison import values
+        variants = [defaultdict(list), defaultdict(list)]
+        for side, source in enumerate((ours, theirs)):
+            for row in source:
+                parameters = values(row.get('estimateParameterValues'), row.get('work'))
+                spec = tuple((field, parameters[field]) for field in ('concrete', 'water', 'frost') if field in parameters)
+                variants[side][spec].append(row)
+        def compatible(first, second):
+            a, b = dict(first), dict(second)
+            return all(a[field] == b[field] for field in a.keys() & b.keys())
+        matches = {g: [c for c in variants[1] if compatible(g, c)] for g in variants[0]}
+        # Missing W/F may match only one variant; never merge different concrete specifications.
+        for spec, candidates in matches.items():
+            if len(candidates) == 1 and sum(candidates[0] in items for items in matches.values()) == 1:
+                comparisons.append((key, (variants[0][spec], variants[1][candidates[0]])))
     additions = []
-    for key,(ours,theirs) in buckets.items():
+    for key,(ours,theirs) in comparisons:
         if not ours or not theirs: continue
         kind = key[-2]
         def with_lower_limit(spec):
