@@ -12,10 +12,13 @@ from openpyxl import load_workbook
 from openpyxl.styles import Alignment
 
 from . import mapping
+from .template import resolve_template_path
 from ..estimate_parameter_comparison import values as parameter_values
 from ..works_comparison.units import unit_and_factor
 
-CATALOG_PATH = Path(__file__).resolve().parents[3] / 'data' / 'Типовой ВОР по КР с расценками.xlsx'
+# Имя файла на диске может быть записано в разной Unicode-форме (NFC/NFD),
+# поэтому путь ищем через resolve_template_path, а не собираем строкой.
+CATALOG_PATH = Path(resolve_template_path(filename='Типовой ВОР по КР с расценками.xlsx'))
 SHEET = 'ВОР КР_ЖС'
 HEADERS = ('Шифр ТСН', 'Наименование расценки / ресурса ТСН', 'Ед. изм. расценки',
            'Объём в единицах расценки', 'Источник расценки')
@@ -104,6 +107,8 @@ def _catalog(path, modified, size):
 
 def catalog(path=CATALOG_PATH):
     path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f'Не найден справочник расценок ТСН: {path}')
     stamp = path.stat()
     return _catalog(str(path), stamp.st_mtime_ns, stamp.st_size)
 
