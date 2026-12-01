@@ -9,7 +9,7 @@ def enrich(row):
     section = row.get('section', '')
     text = ' / '.join(filter(None, [section, construction]))
     matrix = row['name'] != construction
-    kind = mapping.detect_kind(construction) or mapping.detect_kind(section)
+    kind = 'seam' if mapping.detect_kind(section) == 'seam' else mapping.detect_kind(construction) or mapping.detect_kind(section)
     if re.search(r'фундамент|фунд\.?\s*плит', construction, re.I) and kind is None:
         kind = 'foundation_slab'
     if re.search(r'(?:фундамент|плит).*под\s+(?:башенн\w*\s+)?кран', construction, re.I):

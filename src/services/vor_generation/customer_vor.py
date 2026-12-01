@@ -197,6 +197,8 @@ def _detect_kind(name: str, section: str) -> Optional[str]:
     полиуретановая плёнка, геотекстиль, экструзионный ППС и т. п.) относятся к
     подразделу «Устройство деформационного шва» (``seam``).
     """
+    if mapping.detect_kind(section) == "seam":
+        return "seam"
     if mapping.detect_kind(section) == "crane_foundation":
         return "crane_foundation"
     low = (name or "").lower()
@@ -353,6 +355,9 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
         factor = count_factor(unit)
         if factor is not None:
             quantity = quantity * factor
+        kind = row.get("construction_kind") if row.get("normalized_scope") else _detect_kind(name, f'{section} {block}')
+        if mapping.detect_kind(row.get('construction')) == 'seam' or mapping.detect_kind(section) == 'seam':
+            kind = 'seam'
         result.append(CustomerRow(
             section=section,
             block=block,
@@ -361,7 +366,7 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
             volume=quantity,
             unit_family=_unit_family(unit),
             part="above" if (section, block) in first_floor else row.get("building_part") if row.get("normalized_scope") else _detect_part(section, block),
-            kind=row.get("construction_kind") if row.get("normalized_scope") else _detect_kind(name, f'{section} {block}'),
+            kind=kind,
             category=category,
             grade=mapping.parse_concrete_grade(name),
             diameter=diameter,
@@ -383,7 +388,7 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
             result[-1].category = 'insulation'
             result[-1].orientation = 'horizontal'
             result[-1].part = result[-1].part or 'underground'
-        if 'термовкладыш' not in name.lower() and re.search('теплоизоляц|утеплен|пенополист', name, re.I):
+        if result[-1].kind != 'seam' and 'термовкладыш' not in name.lower() and re.search('теплоизоляц|утеплен|пенополист', name, re.I):
             result[-1].kind = 'insulation'
             result[-1].category = 'insulation'
 

@@ -25,13 +25,18 @@ def assign_subsections(rows, template_rows):
         if row.category == 'backfill' or row.kind == 'thermoliner':
             kind = context_kind or ('slab' if row.kind == 'thermoliner' else kind)
         part = row.part
-        if not part and (kind in ('foundation_slab', 'pile') or context_kind in ('foundation_slab', 'crane_foundation')):
+        if not part and (kind in ('foundation_slab', 'pile') or context_kind in ('foundation_slab', 'crane_foundation')
+                         or kind == 'seam' and re.search(r'фундамент|\bфп\b|подготовк', context, re.I)):
             part = 'underground'
         row = replace(row, part=part)
         if row.category == 'backfill' and kind != 'backfill':
             row = replace(row, kind=kind)
         names = candidates.get((kind, row.part), set())
         text = context.lower()
+        if kind == 'seam':
+            from .mapping import detect_kind
+            text = next((piece.lower() for piece in reversed(context.split(' / '))
+                         if detect_kind(piece) == 'seam'), text)
         scored = []
         for name in names:
             name_text = (name or '').lower()

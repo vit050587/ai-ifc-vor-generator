@@ -396,7 +396,7 @@ def extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[dic
     """Reuse deterministic table extraction, invalidating on changed PDF contents."""
     if isinstance(pdf_source, (str, Path)) and Path(pdf_source).is_file():
         path = Path(pdf_source).resolve()
-        return _cached_vor_rows(str(path), path.read_bytes(), 1)
+        return _cached_vor_rows(str(path), path.read_bytes(), 2)
     return _extract_vor_rows(pdf_source)
 
 
@@ -416,6 +416,7 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
     quantity_col = was_col = None
     section: Optional[str] = None
     block: Optional[str] = None
+    construction: Optional[str] = None
     with _open_pdf(pdf_source) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
             try:
@@ -453,6 +454,7 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                             "page": page_no,
                             "section": section,
                             "block": block,
+                            "construction": construction,
                             "pos": cells[0] if _VOR_POS_RX.match(cells[0]) else "",
                             "name": cells[1],
                             "unit": cells[2],
@@ -467,10 +469,15 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                         if (_VOR_FURNITURE_RX.search(head) or len(head) < 4
                                 or not _LETTER_RE.search(head)):
                             continue
-                        if _VOR_SECTION_RX.match(head):
-                            section, block = head, None
+                        from .vor_generation.mapping import detect_kind
+                        if detect_kind(head) == 'seam':
+                            construction = head
+                        elif _VOR_SECTION_RX.match(head):
+                            section, block, construction = head, None, None
                         elif _VOR_BLOCK_RX.search(head):
-                            block = head
+                            block, construction = head, None
+                        elif detect_kind(head):
+                            construction = head
     logger.info(f"ВОР: детерминированный разбор таблиц — строк {len(rows)}")
     return rows
 

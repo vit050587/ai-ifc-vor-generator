@@ -68,6 +68,9 @@ def detect_kind(text: Optional[str]) -> Optional[str]:
     s = (text or "").lower()
     if not s:
         return None
+    # The joint's construction/material does not change the operation it belongs to.
+    if re.search(r'(?:деформационн\w*|деф\.)\s*ш(?:ов|в[а-я]*)\b', s):
+        return 'seam'
     # A staircase location does not turn its floor slab into a stair flight.
     if re.search(r'перекрыти|плит\w*\s+покрыти', s) and not re.search(r'марш|\brun\b', s):
         return 'precast_slab' if 'сборн' in s else 'slab'
