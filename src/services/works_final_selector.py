@@ -449,10 +449,14 @@ def _classify_family(element_payload: Dict[str, Any]) -> Optional[str]:
     if "фундамент" in mssk:
         return "foundation_slab"
 
-    if ifc in ("ifcwall", "ifcwallstandardcase") and re.search(r"пилон|колонн", name):
-        return "column"
+    from .structural_classification import assess
+    check = assess(element.get('row') or {})
+    if check and check['basis'] in ('geometry', 'mssk') and check['effective_kind'] in ('wall', 'column'):
+        return check['effective_kind']
+    if element.get('source_kind') in ('wall', 'column'):
+        return element['source_kind']
 
-    if ifc == "ifcwall":
+    if ifc in ("ifcwall", "ifcwallstandardcase", "ifcwallelementedcase"):
         if "кирпич" in material or "кладк" in material or "блок" in material:
             return "masonry"
         return "wall"

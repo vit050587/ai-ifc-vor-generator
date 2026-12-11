@@ -70,7 +70,8 @@ def _catalog(path, modified, size):
                     kind = mapping.detect_kind(number)
                 else:
                     part = mapping.detect_part(number) or part
-                continue
+                if not row[5] or not row[6]:
+                    continue
             if name:
                 owner = name
                 if re.fullmatch(r'\d+', number):
@@ -186,7 +187,7 @@ def choose(name, *, resource=False, part=None, kind=None, parent='', parameters=
 
 
 def rate_quantity(quantity, vor_unit, rate_unit):
-    clean = re.sub(r'\s+(?:в деле|конструктивного объема сваи)$', '', rate_unit)
+    clean = re.sub(r'\s+(?:в деле|конструктивного объема сваи|стяжки)$', '', rate_unit)
     clean = re.sub(r'^(\d+)\s+свая$', r'\1 шт.', clean)
     a, af = unit_and_factor(vor_unit)
     b, bf = unit_and_factor(clean)

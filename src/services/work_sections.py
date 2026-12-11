@@ -182,7 +182,10 @@ def sectioned_positions(positions, section_catalog=None, *, show_groups=True):
         pit = pit_scope(facts, source_path)
         if pit and is_formwork(record):
             continue
-        section = section_catalog.resolve(facts, source_path, record.get('title') or heading)
+        explicit_path = facts.get('source_vor_path')
+        section = (Section(tuple(explicit_path), None, mapping.detect_part(explicit_path[0]),
+                           'unknown', facts.get('source_vor_order', 0), 'source')
+                   if explicit_path else section_catalog.resolve(facts, source_path, record.get('title') or heading))
         if pit and section:
             heading = 'Фундаментная плита'
         record['section_path'] = list(section.path) if section else []
@@ -191,7 +194,9 @@ def sectioned_positions(positions, section_catalog=None, *, show_groups=True):
         blocks.append((section, heading, record, resources))
     retain_empty()
     # Unclassified source groups retain their original order and heading.
-    blocks.sort(key=lambda b: (b[0].order, b[0].path) if b[0] else (len(section_catalog.sections), ()))
+    part_order = {'underground': 0, 'above': 1, 'parking': 2}
+    blocks.sort(key=lambda b: (part_order.get(b[0].part, 3), b[0].order, b[0].path)
+                if b[0] else (4, len(section_catalog.sections), ()))
     previous_path, previous_group = (), None
     for section, heading, record, resources in blocks:
         path = section.path if section else ()

@@ -108,6 +108,9 @@ def copy_auxiliary(output, rows, template_rows, reference):
         sample = max(candidates, key=priority)
         destination = _destination(row, sample, template_rows)
         existing = [item for item in output if destination and item.src_index == destination.index and not item.hidden]
+        if existing and role == 'thermoliner':
+            matched[(destination.index, 'thermoliner')].append(row)
+            continue
         if len(existing) == 1:
             specification = (row.unit, row.thickness, tuple(re.findall(r'\d+(?:[.,]\d+)?', row.name)))
             matched[(destination.index, specification)].append(row)
@@ -117,6 +120,33 @@ def copy_auxiliary(output, rows, template_rows, reference):
         groups[(sample.index, context, part)].append(row)
     for (index, specification), members in matched.items():
         item = next(item for item in output if item.src_index == index and not item.hidden)
+        if specification == 'thermoliner':
+            # Document quantities replace the model estimate for this operation, never add to it.
+            template_indices = set()
+            following = False
+            for original in template_rows:
+                if original.kind == 'work':
+                    following = original.part == by_index[index].part and _material_role(original.name) == 'thermoliner'
+                elif original.kind not in ('resource', 'variant', 'empty'):
+                    following = False
+                if following:
+                    template_indices.add(original.index)
+            for other in output:
+                if other.src_index in template_indices:
+                    other.volume = None
+                    other.justification = ''
+            item.name_override = by_index[index].name
+            item.volume = sum(row.volume for row in members)
+            item.justification = reference + '. Объём по ресурсам ВОР; расчёт модели заменён.'
+            resources = defaultdict(list)
+            for row in members:
+                resources[(row.name, row.unit)].append(row)
+            additions = [OutputRow(index, label=f'{by_index[index].number}.{number}', name_override=name,
+                                  volume=sum(row.volume for row in values), justification=reference,
+                                  extra={3:unit,7:None,8:None})
+                         for number, ((name, unit), values) in enumerate(resources.items(), 1)]
+            output[output.index(item)+1:output.index(item)+1] = additions
+            continue
         if sum(key[0] == index for key in matched) > 1:
             variant = OutputRow(index, label=by_index[index].number,
                                 extra={3: by_index[index].unit})

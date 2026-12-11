@@ -6,6 +6,7 @@ import statistics
 
 from pdf_processor import PdfProcessor
 from yolo_service import YoloService
+from blueprint_scale_analyzer import BlueprintScaleAnalyzer
 from rectangle_utils import get_two_points_bbox
 from debug_manager import save_layouts
 from ollama_service import OllamaService
@@ -36,25 +37,6 @@ class LayoutProcessor:
         for layout_object in layout_objects:
             self.layouts.setdefault(layout_object["class_name"], []).append({"object": layout_object})
 
-    def get_blueprint_scale(self) -> Tuple[int, int] | None:
-        if not self.layouts.get("title_block"):
-            return
-        
-        title_bbox = get_two_points_bbox(self.layouts["title_block"][0]["object"]["bbox"])
-        img_b64, img = self.pdf_processor.crop_pdf_rect(title_bbox, zoom=settings.LAYOUT_ZOOM)
-        scale_json = self.ollama_service.extract_from_drawing(img_b64, settings.OLLAMA_MODEL_NAME, "get_scale")
-        return self._convert_ollama_response_scale(scale_json)
-        
-    
-    def _convert_ollama_response_scale(self, scale_json) -> Tuple[int, int] | None:
-        numerator = scale_json.get("scale", {}).get("numerator", None)
-        denominator = scale_json.get("scale", {}).get("denominator", None)
-        if isinstance(numerator, int) and isinstance(denominator, int) and min(denominator, numerator) >= 1 and max(denominator, numerator) <= 5000:
-            scale = (numerator, denominator)
-            if not scale == (0, 0):
-                return scale
-        return None
-
     def get_legends(self) -> List[Dict] | None:
         return self.layouts.get("legend_block")
 
@@ -71,12 +53,12 @@ class LayoutProcessor:
 
         save_layouts(legends_images, titles_images, drawings_images)
     
-    def parse_drawings_scales(self):
-        for drawing in self.layouts.get("drawing_area", []):
-            drawing_bbox = get_two_points_bbox(drawing["object"]["bbox"])
-            img_b64, img = self.pdf_processor.crop_pdf_rect(drawing_bbox, zoom=settings.LAYOUT_ZOOM)
-            scale_json = self.ollama_service.extract_from_drawing(img_b64, settings.OLLAMA_MODEL_NAME, "get_scale")
-            drawing["scale"] = self._convert_ollama_response_scale(scale_json)
+    def parse_drawings_scales(self) -> None:
+        drawings = self.get_drawings()
+        if drawings:
+            BlueprintScaleAnalyzer().assign_scales(
+                self.pdf_processor.pdf_path, drawings, pdf_sha256=self.pdf_processor.pdf_sha256
+            )
 
     def get_legend_images_for_train(self):
         return self._get_images_from_objects_list(self.layouts.get("legend_block", []))

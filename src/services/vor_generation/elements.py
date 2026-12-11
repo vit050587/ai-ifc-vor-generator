@@ -180,6 +180,7 @@ class Element:
     construction_method: str = 'unknown'
     landing_role: str = 'unknown'
     model_section: str = ''
+    model_section_values: tuple = ()
     classification_check: dict = field(default_factory=dict)
 
     def quantity(self, name: str) -> float:
@@ -473,6 +474,8 @@ class ElementIndex:
                     geometry["thickness"] = float(thickness)
 
             grade = _text(row.get("Свойство::ExpCheck_MaterialConcrete::MGE_ConcreteGrade"))
+            from .section_reports import model_section_properties
+            section_values = model_section_properties(row)
             elements.append(Element(
                 guid=_text(row.get("GlobalId")),
                 ifc_class=ifc_class,
@@ -490,7 +493,8 @@ class ElementIndex:
                 construction_method=method,
                 landing_role=landing_role(row, levels_by_building.get(row.get('Здание_IFC_ID', ''), set()))
                 if kind in ('stair', 'precast') else 'unknown',
-                model_section=_first_key(row, 'MGE_Section'),
+                model_section=section_values[0] if section_values else '',
+                model_section_values=section_values,
                 classification_check=classification_check or {},
                 geometry=geometry,
                 name=name,
@@ -506,6 +510,8 @@ class ElementIndex:
 
         logger.info("Индекс элементов IFC построен: элементов %d", len(elements))
         index = cls(elements)
+        from .section_reports import hydrate_model_groups
+        hydrate_model_groups(index, path, ifc_path)
         from .stair_assemblies import hydrate_index as hydrate_assemblies
         hydrate_assemblies(index, path, ifc_path)
         from ..stair_formwork import hydrate_index

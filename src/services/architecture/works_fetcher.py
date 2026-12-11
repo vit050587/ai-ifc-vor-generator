@@ -305,6 +305,7 @@ def fetch_and_save_works(
     tables_json_path: str,
     session_dir: str,
     works_output_dir: Optional[str] = None,
+    *, period_index: Optional[int] = None,
 ) -> Optional[str]:
     """Полный шаг: период → period.json, работы таблиц → Подобранные_работы.json.
 
@@ -332,7 +333,8 @@ def fetch_and_save_works(
         return path
 
     # Шаг 1: актуальный период ТСН
-    period = fetch_actual_period()
+    from src.services.works_fetcher import fetch_period_by_index
+    period = fetch_period_by_index(period_index) if period_index is not None else fetch_actual_period()
     period_title = str(period.get("title") or "")
     if not period_title:
         raise RuntimeError("У актуального периода ТСН пустое название (title)")

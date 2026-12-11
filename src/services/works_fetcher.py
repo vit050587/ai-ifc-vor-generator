@@ -187,6 +187,29 @@ def fetch_actual_period() -> Dict[str, Any]:
     return period
 
 
+def fetch_period_by_index(index: int) -> Dict[str, Any]:
+    """Find one published TSN period by its construction index."""
+    import re
+    matches = []
+    for page in range(20):
+        payload = _api_get(PERIOD_FILTER_URL, params={
+            'page_number': page, 'page_size': 50, 'sort_column': 'DATE_START',
+            'sort_direction': 'DESC', 'deleted': 'false', 'search_mode': 'CONTAINS'})
+        records = payload.get('data') or []
+        if not isinstance(records, list):
+            raise RuntimeError('Неожиданный формат ответа period/filter (data не список)')
+        matches.extend(record for record in records if record.get('baseTypeCode') == 'TSN'
+                       and re.search(rf'(?<!\d){index}\s+индекс\b', str(record.get('title') or ''), re.I))
+        total_pages = (payload.get('paging') or {}).get('totalPages')
+        if not records or (isinstance(total_pages, int) and page + 1 >= total_pages) or (not total_pages and len(records) < 50):
+            break
+    else:
+        raise ValueError('Не удалось проверить весь список периодов цифрового сборника')
+    if len(matches) != 1 or not matches[0].get('id') or not matches[0].get('title'):
+        raise ValueError(f'Период ТСН с индексом {index} не найден или найден неоднозначно')
+    return matches[0]
+
+
 def save_period_json(period: Dict[str, Any], session_dir: str) -> str:
     """Сохраняет актуальный период в корне сессии (period.json)."""
     payload = {
@@ -226,6 +249,38 @@ def _collect_table_codes(tables_payload: Dict[str, Any]) -> List[Dict[str, str]]
 # =====================================================================
 #  ШАГ 3. ДЕТАЛЬНЫЕ ПАРАМЕТРЫ ПОЗИЦИЙ (разбивка стоимости)
 # =====================================================================
+
+def fetch_resource_details(codes: List[str], period_id: int) -> Dict[str, Dict[str, Any]]:
+    """Fetch exact resources and prices for the requested period from the registry."""
+    from urllib.parse import urlsplit, urlunsplit
+    from .estimate_calculation import number
+    parts = urlsplit(WORK_PROCESS_URL)
+    prefix = parts.path.rsplit('/catalog/work-process/list', 1)[0]
+    url = urlunsplit((parts.scheme, parts.netloc, prefix + '/tsn/resources/search2', '', ''))
+    details = {}
+    for code in sorted(set(codes)):
+        try:
+            response = _api_get(url, {'search': code, 'fuzzy_fields': 'PRESSMARK',
+                                      'search_mode': 'FUZZY', 'period': int(period_id),
+                                      'page_number': 0, 'page_size': 50})
+            data = response.get('data')
+            if not isinstance(data, list) or (response.get('paging') or {}).get('totalPages', 1) > 1:
+                continue
+            matches = [item for item in data if str(item.get('pressmark') or '').strip() == code
+                       and str(item.get('periodId')) == str(period_id) and item.get('unitOfMeasureValue')]
+            if len(matches) != 1:
+                continue
+            item = matches[0]
+            base, index = number(item.get('price')), number(item.get('inflRate'))
+            if base is None or base <= 0 or index is None or index <= 0:
+                continue
+            details[code] = {'pressmark': code, 'unitOfMeasure': item['unitOfMeasureValue'],
+                             'costOfMaterialResources': float(base), 'materialInflRate': float(index),
+                             'curCostOfMaterialResources': item.get('curPrice'), 'period_id': int(period_id)}
+        except Exception as exc:
+            logger.warning('Не получена цена ресурса %s: %s', code, exc)
+    return details
+
 
 def fetch_work_details(
     work_ids: List[int], period_id: int,
@@ -301,10 +356,37 @@ def fetch_works_for_table(table_code: str, period_title: str) -> List[Dict[str, 
     return works
 
 
+def prepare_estimate_period(folder: str, session_dir: str, period_index: Optional[int]) -> None:
+    """Resolve selected work and resource codes in the requested period."""
+    from pathlib import Path
+    from . import estimate_export
+    folder = Path(folder)
+    _, metadata = estimate_export._metadata(folder)
+    rows = estimate_export._rows(estimate_export.source_file(folder), metadata)
+    codes = {row['code'] for row in rows if row.get('code')}
+    period = fetch_period_by_index(period_index) if period_index is not None else fetch_actual_period()
+    resources = fetch_resource_details([code for code in codes if code.startswith('1.')], period['id'])
+    tables = []
+    for table in sorted({code.rsplit('-', 1)[0] for code in codes if not code.startswith('1.')}):
+        works = fetch_works_for_table(table, period['title'])
+        matched = []
+        for code in codes:
+            found = [work for work in works if work.get('pressmark') == code and work.get('id')]
+            if len(found) == 1:
+                matched.append(found[0])
+        tables.append({'code': table, 'works': matched})
+    (folder / 'Подобранные_работы.json').write_text(json.dumps({
+        'period_id': period['id'], 'period': period['title'], 'force_period_prices': True,
+        'tables': tables, 'resources': resources}, ensure_ascii=False), encoding='utf-8')
+    save_period_json(period, session_dir)
+    return period
+
+
 def fetch_and_save_works(
     tables_json_path: str,
     session_dir: str,
     works_output_dir: Optional[str] = None,
+    *, period_index: Optional[int] = None,
 ) -> Optional[str]:
     """Полный шаг: период → period.json, работы таблиц → Подобранные_работы.json.
 
@@ -324,7 +406,8 @@ def fetch_and_save_works(
         tables_payload = json.load(fh)
 
     # Шаг 1: актуальный период ТСН
-    period = fetch_actual_period()
+    from src.services.works_fetcher import fetch_period_by_index
+    period = fetch_period_by_index(period_index) if period_index is not None else fetch_actual_period()
     period_title = str(period.get("title") or "")
     if not period_title:
         raise RuntimeError("У актуального периода ТСН пустое название (title)")

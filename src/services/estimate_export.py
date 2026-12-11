@@ -13,7 +13,7 @@ from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
-from openpyxl.styles import Alignment, Border, Font, Side
+from openpyxl.styles import Alignment, Border, Font, Side, PatternFill
 from openpyxl.utils import get_column_letter
 
 from .estimate_calculation import money, number, sum_known
@@ -87,7 +87,8 @@ def _metadata(folder):
 
 
 def _period(folder, metadata):
-    candidates = [metadata, _json(folder / 'Подобранные_работы.json'),
+    saved = _json(folder / 'Подобранные_работы.json')
+    candidates = ([saved, metadata] if saved.get('force_period_prices') else [metadata, saved]) + [
                   _json(folder / 'period.json'), _json(folder.parent / 'period.json')]
     for data in candidates:
         identifier = data.get('period_id') or data.get('id')
@@ -186,6 +187,9 @@ def _details(folder, rows, period):
     """Fetch base prices and indices strictly for the saved selected period."""
     details = {}
     rates = _json(folder / 'Подобранные_работы.json')
+    if str(rates.get('period_id')) == str(period['id']):
+        details.update({code: detail for code, detail in (rates.get('resources') or {}).items()
+                        if detail.get('pressmark') == code and str(detail.get('period_id')) == str(period['id'])})
     ids = {str(w.get('pressmark')):w.get('id') for table in rates.get('tables', []) for w in table.get('works', [])}
     for row in rows:
         if 'code' not in row:
@@ -193,7 +197,7 @@ def _details(folder, rows, period):
         work = row['work']
         if work.get('_price_detail') and str(work.get('_price_period_id')) == str(period['id']):
             details[row['code']] = work['_price_detail']
-        ids[row['code']] = work.get('work_id') or ids.get(row['code'])
+        ids[row['code']] = ids.get(row['code']) or (None if rates.get('force_period_prices') else work.get('work_id'))
     cache_path = folder / '.estimate_rate_details.json'
     cached = _json(cache_path)
     if str(cached.get('period_id')) == str(period['id']):
@@ -212,7 +216,7 @@ def _details(folder, rows, period):
     return details
 
 
-def _extra(folder):
+def _extra(folder, document_paths=None):
     result = {}
     selection = _json(folder / 'Подобранные_таблицы_работ.json')
     resolved = selection.get('global_constants') or {}
@@ -224,13 +228,23 @@ def _extra(folder):
             common[key] = values[0]
     if common or resolved:
         result['Параметры расчёта модели и документов'] = dict(common,**resolved)
-    for name in ('works_constants.json','IFC_глобальные_константы.json','ПОС_глобальные_константы.json','ПЗ_глобальные_константы.json','pd_full.json'):
+    for name in ('works_constants.json','IFC_глобальные_константы.json','ПОС_глобальные_константы.json','ПЗ_глобальные_константы.json','pd_full.json','ПД_характеристики_элементов.json','ПД_параметры.json'):
         path = folder / name
         if not path.exists():
             path = folder.parent / name
         value = _json(path)
         if value:
             result[name] = value
+    parameters = _json(folder / 'Параметры_проекта_ВОР.json')
+    for key in ('location_zone', 'work_conditions', 'budget_funding', 'conditions_notice'):
+        if parameters.get(key):
+            result['_' + key] = parameters[key]
+    if parameters.get('sources'):
+        result['_project_fact_sources'] = parameters['sources']
+    from .coefficient_evidence import document_excerpts
+    excerpts = document_excerpts(folder, document_paths)
+    if excerpts:
+        result['Фрагменты проектных документов'] = excerpts
     return result
 
 
@@ -249,16 +263,88 @@ def _coefficients(row, extra, model_state=None):
             if model_state is not None:
                 model_state['failed']=True
             raise
-    decisions = row['work'].get('tsn_coeffs') or tsn_coeffs.decide(
-        row['code'], row['title'], row['facts'], row['work'].get('quantity') or {}, extra, ask_fn=ask)
-    canonical = {(doc,str(item.get('clause'))):item for doc,item in tsn_coeffs.candidates(row['code'])}
+    facts = dict(row['facts'], **(row['work'].get('vor_facts') or {}))
+    saved = row['work'].get('tsn_coeffs') or []
+    generated = tsn_coeffs.decide(row['code'], row['title'], facts, row['work'].get('quantity') or {}, extra, ask_fn=ask) if not saved or extra.get('_tsn_addition') else []
+    decisions = list(saved)
+    existing = {(item.get('doc'), str(item.get('clause'))) for item in saved}
+    decisions.extend(item for item in generated if (item.get('doc'), str(item.get('clause'))) not in existing)
+    canonical = {(doc,str(item.get('clause'))):item for doc,item in
+                 tsn_coeffs.candidates(row['code']) + tsn_coeffs.general_candidates(row['code'],extra.get('_tsn_addition'),row['title'])}
     out = []
+    zone = tsn_coeffs.LOCATION_ZONES.get(extra.get('_location_zone'))
     for decision in decisions:
         item = canonical.get((decision.get('doc'),str(decision.get('clause'))))
         if item:
+            decision = dict(decision)
+            is_geographic = decision.get('doc') == 'ТСН-2001.12' and str(decision.get('clause', '')).startswith('3.4.30.')
+            if is_geographic and zone:
+                if str(decision['clause']).split('.')[-1] != zone[0]:
+                    decision.update(decision='нет', why='Расположение объекта указано пользователем: ' + zone[1])
+                else:
+                    decision['why'] = str(decision.get('why') or '') + '; расположение указано пользователем: ' + zone[1]
+            budget_required = is_geographic and bool(re.search(r'с привлечением средств бюджета города Москвы', item.get('condition') or '', re.I))
+            if is_geographic and (not zone or str(decision['clause']).split('.')[-1] == zone[0]):
+                conditions = extra.get('_work_conditions')
+                funding = extra.get('_budget_funding')
+                notice = extra.get('_conditions_notice')
+                if conditions == 'yes' and notice == 'yes':
+                    decision.update(decision='неясно', why='Ответы пользователя противоречат друг другу: условия подтверждены, но указано уведомление об их отсутствии')
+                elif conditions == 'no' or notice == 'yes' or (budget_required and funding == 'no'):
+                    decision.update(decision='нет', why='Пользователь указал отсутствие усложнённых условий, уведомление об их отсутствии или отсутствие бюджетного финансирования')
+                else:
+                    if zone and decision.get('decision') != 'да':
+                        decision['why'] = 'Расположение указано пользователем: ' + zone[1] + '; применимость коэффициента к работе требует проверки'
+                    sources = extra.get('_project_fact_sources') or {}
+                    if conditions == 'yes':
+                        decision['why'] = str(decision.get('why') or '') + ('; усложнённые условия предположительны, проверьте' if (sources.get('work_conditions') or {}).get('inferred') else '; усложнённые условия подтверждены пользователем')
+                    if budget_required and funding == 'yes':
+                        decision['why'] = str(decision.get('why') or '') + ('; бюджетное финансирование предполагается, проверьте' if (sources.get('budget_funding') or {}).get('inferred') else '; бюджетное финансирование подтверждено пользователем')
+            if decision.get('doc') == 'ТСН-2001.12' and decision.get('decision') == 'да':
+                # Require literal project evidence; the model cannot invent a source or condition.
+                why = str(decision.get('why') or '')
+                quotes = re.findall(r'«([^»]{5,})»', why)
+                sources = {(source.upper(), page) for source, page in re.findall(
+                    r'(ПОС|ПЗ|ПД)\s*[,;:]?\s*(?:стр\.?|страниц\w*)\s*(\d+)', why, re.I)}
+                enough = 0 if is_geographic and zone and extra.get('_work_conditions') == 'yes' else 2 if is_geographic and not zone else 1
+                def evidence(value):
+                    if isinstance(value, dict):
+                        if (str(value.get('src') or '').upper(), str(value.get('page') or '')) in sources:
+                            yield re.sub(r'\s+', ' ', str(value.get('quote') or '')).casefold()
+                        for child in value.values():
+                            yield from evidence(child)
+                    elif isinstance(value, list):
+                        for child in value:
+                            yield from evidence(child)
+                excerpts = list(evidence(extra))
+                valid_quotes = len(quotes) >= enough and all(
+                    any(re.sub(r'\s+', ' ', quote).casefold() in excerpt for excerpt in excerpts) for quote in quotes)
+                if valid_quotes and str(decision.get('clause', '')).startswith('3.4.30.'):
+                    quoted = ' '.join(quotes)
+                    valid_quotes = bool((zone or re.search(r'МКАД|ТТК|Садов\w*\s+кольц|Треть\w*\s+транспортн\w*\s+кольц', quoted, re.I))
+                                        and (extra.get('_work_conditions') == 'yes' or re.search(r'стесн|усложн|огранич|складирован|логист|действующ\w*\s+(?:технологическ\w*\s+)?оборудован|движени\w*\s+технологическ\w*\s+транспорт', quoted, re.I)))
+                    if budget_required:
+                        valid_quotes = valid_quotes and bool(extra.get('_budget_funding') == 'yes' or re.search(r'бюджет\w*\s+(?:города\s+)?москв', quoted, re.I))
+                if (quotes and not sources) or not valid_quotes:
+                    decision.update(decision='неясно', why='Не найдены точные подтверждающие цитаты из проекта с указанием документа и страницы')
+            if decision.get('height_check') and facts.get('источник_данных') == 'типовая ВОР' and 'В IFC отсутствуют' in decision.get('why', ''):
+                decision['why'] = 'В ВОР нет подтверждённых отметок работ и земли; высота здания не определяет высоту работ'
+            condition = str(item.get('condition') or '').lower()
+            if decision.get('decision') == 'да' and re.search(r'\bс\s+(?:строительных\s+)?(?:лесов|лестниц)|лесов\s+или\s+лестниц', condition):
+                evidence = ' '.join(str(v) for v in facts.values() if isinstance(v, (str, int, float))) + ' ' + json.dumps(extra, ensure_ascii=False)
+                affirmative = re.search(r'\bс\s+(?:строительных\s+)?(?:лесов|лестниц)', evidence, re.I)
+                negated = re.search(r'\b(?:без|не|исключается)\b[^.;]{0,40}\bс\s+(?:строительных\s+)?(?:лесов|лестниц)', evidence, re.I)
+                if not affirmative or negated:
+                    decision.update(decision='неясно', why='Нет подтверждения работы с лесов или лестниц в исходных данных')
             ambiguous = item.get('from_text') and len(set(tsn_coeffs._COEF_RE.findall(item.get('condition') or ''))) > 1
+            if decision.get('doc') == 'ТСН-2001.12':
+                decision['condition'] = f"Редакция с дополнением {extra.get('_tsn_addition')}. " + str(item.get('condition') or '')
             out.append(dict(decision, coefficients=item.get('coefficients') or {}, ambiguous=bool(ambiguous),
                             resource=item.get('applies_to_resource'), source_page=item.get('source_page')))
+    confirmed_zones = [item for item in out if item.get('doc') == 'ТСН-2001.12' and str(item.get('clause', '')).startswith('3.4.30.') and item.get('decision') == 'да']
+    if len(confirmed_zones) > 1:
+        for item in confirmed_zones:
+            item.update(decision='неясно', why='Неоднозначно определено расположение объекта относительно транспортных колец')
     return out
 
 
@@ -282,8 +368,10 @@ def _resource_links():
 def _resource_matches_work(resource, work):
     """Recognize specific material/operation pairs, not generic shared words."""
     material, operation = _norm(resource['title']), _norm(work['title'])
+    if re.search(r'\bсва[йияе]', material) and re.search(r'погружени\w*.*сва[йияе]', operation):
+        return True
     if re.search(r'смес[ьи]\s+бетон|бетон\w*\s+смес',material):
-        return bool(re.match(r'бетонирование(?:\s|$)',operation))
+        return bool(re.match(r'бетонирование(?:\s|$)|устройство\s+бетонн\w*\s+подготов',operation))
     if 'арматур' in material and re.search(r'заготов|сталь|каркас|сетк',material):
         if not re.match(r'установка\s+.*(?:арматур|отдельн\w*\s+стержн)',operation):
             return False
@@ -351,11 +439,56 @@ def _position_groups(rows, *, resource_links=None):
     return groups
 
 
-def _row_decisions(rows, extra, provider, model_state, warnings):
+def _confirmed_structural_zone(row, extra):
+    """Apply a confirmed project-wide zone to clearly identified structural works."""
+    from . import tsn_coeffs
+    zone = tsn_coeffs.LOCATION_ZONES.get(extra.get('_location_zone'))
+    if not zone or extra.get('_work_conditions') != 'yes' or extra.get('_conditions_notice') == 'yes':
+        return None
+    if not re.match(r'^3\.\d+-', row['code']):
+        return None
+    facts = row.get('facts') or {}
+    context = ' '.join([str(row.get('title') or ''), str(row.get('group') or ''),
+                        *(str(part) for part in (facts.get('path') or []))])
+    if re.search(r'железнодорожн\w*[^.;]{0,80}тоннел|автодорожн\w*[^.;]{0,80}тоннел|гидротехническ\w*[^.;]{0,80}тоннел|подземн\w*\s+транспортн\w*\s+развяз|подземн\w*[^.;]{0,30}метрополитен', context, re.I):
+        return None
+    if extra.get('_tsn_addition') == 77:
+        if re.search(r'сантех|электротех|отделочн', context, re.I):
+            return None
+        if re.search(r'внутренн\w*\s+(?:гидроизоляц|работ)', context, re.I):
+            return None
+        structural = re.match(r'^3\.(?:5|6)-', row['code']) and re.search(r'бетон|опалуб|арматур|сва[йияе]', row['title'], re.I)
+        waterproofing = (re.match(r'^3\.8-', row['code']) and re.search(r'гидроизоляц', row['title'], re.I)
+                         and re.search(r'стен|фундамент', row['title'], re.I))
+        if not (structural or waterproofing or re.search(r'наружн|внешн|под\s+фундамент', context, re.I)):
+            return None
+    candidate = next((item for doc, item in tsn_coeffs.general_candidates(row['code'], extra.get('_tsn_addition'), row['title'])
+                      if doc == 'ТСН-2001.12' and str(item.get('clause')) == '3.4.30.' + zone[0]), None)
+    if not candidate:
+        return None
+    needs_budget = bool(re.search(r'с привлечением средств бюджета города Москвы', candidate.get('condition') or '', re.I))
+    if needs_budget and extra.get('_budget_funding') != 'yes':
+        return None
+    sources = extra.get('_project_fact_sources') or {}
+    def confirmation(key, label):
+        item = sources.get(key) or {}
+        return label + ((' предположительно по документу ' if item.get('inferred') else ' по документу ') + item['source'] + ': «' + item['quote'] + '»' if item.get('source') and item.get('quote') else (' предположительно, прямого подтверждения нет' if item.get('inferred') else (' подтверждено пользователем' if key == 'budget_funding' else ' подтверждены пользователем')))
+    why = 'расположение указано пользователем: ' + zone[1] + '; ' + confirmation('work_conditions', 'усложнённые условия')
+    if needs_budget:
+        why += '; ' + confirmation('budget_funding', 'бюджетное финансирование')
+    return {'doc':'ТСН-2001.12', 'clause':candidate['clause'],
+            'condition':f"Редакция с дополнением {extra.get('_tsn_addition')}. " + candidate['condition'],
+            'coefficients':candidate['coefficients'], 'coef':tsn_coeffs.coef_text(candidate),
+            'decision':'да', 'why':why, 'source_page':candidate.get('source_page')}
+
+
+def _row_decisions(rows, extra, provider, model_state, warnings, progress=None):
     decisions={}
     for index,row in enumerate(rows):
         if 'code' not in row or row['code'].startswith('1.'):
             continue
+        if progress:
+            progress(index, len(rows), row['code'])
         try:
             found=provider(row,extra) if provider else _coefficients(row,extra,model_state)
         except Exception as exc:
@@ -366,6 +499,21 @@ def _row_decisions(rows, extra, provider, model_state, warnings):
             from . import tsn_coeffs
             from .work_height import height_decisions
             found = height_decisions(row['code'],row['title'],row['facts'],tsn_coeffs.candidates(row['code']),found)
+            confirmed = _confirmed_structural_zone(row, extra)
+            from .tsn_coeffs import LOCATION_ZONES, general_candidates
+            zone = LOCATION_ZONES.get(extra.get('_location_zone'))
+            clause = '3.4.30.' + zone[0] if zone else None
+            candidate = next((item for doc, item in general_candidates(row['code'], extra.get('_tsn_addition'), row['title'])
+                              if doc == 'ТСН-2001.12' and item.get('clause') == clause), None)
+            if candidate:
+                found = [d for d in found if not (d.get('doc') == 'ТСН-2001.12' and str(d.get('clause', '')).startswith('3.4.30.'))]
+                if confirmed:
+                    found.append(confirmed)
+                elif extra.get('_work_conditions') != 'no' and extra.get('_conditions_notice') != 'yes':
+                    found.append({'doc':'ТСН-2001.12', 'clause':clause, 'decision':'неясно',
+                                  'why':'Расположение указано, но условия или применимость коэффициента к этой работе требуют проверки',
+                                  'condition':candidate.get('condition'), 'coefficients':candidate.get('coefficients') or {},
+                                  'source_page':candidate.get('source_page')})
         decisions[index]=found
     parents = {}
     for parent, resources in _position_groups(rows):
@@ -386,6 +534,10 @@ def _row_decisions(rows, extra, provider, model_state, warnings):
 def _corrections(decisions, row):
     products = {k:Decimal(1) for k in ('labor','machines','materials')}
     notes = {k:[] for k in products}
+    applied = {k:[] for k in products}
+    def short(text, limit=180):
+        text = re.sub(r'\s+', ' ', str(text or '')).strip()
+        return text if len(text) <= limit else text[:limit].rstrip() + '…'
     fields = {'labor_and_wages':'labor','machine_operation':'machines','material_consumption':'materials'}
     seen = set()
     for d in decisions:
@@ -407,7 +559,8 @@ def _corrections(decisions, row):
                 why = ';'.join(parts)
             factor_text = str(factor).replace('.',',')
             text = f"Коэффициент: {factor_text}. Сборник: {d.get('doc')}, пункт {d.get('clause')}" + (f", стр. {d['source_page']}" if d.get('source_page') else '')
-            text += f". Условие: {d.get('condition')}. Основание: {why}."
+            why = re.sub(r'«([^»]+)»', lambda match: '«' + short(match.group(1), 120) + '»', why)
+            text += f". Условие: {short(d.get('condition'))}. Основание: {why}."
             eligible = d.get('decision') == 'да' and bool(d.get('why')) and factor > 0 and not d.get('ambiguous')
             if d.get('ambiguous'):
                 text += ' В текстовом пункте несколько коэффициентов; требуется уточнить соответствие условия и значения.'
@@ -415,10 +568,14 @@ def _corrections(decisions, row):
             if key == 'materials' and d.get('resource') and (not is_resource or _norm(d['resource']) not in _norm(row['title'])):
                 eligible = False
                 text += ' Поправка относится к отдельному ресурсу; к общей сумме МР не применяется.'
-            text += ' Условие подтверждено.' if eligible else ' Не применяется автоматически; требуется проверка.'
+            text += (' Применено по предполагаемым условиям; проверьте.' if re.search(r'предполож|предполага', why, re.I) else ' Условие подтверждено.') if eligible else ' Не применяется автоматически; требуется проверка.'
             notes[key].append(text)
             if eligible:
                 products[key] *= factor
+                applied[key].append(factor_text)
+    for key, factors in applied.items():
+        if len(factors) > 1:
+            notes[key].insert(0, 'Итоговый коэффициент: ' + ' × '.join(factors) + ' = ' + str(products[key]).replace('.', ',') + '.')
     return products, notes
 
 
@@ -431,26 +588,69 @@ def _unit_rate(row, detail, key):
     return detail.get(camel)
 
 
-def prepare(folder, *, project_name='', detail_provider=None, coefficient_provider=None):
+def prepare(folder, *, project_name='', detail_provider=None, coefficient_provider=None, progress=None, document_paths=None):
     folder = Path(folder)
     source = source_file(folder)
     data, metadata = _metadata(folder)
     period = _period(folder, data)
     source_rows = _rows(source, metadata)
+    saved_rates = _json(folder / 'Подобранные_работы.json')
+    if saved_rates.get('force_period_prices'):
+        from .vor_generation.rates import rate_quantity
+        units = {str(work.get('pressmark')): work.get('unitOfMeasure')
+                 for table in saved_rates.get('tables', []) for work in table.get('works', [])}
+        units.update({code: detail.get('unitOfMeasure') for code, detail in saved_rates.get('resources', {}).items()})
+        for row in source_rows:
+            if 'code' not in row:
+                continue
+            actual = units.get(row['code'])
+            if actual and row['unit'] != actual:
+                row['quantity_exact'] = rate_quantity(row['quantity_exact'], row['unit'], actual)
+                row['unit'] = actual
+            row['amounts'] = {key: None for key in row['amounts']}
+            row['source_total'] = None
+            for key in ('cur_salary', 'cur_operation_of_machines', 'cur_cost_of_material_resources', '_price_detail', '_price_period_id'):
+                row['work'].pop(key, None)
     _apply_mix_allowance(source_rows)
     if not any('code' in row for row in source_rows):
         raise ValueError('Сформированный перечень пока не содержит работ для сметной формы')
     details = (detail_provider or _details)(folder, source_rows, period)
-    extra = _extra(folder)
+    group_winters = {}
+    for row in source_rows:
+        if not str(row.get('code', '')).startswith('3.'):
+            continue
+        detail = details.get(row['code']) or {}
+        for key in ('baseWinterRisePriceMat', 'winterRisePriceMat'):
+            value = number(detail.get(key))
+            if value is not None and value > 0:
+                group_winters.setdefault((row['group_id'], key), set()).add(value)
+    extra = _extra(folder, document_paths)
+    from .estimate_formulas import period_addition
+    extra['_tsn_addition'] = period_addition(period)
     records = []
     warnings = []
+    for name in ('ПОС_глобальные_константы.json', 'ПЗ_глобальные_константы.json', 'ПД_характеристики_элементов.json'):
+        document = extra.get(name) or {}
+        if isinstance(document, dict):
+            warnings.extend(f'{name}: {message}' for message in document.get('warnings', []) if message)
+    from . import tsn_coeffs
+    if not tsn_coeffs.general_candidates('3.6-1-1', extra['_tsn_addition']):
+        warnings.append('Редакция общих указаний ТСН-2001.12 для выбранного периода не загружена; поправки главы 12 требуют ручной проверки.')
+    else:
+        warnings.append('Из общих указаний ТСН-2001.12 проверяются пункты 3.4.6, 3.4.16 и 3.4.30; остальные пункты требуют ручной проверки.')
     model_state = {}
-    decisions_by_row=_row_decisions(source_rows,extra,coefficient_provider,model_state,warnings)
+    decisions_by_row=_row_decisions(source_rows,extra,coefficient_provider,model_state,warnings,progress)
     for row_index,row in enumerate(source_rows):
         if 'code' not in row:
             records.append(row)
             continue
-        detail = details.get(row['code']) or {}
+        detail = dict(details.get(row['code']) or {})
+        if row['code'].startswith('1.'):
+            for key in ('baseWinterRisePriceMat', 'winterRisePriceMat'):
+                values = group_winters.get((row['group_id'], key), set())
+                if number(detail.get(key)) is None and len(values) == 1:
+                    detail[key] = float(next(iter(values)))
+                    detail['winter_source'] = 'расценка работы в той же группе'
         if row['code'].startswith('3.6-98-'):
             detail = dict(detail, **{key: 1 for key in ('winterRisePrice', 'winterRisePriceMat',
                            'baseWinterRisePrice', 'baseWinterRisePriceMat')})
@@ -479,6 +679,16 @@ def prepare(folder, *, project_name='', detail_provider=None, coefficient_provid
     records = consolidate(records)
     result = {'source':str(source),'project_name':project_name,'period':period,'rows':records,
               'warnings':list(dict.fromkeys(warnings))}
+    if data.get('estimate_source_description'):
+        result['estimate_source_description'] = data['estimate_source_description']
+    if data.get('typical_vor_estimate'):
+        result['typical_vor_estimate'] = True
+        review_book = load_workbook(source, read_only=True, data_only=True)
+        try:
+            if 'Проверка ВОР' in review_book.sheetnames:
+                result['vor_review'] = list(review_book['Проверка ВОР'].values)
+        finally:
+            review_book.close()
     from .vor_comparison import _find_session_dir
     raw = _find_session_dir(str(folder), 'IFC_исходные_параметры.json')
     if raw:
@@ -499,17 +709,18 @@ def _comment(cell, text):
         cell.comment.width,cell.comment.height = 550,240
 
 
-def write_workbook(data, path):
+def write_workbook(data, path, *, reference_format=False, book=None, sheet_name=None, include_auxiliary=True):
     """Use the application's Excel engine and add editable native Excel formulas."""
     from .estimate_formulas import round_costs
     round_costs(data)
-    book = Workbook()
-    sheet = book.active
-    sheet.title = 'Смета по перечню'
+    own_book = book is None
+    book = book or Workbook()
+    sheet = book.active if own_book else book.create_sheet()
+    sheet.title = sheet_name or 'Смета по перечню'
     sheet.sheet_view.showGridLines = False
     for row,text in [(2,'Форма № 4б'),(3,data['project_name'] or 'Сформированный перечень работ'),
                      (6,'СМЕТА ПО СФОРМИРОВАННОМУ ПЕРЕЧНЮ РАБОТ'),
-                     (8,'Основание: готовый перечень работ по модели IFC и документам'),
+                     (8,data.get('estimate_source_description') or 'Основание: готовый перечень работ по модели IFC и документам'),
                      (10,'Текущий период ТСН: '+str(data['period']['title'])),
                      (12,'Базисная и текущая стоимость рассчитываются по ТСН-2001.12 из базисных цен и индексов выбранного периода.'),
                      (13,'Цена единицы сохраняет исходную точность; итоговые денежные суммы округляются до копеек.')]:
@@ -547,6 +758,8 @@ def write_workbook(data, path):
             i+=2
             section_totals.clear()
     layout = []
+    from .estimate_formulas import period_method
+    legacy = period_method(data.get('period')) == 216
     from .work_sections import sectioned_positions
     for record, resources in sectioned_positions(_position_groups(data['rows']), show_groups=False):
         if 'heading' in record:
@@ -557,6 +770,8 @@ def write_workbook(data, path):
             title = record['heading'] if level in ('part', 'section', 'subsection', 'subgroup', 'group') else 'Раздел: '+record['heading']
             sheet.cell(i,1,title).font=Font(name='Arial',size=10 if level == 'group' else 11,bold=True)
             sheet.cell(i,1).alignment=Alignment(wrap_text=True,vertical='center')
+            if level == 'part':
+                sheet.cell(i,1).fill = PatternFill('solid', fgColor='DCE8F2')
             sheet.row_dimensions[i].height=32
             i+=1
             continue
@@ -628,13 +843,16 @@ def write_workbook(data, path):
         entry['footer'] = i
         if resources and record['components']['materials']['value'] == 0 and record['base']['components']['materials'] == 0:
             sheet.row_dimensions[parent_row+4].hidden=True
-        for label,field in [('НР от ФОТ','overhead'),('СП от ФОТ','profit')]:
+        for label,field in ([('НР от ЗП','overhead'),('СП от ЗП','profit')] if legacy else
+                            [('НР от ФОТ','overhead'),('СП от ФОТ','profit')]):
             sheet.cell(i,3,label);sheet.cell(i,4,'%');sheet.cell(i,5,record[field+'_rate']);sheet.cell(i,10,record[field+'_rate']);sheet.cell(i,11,record[field])
             if record[field] is None:
                 _comment(sheet.cell(i,11),'Нет подтверждённых норм НР/СП или зарплаты машинистов выбранного периода. Значение не заменяется нулём.')
             else:
                 _comment(sheet.cell(i,11),f"(ЗП {record['components']['labor']['value']} + ЗПМ {record['drivers']}) × {record[field+'_rate']} / 100. Норма из параметров расценки за период {data['period']['title']}. ЗПМ уже входит в ЭМ и в прямые затраты повторно не добавляется.")
             i+=1
+        if legacy:
+            sheet.cell(i,3,'НР и СП от ЗПМ');sheet.cell(i,4,'%');i+=1
         sheet.cell(i,3,'ЗТР');sheet.cell(i,4,'чел.-ч');i+=1
         sheet.cell(i,3,'ИТОГО прямых затрат по позиции:');sheet.cell(i,11,record['direct']);i+=1
         sheet.cell(i,3,'ВСЕГО по позиции:' if not record.get('incomplete',record['total'] is None) else 'ВСЕГО по позиции (по известным суммам):')
@@ -642,6 +860,9 @@ def write_workbook(data, path):
         if record.get('incomplete',record['total'] is None):
             _comment(sheet.cell(i,11),'Позиция неполная. Суммированы известные ЗП, ЭМ, МР, НР и СП; отсутствующие значения не включены. ЗПМ повторно не добавляется.')
         sheet.cell(i,3).font=sheet.cell(i,11).font=Font(name='Arial',size=10,bold=True)
+        if reference_format:
+            sheet.row_dimensions[i - 1].hidden = True
+            sheet.row_dimensions[i].hidden = True
         combined=sum_known([record['total'],*[r['total'] for r in resources]])
         totals.append(combined);section_totals.append((combined,any(r.get('incomplete',r['total'] is None) for r in [record,*resources])));i+=2
     finish_section()
@@ -680,12 +901,54 @@ def write_workbook(data, path):
     sheet.page_setup.fitToWidth=1;sheet.page_setup.fitToHeight=0
     sheet.sheet_properties.pageSetUpPr.fitToPage=True
     from .estimate_formulas import apply, cache_results
-    formula_cache = apply(book,data,layout)
-    if 'stairs' in data:
+    formula_cache = apply(book,data,layout,sheet.title)
+    if reference_format:
+        from .vor_generation.mapping import detect_part
+        sheet.unmerge_cells('A10:K10')
+        sheet.merge_cells('A10:H10')
+        sheet['I10'], sheet['K10'] = 'Базисные, тыс. руб.', 'Текущие, тыс. руб.'
+        for row_number, part, title in ((11, 'underground', 'Подземная часть'),
+                                        (12, 'above', 'Надземная часть'),
+                                        (13, 'parking', 'Автостоянка')):
+            if row_number in (12, 13):
+                sheet.unmerge_cells(f'A{row_number}:K{row_number}')
+            sheet.merge_cells(start_row=row_number, start_column=1, end_row=row_number, end_column=8)
+            sheet.cell(row_number, 1, title + ' (по известным суммам)')
+            sheet.row_dimensions[row_number].height = 22
+            entries = [entry for entry in layout if entry['parent'] is None and
+                       detect_part(' '.join(str(v) for v in ((entry['record'].get('section_path') or []) + [entry['record'].get('facts', {}).get('part') or '', entry['record'].get('group') or '']))) == part]
+            for col in ('I', 'K'):
+                refs = [f'{col}{entry["footer"] + 4 + int(legacy) if "footer" in entry else entry["row"]}' for entry in entries]
+                values = [value for entry in entries for item in [entry, *entry['resources']]
+                          if (value := (item['record']['base']['total'] if col == 'I' else item['record']['total'])) is not None]
+                value = sum_known(values)
+                cell = sheet[f'{col}{row_number}']
+                if refs:
+                    cell.value = f'=IF(COUNT({",".join(refs)})=0,"",ROUND(SUM({",".join(refs)})/1000,2))'
+                    formula_cache[sheet.title][cell.coordinate] = money(number(value) / 1000) if value is not None else None
+                cell.number_format = '#,##0.00'
+                _comment(cell, 'Сумма только известных затрат; незаполненные позиции не включены.')
+    if include_auxiliary and data.get('vor_review'):
+        review = book.create_sheet('Проверка ВОР')
+        for values in data['vor_review']:
+            review.append(list(values))
+        review.freeze_panes = 'A2'
+        review.auto_filter.ref = review.dimensions
+        for column, width in enumerate((30, 60, 14, 14, 38, 75), 1):
+            review.column_dimensions[get_column_letter(column)].width = width
+        for cell in review[1]:
+            cell.font = Font(name='Arial', bold=True, color='FFFFFF')
+            cell.fill = PatternFill('solid', fgColor='274B6D')
+        for row in review.iter_rows():
+            for cell in row:
+                cell.alignment = Alignment(wrap_text=True, vertical='top')
+    if include_auxiliary and 'stairs' in data:
         from .vor_generation.stair_report import write as write_stairs, write_elements
         write_stairs(book, data['stairs'])
         if 'stair_elements' in data:
             write_elements(book, data['stair_elements'])
+    if not own_book:
+        return formula_cache
     try:
         book.save(path)
     finally:
@@ -697,12 +960,17 @@ def _fingerprint(folder, project_name):
     from . import tsn_coeffs
     names = ('Финальный_перечень_работ.json','Подобранные_работы.json','Подобранные_таблицы_работ.json','period.json',
              'works_constants.json','IFC_глобальные_константы.json','ПОС_глобальные_константы.json',
-             'ПЗ_глобальные_константы.json','pd_full.json','.estimate_rate_details.json')
+             'ПЗ_глобальные_константы.json','pd_full.json','ПД_характеристики_элементов.json',
+             'ПД_параметры.json','Параметры_проекта_ВОР.json','.estimate_rate_details.json')
     from .work_sections import template
     paths = {source_file(folder),Path(__file__),Path(__file__).with_name('estimate_calculation.py'),Path(__file__).with_name('estimate_formulas.py'),Path(__file__).with_name('work_height.py'),Path(tsn_coeffs.__file__),
              Path(__file__).with_name('work_sections.py'),Path(__file__).with_name('estimate_consolidation.py'),Path(__file__).with_name('quantity_provenance.py'),Path(__file__).with_name('construction_method.py'),Path(template.DEFAULT_TEMPLATE_PATH)}
     paths.update(p/name for p in (folder,folder.parent) for name in names if (p/name).is_file())
     paths.update(Path(tsn_coeffs.TSN_DIR).glob('*.json'))
+    paths.update((Path(__file__).parents[2] / 'data' / 'tsn_general').glob('*.json'))
+    paths.add(Path(__file__).with_name('coefficient_evidence.py'))
+    paths.update(base / f'{kind}.pdf' for base in (folder, folder.parent, folder.parent.parent)
+                 for kind in ('pos', 'pz', 'pd') if (base / f'{kind}.pdf').is_file())
     paths.add(Path(__file__).parent / 'vor_generation' / 'stair_report.py')
     paths.add(Path(__file__).with_name('quantity_comments.py'))
     from .vor_comparison import _find_session_dir
@@ -720,7 +988,7 @@ def _fingerprint(folder, project_name):
     return hashlib.sha256(json.dumps([project_name,digests],ensure_ascii=False).encode()).hexdigest()
 
 
-def build(folder, *, project_name='', detail_provider=None, coefficient_provider=None, force=False):
+def build(folder, *, project_name='', detail_provider=None, coefficient_provider=None, force=False, progress=None):
     from .vor_generation.formation_cache import session_lock
     folder=Path(folder)
     with session_lock(folder):
@@ -733,10 +1001,10 @@ def build(folder, *, project_name='', detail_provider=None, coefficient_provider
                 with target.open('rb') as stream:
                     if cached.get('output_digest') == hashlib.file_digest(stream,'sha256').hexdigest():
                         return dict(cached['result'],cacheHit=True)
-        data=prepare(folder,project_name=project_name,detail_provider=detail_provider,coefficient_provider=coefficient_provider)
+        data=prepare(folder,project_name=project_name,detail_provider=detail_provider,coefficient_provider=coefficient_provider,progress=progress)
         temporary=folder/(FILENAME+'.tmp.xlsx')
         try:
-            write_workbook(data,temporary)
+            write_workbook(data,temporary,reference_format=data.get('typical_vor_estimate', False))
             os.replace(temporary,target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -749,6 +1017,74 @@ def build(folder, *, project_name='', detail_provider=None, coefficient_provider
         else:
             manifest.unlink(missing_ok=True)
         return result
+
+
+def build_periods(folder, period_index, *, addition=None, project_name='', progress=None, document_paths=None, selected_data=None):
+    """Reprice the same selected works in isolated folders for two periods."""
+    import shutil
+    from tempfile import TemporaryDirectory
+    from . import works_fetcher
+    from .estimate_formulas import cache_results, period_addition
+
+    folder = Path(folder)
+    target = folder / f'Смета_периоды_{period_index if period_index is not None else "текущий"}.xlsx'
+    results = []
+    with TemporaryDirectory(prefix='estimate_periods_', dir=folder.parent) as temp:
+        root = Path(temp)
+        for label, index in (('selected', period_index), ('current', None)):
+            if label == 'selected' and selected_data is not None:
+                period = selected_data.get('period') or {}
+                title = str(period.get('title') or '')
+                if not period.get('id') or (index is not None and not re.search(rf'(?<!\d){index}\s+индекс\b', title, re.I)):
+                    raise ValueError('Готовый расчёт не соответствует выбранному периоду')
+                if addition is not None and period_addition(period) != addition:
+                    raise ValueError(f'Дополнение {addition} не соответствует периоду цифрового сборника: {title}')
+                if progress:
+                    progress(1, 4, 'Выбранный период рассчитан; подготовка текущего периода')
+                results.append(selected_data)
+                continue
+            work = root / label
+            work.mkdir()
+            for path in folder.glob('*.json'):
+                shutil.copy2(path, work / path.name)
+            for path in folder.parent.glob('*.json'):
+                if not (work / path.name).exists():
+                    shutil.copy2(path, work / path.name)
+            shutil.copy2(source_file(folder), work / source_file(folder).name)
+            if progress:
+                progress(1 if label == 'selected' else 2, 4, ('Выбранный' if label == 'selected' else 'Текущий') + ' период: получение цен из сборника')
+            period = works_fetcher.prepare_estimate_period(work, work, index)
+            actual_addition = period_addition({'title':period['title']})
+            if label == 'selected' and addition is not None and actual_addition != addition:
+                raise ValueError(f'Дополнение {addition} не соответствует периоду цифрового сборника: {period["title"]}')
+            if progress:
+                progress(2 if label == 'selected' else 3, 4, ('Выбранный' if label == 'selected' else 'Текущий') + ' период: подбор коэффициентов')
+            options = {'progress': lambda i, n, code: progress(2 if label == 'selected' else 3, 4,
+                f'{"Выбранный" if label == "selected" else "Текущий"} период: подбор коэффициентов {code} ({i + 1}/{n})')} if progress else {}
+            results.append(prepare(work, project_name=project_name, document_paths=document_paths, **options))
+        if progress:
+            progress(4, 4, 'Формирование файла сметы за оба периода')
+        book = Workbook()
+        book.remove(book.active)
+        caches = {}
+        for data, name, auxiliary in ((results[0], 'Выбранный период', True), (results[1], 'Текущий период', False)):
+            caches.update(write_workbook(data, None, reference_format=data.get('typical_vor_estimate', False),
+                                         book=book, sheet_name=name, include_auxiliary=auxiliary))
+        temporary = root / 'combined.xlsx'
+        try:
+            book.save(temporary)
+        finally:
+            book.close()
+        cache_results(temporary, {sheet: caches.get(sheet, {}) for sheet in ['Выбранный период', *[s for s in book.sheetnames if s not in ('Выбранный период','Текущий период')], 'Текущий период']})
+        os.replace(temporary, target)
+        for data, label in zip(results, ('selected', 'current')):
+            output = folder / f'Смета_данные_{label}.json'
+            temporary_data = root / f'{label}.json'
+            temporary_data.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding='utf-8')
+            os.replace(temporary_data, output)
+    return {'file':str(target), 'positions':sum('code' in r for r in results[0]['rows']),
+            'warnings':list(dict.fromkeys(results[0]['warnings'] + results[1]['warnings'])),
+            'period':results[0]['period'], 'current_period':results[1]['period']}
 
 
 def _apply_mix_allowance(rows):

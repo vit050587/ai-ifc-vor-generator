@@ -1,5 +1,6 @@
 """Native Excel calculations for the separate NIAC estimate (TSN addition 83)."""
 from pathlib import Path
+import re
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 
@@ -23,6 +24,17 @@ FIELDS = {
 }
 
 
+def period_method(period):
+    match = re.search(r'(?<!\d)(\d+)\s*индекс', str((period or {}).get('title', '')), re.I)
+    return int(match.group(1)) if match else None
+
+
+def period_addition(period):
+    title = str((period or {}).get('title', ''))
+    match = re.search(r'(?<!\d)\d+\s*индекс\s*/\s*дополнение\s*(\d+)', title, re.I)
+    return int(match.group(1)) if match else None
+
+
 def _round_money(expression):
     # Normalize floating-point noise at the final half-kopeck, never unit prices.
     return f'SIGN({expression})*ROUND(ROUND(ABS({expression})*100,6),0)/100'
@@ -37,6 +49,7 @@ def _sum_formula(refs, rounded=True):
 def round_costs(data):
     """Calculate from catalog base prices; keep source totals for control only."""
     warnings = []
+    legacy = period_method(data.get('period')) == 216
     for record in data['rows']:
         if 'code' not in record:
             continue
@@ -68,7 +81,8 @@ def round_costs(data):
                 if rate == 0 or quantity == 0:
                     current = 0
                 elif index is not None:
-                    current = money(rate*quantity*correction*(current_winter if current_winter is not None else number(1))*index)
+                    product = rate*quantity*correction*(current_winter if current_winter is not None else number(1))
+                    current = money((number(money(product)) if legacy else product)*index)
             if current is None:
                 current = fallback
             complete = (quantity is not None and rate is not None and correction is not None and correction > 0
@@ -109,30 +123,38 @@ def round_costs(data):
                     if mprice is None or mindex is None:
                         target['machines'] = None
                     else:
-                        main = mprice*quantity*number(machine['correction'])*(mwinter if mwinter is not None else number(1))*mindex
-                        target['machines'] = money(main+price*quantity*delta*(winter if winter is not None else number(1))*index)
+                        main = mprice*quantity*number(machine['correction'])*(mwinter if mwinter is not None else number(1))
+                        extra = price*quantity*delta*(winter if winter is not None else number(1))
+                        if legacy and target is current_values:
+                            main, extra = number(money(main)), number(money(extra))
+                        target['machines'] = money(main*mindex+extra*index)
         record['components']['machines']['value'] = current_values['machines']
         record['calculation'] = calculation
         record['drivers'] = current_values['drivers']
-        record['overhead'] = 0 if resource else overhead(current_values['labor'],current_values['drivers'],record['overhead_rate'])
-        record['profit'] = 0 if resource else overhead(current_values['labor'],current_values['drivers'],record['profit_rate'])
+        record['overhead'] = 0 if resource else overhead(current_values['labor'], 0 if legacy else current_values['drivers'],record['overhead_rate'])
+        record['profit'] = 0 if resource else overhead(current_values['labor'], 0 if legacy else current_values['drivers'],record['profit_rate'])
+        record['driver_charges'] = (0 if resource else overhead(0, current_values['drivers'], 160)) if legacy else None
         values = [current_values[k] for k in ('labor','machines','materials')]
         record['direct'] = sum_known(values)
-        record['total'] = sum_known([*values,record['overhead'],record['profit']])
+        record['total'] = sum_known([*values,record['overhead'],record['profit'],record['driver_charges']])
         if resource:
             record['direct'] = record['total'] = current_values['materials']
-        record['incomplete'] = (any(v is None for v in [*values,record['overhead'],record['profit']])
+        record['incomplete'] = (any(v is None for v in [*values,record['overhead'],record['profit'], *([record['driver_charges']] if legacy else [])])
                                 or not all(calculation[k]['complete'] for k in ('labor','machines','materials')))
         if record['incomplete']:
             warnings.append(f"{record['code']}: итог рассчитан по известным суммам; позиция неполная")
         if not resource and (record['overhead'] is None or record['profit'] is None):
             warnings.append(f"{record['code']}: нет данных для полного расчёта НР/СП выбранного периода")
         base = {'components':base_values}
-        base['overhead'] = 0 if resource else overhead(base_values['labor'],base_values['drivers'],record['overhead_rate'])
-        base['profit'] = 0 if resource else overhead(base_values['labor'],base_values['drivers'],record['profit_rate'])
+        base['overhead'] = 0 if resource else overhead(base_values['labor'], 0 if legacy else base_values['drivers'], detail.get('baseOverhead') if legacy else record['overhead_rate'])
+        base['profit'] = 0 if resource else overhead(base_values['labor'], 0 if legacy else base_values['drivers'], detail.get('baseProfit') if legacy else record['profit_rate'])
+        base['driver_charges'] = (0 if resource else overhead(0, base_values['drivers'], 175)) if legacy else None
+        if legacy and not resource and any(base[key] is None for key in ('overhead', 'profit', 'driver_charges')):
+            record['incomplete'] = True
+            warnings.append(f"{record['code']}: не хватает базисных нормативов НР/СП или зарплаты для расчёта периода 216")
         values = [base_values[k] for k in ('labor','machines','materials')]
         base['direct'] = sum_known(values)
-        base['total'] = sum_known([*values,base['overhead'],base['profit']])
+        base['total'] = sum_known([*values,base['overhead'],base['profit'],base['driver_charges']])
         if resource:
             base['direct'] = base['total'] = base_values['materials']
         record['base'] = base
@@ -144,27 +166,34 @@ def round_costs(data):
             record['labor_hours'][level] = (money(hours*quantity*number(c['correction'])*(winter if winter is not None else number(1)))
                                             if hours is not None and quantity is not None and number(c['correction']) is not None else None)
         record['labor_hours']['unit'] = float(hours) if hours is not None else None
-    data['method'] = METHOD
+    addition = period_addition(data.get('period'))
+    data['method'] = ('ТСН-2001, дополнение 77, период 216' if legacy else
+                      f'ТСН-2001.12, дополнение {addition}, пп. 3.4.19, 3.4.22–3.4.23'
+                      if addition in (80, 81, 82, 83) else METHOD)
     # Do not retain warnings about the abandoned reconstruction of current prices.
     previous = [w for w in data.get('warnings',[]) if not any(text in w for text in
                 ('не подтверждено, какие множители учтены ранее', 'цена API расходится', '— неполные исходные данные для расчёта по базисной цене и индексу'))]
+    previous = [w for w in previous if not w.startswith('Для дополнений ТСН до № 79 НР и СП')]
+    if period_method(data.get('period')) not in (216, 222) and addition not in (80, 81, 82, 83):
+        warnings.append('Методика НР и СП для выбранного периода не подтверждена: расчёт выполнен по схеме периода 222. Проверьте методику и нормативы выбранного периода.')
     data['warnings'] = list(dict.fromkeys([*previous,*warnings]))
 
 
-def apply(book, data, layout):
+def apply(book, data, layout, sheet_name=MAIN):
     """Author live formulas and return independently calculated initial caches."""
     from .estimate_export import _comment
     from .quantity_comments import annotate
     round_costs(data)
-    sheet = book[MAIN]
-    cache = {MAIN:{}}
+    sheet = book[sheet_name]
+    legacy = period_method(data.get('period')) == 216
+    cache = {sheet_name:{}}
     editable = set()
 
     def formula(address,expression,value):
         sheet[address] = expression
         sheet[address].alignment = Alignment(horizontal='right',vertical='top',wrap_text=True)
         sheet[address].number_format = '#,##0.00'
-        cache[MAIN][address] = value
+        cache[sheet_name][address] = value
 
     def input_cell(address,value,money_value=False):
         editable.add(address)
@@ -182,8 +211,9 @@ def apply(book, data, layout):
     sheet.column_dimensions['F'].width = 23
     sheet.column_dimensions['L'].width = 20
     sheet.column_dimensions['L'].hidden = True
-    sheet['A12'] = 'Расчёт по '+METHOD+'. Стоимость рассчитана в базисных ценах и ценах выбранного периода с учётом поправок и зимнего удорожания.'
-    sheet['A13'] = 'Денежные суммы округляются до копеек после вычислений. Цены сохраняют исходную точность, отображаются с двумя знаками.'
+    sheet['A12'] = 'Расчёт по '+data['method']+'. Стоимость рассчитана в базисных ценах и ценах выбранного периода с учётом поправок и зимнего удорожания.'
+    sheet['A13'] = ('Для периода 216 стоимость компонента округляется до копеек перед применением индекса. ' if legacy else
+                    'Денежные суммы округляются до копеек после вычислений. ') + 'Цены сохраняют исходную точность, отображаются с двумя знаками.'
     sheet['A14'] = 'Синие значения можно менять — связанные суммы пересчитаются. Если данных недостаточно, в итог включены известные суммы; недостающие затраты отмечены в пояснениях.'
     sheet.row_dimensions[12].height = 38
     sheet.row_dimensions[13].height = 34
@@ -245,7 +275,8 @@ def apply(book, data, layout):
             valid_b = f'AND({valid_c},OR(H{r}="",AND(ISNUMBER(H{r}),H{r}>0)))'
             valid_t = f'AND({valid_c},OR(L{r}="",AND(ISNUMBER(L{r}),L{r}>0)))'
             base_product = f'F{r}*{quantity}*{correction}*{winter_base}'
-            current_product = f'F{r}*{quantity}*{correction}*{winter_current}*J{r}'
+            current_basis = f'F{r}*{quantity}*{correction}*{winter_current}'
+            current_product = f'{_round_money(current_basis) if legacy else current_basis}*J{r}'
             zero_current = '0'
             if key == 'machines':
                 d = p+3
@@ -256,7 +287,10 @@ def apply(book, data, layout):
                     valid = f'AND(ISNUMBER(F{d}),ISNUMBER(G{d}),G{d}>0,OR({w}="",AND(ISNUMBER({w}),{w}>0))'
                     if level == 'current':valid += f',ISNUMBER(J{d}),J{d}>0'
                     valid += ')'
-                    supplement = f'IF(({delta})=0,0,IF({valid},F{d}*{quantity}*({delta})*IF(ISNUMBER({w}),{w},1)*{ix},NA()))'
+                    supplement_basis = f'F{d}*{quantity}*({delta})*IF(ISNUMBER({w}),{w},1)'
+                    if legacy and level == 'current':
+                        supplement_basis = _round_money(supplement_basis)
+                    supplement = f'IF(({delta})=0,0,IF({valid},{supplement_basis}*{ix},NA()))'
                     if level == 'base':
                         base_product += '+'+supplement
                         valid_b = f'AND({valid_b},OR(({delta})=0,{valid}))'
@@ -278,6 +312,8 @@ def apply(book, data, layout):
             formula(f'K{r}',expression,current)
             _comment(sheet[f'F{r}'],f"Базисная цена на единицу расценки из справочника ТСН за период {data['period']['title']}. "
                      'В расчёте используется полное значение цены, даже если на экране видны только два знака после запятой.')
+            if record.get('catalog_detail', {}).get('price_source'):
+                sheet[f'F{r}'].comment.text += '\nИсточник цены: ' + record['catalog_detail']['price_source'] + '.'
             _comment(sheet[f'J{r}'],'Переводит базисную стоимость в цены выбранного периода. '+
                      ('Для зарплаты машинистов применяется тот же индекс, что и для зарплаты рабочих.' if key == 'drivers' else
                       'Используется только для расчёта текущей стоимости.'))
@@ -289,6 +325,7 @@ def apply(book, data, layout):
                       'В справочнике значение не указано. Дополнительная надбавка не начислена; необходимость её применения требует проверки.'))
             _comment(sheet[f'I{r}'],'Базисная стоимость: количество × базисная цена × поправочный коэффициент × зимний коэффициент для базисных цен. Результат округляется до копеек.')
             _comment(sheet[f'K{r}'],'Стоимость в ценах выбранного периода: количество × базисная цена × поправочный коэффициент × текущий зимний коэффициент × индекс пересчёта. Результат округляется до копеек. '+
+                     ('Для периода 216 стоимость до применения индекса также округляется до копеек. ' if legacy else '')+
                      ('Недостаточно данных для расчёта. Исходная текущая сумма из перечня сохранена. После изменения объёма, цены, индекса или коэффициентов она не используется, пока не будет достаточно данных для пересчёта.'
                       if c['fallback'] is not None and any(value is None for value in
                           (c['base_price'], c['index'], record['quantity_exact'])) else
@@ -314,16 +351,30 @@ def apply(book, data, layout):
         for delta,field in ((0,'overhead'),(1,'profit')):
             r = footer+delta
             input_cell(f'J{r}',record[field+'_rate'])
-            formula(f'E{r}',f'=IF(ISNUMBER(J{r}),J{r},"")',record[field+'_rate'])
+            base_rate = record['catalog_detail'].get('baseOverhead' if field == 'overhead' else 'baseProfit') if legacy else record[field+'_rate']
+            if legacy:
+                input_cell(f'E{r}',base_rate)
+            else:
+                formula(f'E{r}',f'=IF(ISNUMBER(J{r}),J{r},"")',base_rate)
             for col,initial in (('I',record['base'][field]),('K',record[field])):
-                expression = f'=IF(AND(ISNUMBER({col}{p+1}),ISNUMBER({col}{p+3}),ISNUMBER(J{r})),{_round_money(f"SUM({col}{p+1},{col}{p+3})*J{r}/100")},"")'
+                rate_cell = f'E{r}' if legacy and col == 'I' else f'J{r}'
+                basis = f'{col}{p+1}' if legacy else f'SUM({col}{p+1},{col}{p+3})'
+                expression = f'=IF(AND(ISNUMBER({col}{p+1}),ISNUMBER({col}{p+3}),ISNUMBER({rate_cell})),{_round_money(f"{basis}*{rate_cell}/100")},"")'
                 formula(f'{col}{r}','=0' if record['code'].startswith('1.') else expression,initial)
                 charge = 'Накладные расходы' if field == 'overhead' else 'Сметная прибыль'
-                _comment(sheet[f'{col}{r}'],charge+' = (зарплата рабочих + зарплата машинистов) × норматив / 100. '+
+                _comment(sheet[f'{col}{r}'],charge+(' = зарплата рабочих × норматив / 100. ' if legacy else ' = (зарплата рабочих + зарплата машинистов) × норматив / 100. ')+
                          f"Норматив взят из расценки за период {data['period']['title']}. Основание: п. 3.4.22 ТСН-2001.12. "+
                          ('Для отдельной строки материала это начисление не применяется.' if record['code'].startswith('1.') else
                           'Недостаточно данных: проверьте зарплату рабочих, зарплату машинистов и норматив. Пустое значение не означает нулевые затраты.' if record[field] is None else ''))
-        hours_row = footer+2
+        if legacy:
+            driver_row = footer+2
+            input_cell(f'E{driver_row}',175)
+            input_cell(f'J{driver_row}',160)
+            for col,rate_cell,initial in (('I',f'E{driver_row}',record['base']['driver_charges']),
+                                           ('K',f'J{driver_row}',record['driver_charges'])):
+                formula(f'{col}{driver_row}',f'=IF(AND(ISNUMBER({col}{p+3}),ISNUMBER({rate_cell})),{_round_money(f"{col}{p+3}*{rate_cell}/100")},"")',initial)
+                _comment(sheet[f'{col}{driver_row}'],'НР и СП от зарплаты машинистов для периода 216: отдельный норматив применяется к ЗПМ, входящей в ЭМ.')
+        hours_row = footer+2+int(legacy)
         sheet[f'C{hours_row}'] = 'ЗТР'
         sheet[f'D{hours_row}'] = 'чел.-ч'
         input_cell(f'E{hours_row}',record['labor_hours']['unit'])
@@ -332,18 +383,20 @@ def apply(book, data, layout):
             product = f'E{hours_row}*{quantity}*IF(ISNUMBER(G{p+1}),G{p+1},1)*IF(ISNUMBER({w}),{w},1)'
             valid = f'AND(ISNUMBER(E{hours_row}),ISNUMBER({quantity}),OR(G{p+1}="",AND(ISNUMBER(G{p+1}),G{p+1}>0)),OR({w}="",AND(ISNUMBER({w}),{w}>0)))'
             formula(f'{col}{hours_row}',f'=IF({valid},{_round_money(product)},"")',initial)
-        direct,total = footer+3,footer+4
+        direct,total = hours_row+1,hours_row+2
         for col,values in (('I',record['base']),('K',record)):
             resource_amounts = [child['record']['base']['total'] if col == 'I' else child['record']['total'] for child in children]
             formula(f'{col}{direct}',_sum_formula([f'{col}{p+d}' for d in (1,2,4)]+[f'{col}{child["row"]}' for child in children]),sum_known([values['direct'],*resource_amounts]))
-            formula(f'{col}{total}',_sum_formula([f'{col}{direct}',f'{col}{footer}',f'{col}{footer+1}']),sum_known([values['total'],*resource_amounts]))
+            formula(f'{col}{total}',_sum_formula([f'{col}{direct}',f'{col}{footer}',f'{col}{footer+1}'] + ([f'{col}{footer+2}'] if legacy else [])),sum_known([values['total'],*resource_amounts]))
             _comment(sheet[f'{col}{total}'],'Сумма зарплаты рабочих, эксплуатации машин, материалов, накладных расходов и сметной прибыли. Зарплата машинистов уже входит в стоимость машин, а трудозатраты выражены в часах. Недостающие затраты в итог не включены.')
         for child in children:
             q=child['row']
             complete_checks.append(f'AND(ISNUMBER(E{q}),ISNUMBER(F{q}),ISNUMBER(K{q}),OR(F{q}=0,AND(ISNUMBER(J{q}),J{q}>0,ISNUMBER(L{q}),L{q}>0)))')
-        cost_refs = ','.join([f'K{p+d}' for d in (1,2,4)]+[f'K{footer}',f'K{footer+1}'])
+        cost_refs = ','.join([f'K{p+d}' for d in (1,2,4)]+[f'K{footer}',f'K{footer+1}']+([f'K{footer+2}'] if legacy else []))
+        if legacy:
+            complete_checks.extend(f'ISNUMBER(I{footer+d})' for d in (0,1,2))
         incomplete = any(item['record']['incomplete'] for item in [entry,*children])
-        formula(f'AA{total}',f'=IF(AND(COUNT({cost_refs})=5,{",".join(complete_checks)}),0,1)',int(incomplete))
+        formula(f'AA{total}',f'=IF(AND(COUNT({cost_refs})={6 if legacy else 5},{",".join(complete_checks)}),0,1)',int(incomplete))
         for col,countcol,valuecol,initial in (('K','AB','AC',sum_known([record['total'],*[child['record']['total'] for child in children]])),('I','AD','AE',sum_known([record['base']['total'],*[child['record']['base']['total'] for child in children]]))):
             formula(f'{countcol}{total}',f'=COUNT({col}{total})',int(initial is not None))
             formula(f'{valuecol}{total}',f'=IF(ISNUMBER({col}{total}),{col}{total},"")',initial)

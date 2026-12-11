@@ -21,6 +21,8 @@ def unit_and_factor(value):
         unit = unit[:2]
     elif re.fullmatch(r'м (?:шва|швов|плинтусов)', unit):
         unit = 'м'
+    if unit in ('свая', 'сваи', 'свай'):
+        unit = 'шт'
     if unit not in ALIASES:
         return text, None
     factor = Decimal(number.replace(',', '.')) if number else Decimal(1)

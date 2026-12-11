@@ -54,6 +54,85 @@
         .tab-btn.active { background: #2b6cb0; color: white; }
         .tab-content { display: none; }
         .tab-content.active { display: block; }
+        .typical-estimate-upload { display: block; }
+        .typical-estimate-upload:focus-within { outline: 3px solid #90cdf4; outline-offset: 3px; }
+        .typical-estimate-upload input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+        .typical-estimate-intro { color: #718096; font-size: 14px; line-height: 1.55; margin-bottom: 20px; }
+        .typical-estimate-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 16px; }
+        .typical-estimate-note { color: #718096; font-size: 13px; }
+        .typical-estimate-status { margin-top: 18px; padding: 14px 16px; background: #ebf8ff; border-radius: 8px; color: #2c5282; line-height: 1.5; }
+        .typical-estimate-status:empty { display: none; }
+        .typical-estimate-status.error { background: #fff5f5; color: #9b2c2c; }
+        .typical-estimate-status.success { background: #f0fff4; color: #276749; }
+        #typicalEstimateResult:not(:empty) { margin-top: 16px; }
+        #typicalEstimateTab #typicalEstimateFileInfo[hidden] { display: none; }
+        .typical-estimate-upload[aria-disabled="true"] { opacity: .6; cursor: default; }
+        #typicalEstimateTab .card { padding: 32px; }
+        #typicalEstimateTab .step-title { margin-bottom: 8px; }
+        #typicalEstimateTab .typical-estimate-intro { max-width: 620px; margin-bottom: 24px; color: #526579; }
+        #typicalEstimateTab .typical-estimate-upload {
+            display: flex; align-items: center; gap: 18px; padding: 24px;
+            text-align: left; border-color: #b6c9dc; background: #f7fafc;
+        }
+        #typicalEstimateTab .typical-estimate-upload:hover,
+        #typicalEstimateTab .typical-estimate-upload.dragover { border-color: #2b6cb0; background: #ebf4ff; }
+        #typicalEstimateTab .typical-estimate-upload .icon {
+            display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+            width: 52px; height: 52px; margin: 0; border-radius: 10px;
+            background: #e4eef9; font-size: 25px;
+        }
+        #typicalEstimateTab .typical-estimate-upload .text { font-weight: 600; }
+        #typicalEstimateTab .typical-estimate-upload .hint { color: #60758a; }
+        #typicalEstimateTab .file-info { border: 1px solid #dce6ef; }
+        #typicalEstimateTab .file-info .name { min-width: 0; overflow-wrap: anywhere; word-break: normal; }
+        #typicalEstimateTab .typical-estimate-actions { margin-top: 20px; }
+        .typical-estimate-height { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin-top: 20px; color: #526579; font-size: 14px; }
+        .typical-estimate-height[hidden] { display: none; }
+        .typical-estimate-height label { color: #2d3748; font-weight: 600; }
+        .typical-estimate-height input[type="number"] { width: 160px; padding: 9px 10px; border: 1px solid #cbd5e0; border-radius: 6px; font: inherit; }
+        .typical-estimate-height select { max-width: 100%; padding: 9px 10px; border: 1px solid #cbd5e0; border-radius: 6px; background: #fff; color: #2d3748; font: inherit; }
+        #typicalEstimateConditions, #mainEstimateConditions { display: grid; grid-template-columns: minmax(220px, 360px) minmax(220px, 300px); gap: 10px 14px; align-items: center; }
+        #typicalEstimateConditions[hidden], #mainEstimateConditions[hidden] { display: none; }
+        #typicalEstimateConditions span, #mainEstimateConditions span { grid-column: 1 / -1; }
+        #typicalEstimateConditions span:empty, #mainEstimateConditions span:empty { display: none; }
+        @media (max-width: 680px) { #typicalEstimateConditions, #mainEstimateConditions { grid-template-columns: minmax(0, 1fr); } }
+        .typical-estimate-height input[type="file"] { max-width: 100%; color: #526579; font: inherit; }
+        .typical-estimate-height input[type="file"]::file-selector-button { margin-right: 10px; padding: 9px 14px; border: 1px solid #b6c9dc; border-radius: 6px; color: #25577f; background: #f2f7fc; font: inherit; font-weight: 600; cursor: pointer; }
+        .typical-estimate-height input[type="file"]:focus-visible { outline: 3px solid #90cdf4; outline-offset: 3px; }
+        .typical-estimate-height span { flex-basis: 100%; }
+        .height-candidates { flex-basis: 100%; display: grid; gap: 8px; }
+        .height-candidates:empty { display: none; }
+        .height-candidate { text-align: left; padding: 10px 12px; border: 1px solid #cbdceb; border-radius: 8px; background: #f7fbff; color: #274c6c; font: inherit; line-height: 1.45; cursor: pointer; }
+        .height-candidate:hover, .height-candidate:focus-visible { border-color: #3182ce; background: #ebf5ff; }
+        .height-candidate strong, .height-candidate small { display: block; }
+        .height-candidate small { margin-top: 4px; color: #526579; font-size: 13px; }
+
+        #typicalEstimateTab .project-docs { margin: 24px 0 0; padding: 0; border: 0; min-width: 0; }
+        #typicalEstimateTab .project-docs legend { padding: 0; color: #23364a; font-size: 15px; font-weight: 700; }
+        #typicalEstimateTab .project-docs-intro { margin: 6px 0 14px; color: #60758a; font-size: 13px; line-height: 1.5; }
+        #typicalEstimateTab .project-docs-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+        #typicalEstimateTab .project-doc { position: relative; min-width: 0; border: 1px solid #d5e1ec; border-radius: 10px; background: #f8fafc; }
+        #typicalEstimateTab .project-doc:hover { border-color: #9ebbd6; background: #f2f7fc; }
+        #typicalEstimateTab .project-doc:focus-within { outline: 3px solid #90cdf4; outline-offset: 2px; }
+        #typicalEstimateTab .project-doc-label { display: flex; flex-direction: column; align-items: flex-start; min-height: 132px; padding: 15px; cursor: pointer; }
+        #typicalEstimateTab .project-doc-input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+        #typicalEstimateTab .project-doc-title { color: #263d53; font-size: 14px; font-weight: 700; }
+        #typicalEstimateTab .project-doc-description { margin-top: 3px; color: #60758a; font-size: 12px; line-height: 1.4; }
+        #typicalEstimateTab .project-doc-filename { width: 100%; margin-top: 12px; padding-right: 22px; color: #29649a; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+        #typicalEstimateTab .project-doc-clear { position: absolute; right: 9px; bottom: 10px; width: 27px; height: 27px; border: 0; border-radius: 6px; background: transparent; color: #667e93; font-size: 18px; cursor: pointer; }
+        #typicalEstimateTab .project-doc-clear:hover { background: #e4eef9; color: #234f78; }
+        #typicalEstimateTab .project-doc-clear[hidden] { display: none; }
+        #typicalEstimateTab .typical-estimate-note { color: #60758a; }
+        #typicalEstimateTab .btn:focus-visible { outline: 3px solid #90cdf4; outline-offset: 3px; }
+        @media (max-width: 600px) {
+            #typicalEstimateTab .card { padding: 20px; }
+            #typicalEstimateTab .typical-estimate-upload { padding: 18px; gap: 14px; }
+            #typicalEstimateTab .typical-estimate-actions { align-items: stretch; flex-direction: column; gap: 10px; }
+            #typicalEstimateTab .typical-estimate-actions .btn { width: 100%; }
+            #typicalEstimateTab .project-docs-grid { grid-template-columns: 1fr; }
+            #typicalEstimateTab .project-doc-label { min-height: 0; }
+        }
+
         .card {
             background: white;
             border-radius: 16px;
@@ -747,6 +826,7 @@
         <div class="tabs">
             <button class="tab-btn active" onclick="switchTab('process')">🔄 Обработка</button>
             <button class="tab-btn" onclick="switchTab('checkmodel')">🧩 Проверка ЦИМ модели</button>
+            <button class="tab-btn" onclick="switchTab('typicalEstimate')">📄 Разложить типовую ВОР КР в смету</button>
             <button class="tab-btn" onclick="switchTab('history')">📚 История</button>
         </div>
 
@@ -870,6 +950,10 @@
                         <button class="btn btn-sm btn-danger" onclick="resetPdUpload()">✕</button>
                     </div>
                 </div>
+                <div class="typical-estimate-height">
+                    <label for="mainCustomerEstimate">Смета заказчика (для определения периода и сравнения)</label>
+                    <input id="mainCustomerEstimate" type="file" accept=".pdf,.xlsx">
+                </div>
                 <div class="progress-wrap" id="uploadProgressWrap" style="display:none;">
                     <div class="progress-bar" id="uploadProgressBar"></div>
                 </div>
@@ -925,15 +1009,60 @@
                     <div id="buildingHeightARWrap" style="display:none;">
                         <label for="buildingHeightAR">Высота здания (м):</label>
                         <input type="number" id="buildingHeightAR" value="56" step="0.5" min="1" max="10000" style="max-width:150px;">
-                        <div class="hint">От 1 до 10000 м</div>
+                        <div class="hint" id="buildingHeightARSource">От 1 до 10000 м</div>
                     </div>
                     <button class="btn btn-primary" id="selectRowsBtn" onclick="confirmRowSelection()" disabled>
                         🚀 Запустить обработку (<span id="selectedCount">0</span>)
                     </button>
                 </div>
+                <div id="mainTsnPeriodHome"><div class="typical-estimate-height" id="mainTsnPeriodBox">
+                    <label for="mainTsnPeriod">Индекс периода ТСН</label>
+                    <input id="mainTsnPeriod" type="number" min="1" max="999999" step="1" inputmode="numeric" placeholder="216">
+                    <label for="mainTsnAddition">Дополнение ТСН</label>
+                    <input id="mainTsnAddition" type="number" min="1" max="999" step="1" inputmode="numeric" placeholder="77">
+                    <label><input id="mainTsnCurrent" type="checkbox"> Текущий период</label>
+                    <span id="mainTsnPeriodInfo" role="status" aria-live="polite"></span>
+                </div></div>
+                    <div class="typical-estimate-height">
+                        <label for="mainEstimateLocation">Расположение объекта в Москве</label>
+                        <select id="mainEstimateLocation">
+                            <option value="">Не определено</option>
+                            <option value="garden">Внутри Садового кольца</option>
+                            <option value="ttk">Между Садовым кольцом и ТТК</option>
+                            <option value="mkad">Между ТТК и МКАД</option>
+                            <option value="outside">За МКАД, в границах Москвы</option>
+                        </select>
+                        <span id="mainEstimateAddress">Расположение учитывается при проверке п. 3.4.30 ТСН-2001.12.</span>
+                    </div>
                 <div id="arConstantsPanel" style="display:none;margin-top:16px;">
                     <div style="font-size:15px;font-weight:600;margin-bottom:10px;color:#2d3748;">Параметры влияющие на расценки</div>
                     <div id="arConstantsFields" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;"></div>
+                <div id="mainEstimateProject" hidden><h4>Условия для расчёта сметы</h4>
+                    <div class="typical-estimate-height" id="mainEstimateConditions">
+                        <label for="mainEstimateWorkConditions">Усложнённые условия на объекте</label>
+                        <select id="mainEstimateWorkConditions">
+                            <option value="">Не знаю — проверить по документам</option>
+                            <option value="yes">Да</option>
+                            <option value="no">Нет</option>
+                        </select>
+                        <span id="mainEstimateWorkEvidence"></span>
+                        <label for="mainEstimateFunding">Привлечены средства бюджета Москвы</label>
+                        <select id="mainEstimateFunding">
+                            <option value="">Не знаю — проверить по документам</option>
+                            <option value="yes">Да</option>
+                            <option value="no">Нет</option>
+                        </select>
+                        <span id="mainEstimateFundingEvidence"></span>
+                        <label for="mainEstimateNotice">Уведомление об отсутствии усложнённых условий</label>
+                        <select id="mainEstimateNotice">
+                            <option value="">Не знаю — проверить по документам</option>
+                            <option value="yes">Есть уведомление</option>
+                            <option value="no">Уведомления нет</option>
+                        </select>
+                        <span id="mainEstimateNoticeEvidence"></span>
+                        <span>Отвечайте, если сведения не определены по документам. Финансирование учитывается только в редакциях, где оно требуется.</span>
+                    </div>
+                </div>
                 </div>
                 <div class="progress-wrap mt-12" id="processingProgressWrap" style="display:none;">
                     <div class="progress-bar" id="processingProgressBar"></div>
@@ -1031,6 +1160,120 @@
                 </div>
                 <div id="checkModelVerdict" class="mt-12"></div>
                 <div id="checkModelRecommendations" class="mt-12"></div>
+            </div>
+        </div>
+
+        <div class="tab-content" id="typicalEstimateTab">
+            <div class="card">
+                <div class="step-title"><span class="step-number" aria-hidden="true">📄</span> Смета по типовой ВОР КР</div>
+                <p class="typical-estimate-intro">Загрузите ведомость объёмов работ. Смета и замечания по позициям будут доступны в одном Excel-файле.</p>
+                <form id="typicalEstimateForm">
+                    <label class="upload-area typical-estimate-upload" id="typicalEstimateUpload">
+                        <input type="file" id="typicalEstimateFile" accept=".pdf,.xlsx" aria-label="Выбрать ВОР в формате PDF или XLSX">
+                        <div class="icon" aria-hidden="true">📄</div>
+                        <div>
+                            <div class="text">Выберите или перетащите файл ВОР</div>
+                            <div class="hint">PDF или XLSX</div>
+                        </div>
+                    </label>
+                    <div class="file-info" id="typicalEstimateFileInfo" hidden>
+                        <span aria-hidden="true">📄</span>
+                        <span class="name" id="typicalEstimateFileName"></span>
+                        <button class="btn btn-sm btn-danger" type="button" id="typicalEstimateClear" aria-label="Удалить выбранный файл">✕</button>
+                    </div>
+                    <div class="typical-estimate-height">
+                        <label for="typicalCustomerEstimate">Смета заказчика</label>
+                        <input id="typicalCustomerEstimate" type="file" accept=".pdf,.xlsx">
+                        <span id="typicalCustomerSavedName"></span>
+                    </div>
+                    <fieldset class="project-docs">
+                        <legend>Проектные документы для проверки коэффициентов</legend>
+                        <p class="project-docs-intro">Необязательно. Документы помогут найти условия применения поправок.</p>
+                        <div class="project-docs-grid">
+                            <div class="project-doc">
+                                <label class="project-doc-label" for="typicalEstimatePos">
+                                    <input class="project-doc-input" type="file" id="typicalEstimatePos" accept=".pdf">
+                                    <span class="project-doc-title">ПОС</span><span class="project-doc-description">Проект организации строительства</span>
+                                    <span class="project-doc-filename" id="typicalEstimatePosName">Выбрать PDF</span>
+                                </label>
+                                <button class="project-doc-clear" type="button" id="typicalEstimatePosClear" aria-label="Удалить файл ПОС" hidden>×</button>
+                            </div>
+                            <div class="project-doc">
+                                <label class="project-doc-label" for="typicalEstimatePz">
+                                    <input class="project-doc-input" type="file" id="typicalEstimatePz" accept=".pdf">
+                                    <span class="project-doc-title">ПЗ</span><span class="project-doc-description">Пояснительная записка</span>
+                                    <span class="project-doc-filename" id="typicalEstimatePzName">Выбрать PDF</span>
+                                </label>
+                                <button class="project-doc-clear" type="button" id="typicalEstimatePzClear" aria-label="Удалить файл ПЗ" hidden>×</button>
+                            </div>
+                            <div class="project-doc">
+                                <label class="project-doc-label" for="typicalEstimatePd">
+                                    <input class="project-doc-input" type="file" id="typicalEstimatePd" accept=".pdf">
+                                    <span class="project-doc-title">ПД</span><span class="project-doc-description">Проектная документация</span>
+                                    <span class="project-doc-filename" id="typicalEstimatePdName">Выбрать PDF</span>
+                                </label>
+                                <button class="project-doc-clear" type="button" id="typicalEstimatePdClear" aria-label="Удалить файл ПД" hidden>×</button>
+                            </div>
+                        </div>
+                    </fieldset>
+                    <div class="typical-estimate-height">
+                        <label for="typicalEstimateHeight">Высота здания, м</label>
+                        <input id="typicalEstimateHeight" type="number" min="0.01" max="999" step="any" inputmode="decimal" placeholder="45">
+                        <span id="typicalEstimateHeightSource">После обработки документов здесь появится источник значения.</span>
+                        <div id="typicalEstimateHeightOptions" class="height-candidates" aria-label="Найденные варианты высоты"></div>
+                    </div>
+                    <div class="typical-estimate-height">
+                        <label for="typicalEstimateLocation">Расположение объекта в Москве</label>
+                        <select id="typicalEstimateLocation">
+                            <option value="">Не определено</option>
+                            <option value="garden">Внутри Садового кольца</option>
+                            <option value="ttk">Между Садовым кольцом и ТТК</option>
+                            <option value="mkad">Между ТТК и МКАД</option>
+                            <option value="outside">За МКАД, в границах Москвы</option>
+                        </select>
+                        <span id="typicalEstimateAddress">Расположение учитывается при проверке п. 3.4.30 ТСН-2001.12.</span>
+                    </div>
+                    <div class="typical-estimate-height" id="typicalEstimateConditions" hidden>
+                        <label for="typicalEstimateWorkConditions">Усложнённые условия на объекте</label>
+                        <select id="typicalEstimateWorkConditions">
+                            <option value="">Не знаю — проверить по документам</option>
+                            <option value="yes">Да</option>
+                            <option value="no">Нет</option>
+                        </select>
+                        <span id="typicalEstimateWorkEvidence"></span>
+                        <label for="typicalEstimateFunding">Привлечены средства бюджета Москвы</label>
+                        <select id="typicalEstimateFunding">
+                            <option value="">Не знаю — проверить по документам</option>
+                            <option value="yes">Да</option>
+                            <option value="no">Нет</option>
+                        </select>
+                        <span id="typicalEstimateFundingEvidence"></span>
+                        <label for="typicalEstimateNotice">Уведомление об отсутствии усложнённых условий</label>
+                        <select id="typicalEstimateNotice">
+                            <option value="">Не знаю — проверить по документам</option>
+                            <option value="yes">Есть уведомление</option>
+                            <option value="no">Уведомления нет</option>
+                        </select>
+                        <span id="typicalEstimateNoticeEvidence"></span>
+                        <span>Отвечайте, если сведения не определены по документам. Финансирование учитывается только в редакциях, где оно требуется.</span>
+                    </div>
+                    <div class="typical-estimate-height">
+                        <label for="typicalEstimatePeriod">Индекс периода ТСН</label>
+                        <input id="typicalEstimatePeriod" type="number" min="1" max="999999" step="1" inputmode="numeric" placeholder="216">
+                        <label for="typicalEstimateAddition">Дополнение ТСН</label>
+                        <input id="typicalEstimateAddition" type="number" min="1" max="999" step="1" inputmode="numeric" placeholder="77">
+                        <label class="typical-estimate-current"><input type="checkbox" id="typicalEstimateCurrent"> Текущий период</label>
+                        <span id="typicalEstimatePeriodSource">Индекс можно определить из сметы или указать вручную.</span>
+                    </div>
+                    <div class="typical-estimate-actions">
+                        <button class="btn btn-secondary" type="button" id="typicalEstimateAnalyze" disabled>Обработать документы</button>
+                        <button class="btn btn-primary" type="submit" id="typicalEstimateStart" disabled>Сформировать смету</button>
+                        <span class="typical-estimate-note">Запуски сохраняются во вкладке «История»</span>
+                    </div>
+                </form>
+                <progress id="typicalEstimateProgress" max="100" value="0" style="display:none;width:100%;margin-top:16px" aria-label="Ход формирования сметы"></progress>
+                <p id="typicalEstimateStatus" class="typical-estimate-status" role="status" aria-live="polite"></p>
+                <div id="typicalEstimateResult"></div>
             </div>
         </div>
 
@@ -1433,6 +1676,7 @@ function onProcessingTypeChange() {
     showToast(`Режим: ${MODE_NAMES[currentProcessingType] || currentProcessingType}`, 'info');
     updateArConstantsPanel();
     updatePosUploadVisibility();
+    if (!mainTsnPeriod.disabled) mainTsnPending = detectMainTsnPeriod();
 }
 
 // ========== Параметры влияющие на расценки (режим ИИ) ==========
@@ -1449,8 +1693,48 @@ function updateArConstantsPanel() {
     const isAI = isAIorArchMode(currentProcessingType);
     panel.style.display = isAI ? 'block' : 'none';
     if (isAI) loadWorksConstants();
+    if (currentSessionId) loadMainEstimateEvidence();
 }
 
+let mainEstimateEvidenceSession = null;
+let mainEstimateEvidence = {};
+let mainEstimateEdited = new Set();
+let mainHeightEdited = false, mainTableHeight = null;
+document.getElementById('buildingHeightAR').addEventListener('input', () => { mainHeightEdited = true; if (mainTableHeight != null) renderArConstantsFields(); });
+const mainEstimateFields = {location_zone:'mainEstimateLocation', work_conditions:'mainEstimateWorkConditions', budget_funding:'mainEstimateFunding', conditions_notice:'mainEstimateNotice'};
+for (const id of Object.values(mainEstimateFields)) document.getElementById(id).addEventListener('change', () => mainEstimateEdited.add(id));
+async function loadMainEstimateEvidence() {
+    const sid = currentSessionId;
+    if (!sid) return;
+    if (mainEstimateEvidenceSession !== sid) {
+        mainEstimateEvidenceSession = sid; mainEstimateEdited.clear(); mainEstimateEvidence = {}; mainHeightEdited = false; mainTableHeight = null;
+        for (const id of Object.values(mainEstimateFields)) document.getElementById(id).value = '';
+    }
+    try {
+        const response = await fetch(`${API_BASE}/session/${sid}/works_constants?project_evidence=1`);
+        if (!response.ok) throw new Error('Не удалось получить сведения из документов');
+        const data = await response.json();
+        if (sid !== currentSessionId) return;
+        mainEstimateEvidence = data.project_evidence || {};
+        mainTableHeight = data.height_from_table ? data.building_height_m : null;
+        const heightHint = document.getElementById('buildingHeightARSource');
+        if (data.building_height_m != null) {
+            heightHint.textContent = `По документам: ${data.building_height_m} м (${data.height_source}). Проверьте с данными модели.`;
+            if (!mainHeightEdited && (data.height_from_table || !worksConstantsDetected.building_height_m)) document.getElementById('buildingHeightAR').value = data.building_height_m;
+            if (data.height_from_table && worksConstantsLoaded) renderArConstantsFields();
+        } else heightHint.textContent = data.height_candidates?.length ? 'В документах найдены разные высоты. Проверьте значение здания.' : 'От 1 до 10000 м';
+        for (const [key, id] of Object.entries(mainEstimateFields)) {
+            const input = document.getElementById(id), saved = (data.parameters || {})[key], item = mainEstimateEvidence[key];
+            if (!mainEstimateEdited.has(id)) input.value = saved || (item && item.value) || '';
+        }
+        const address = mainEstimateEvidence.address;
+        document.getElementById('mainEstimateAddress').textContent = address ? `Адрес из документа: ${address.value} (${address.source}). Проверьте и укажите расположение.` : 'Расположение учитывается при проверке п. 3.4.30 ТСН-2001.12.';
+        for (const [key, id] of [['work_conditions','mainEstimateWorkEvidence'],['budget_funding','mainEstimateFundingEvidence'],['conditions_notice','mainEstimateNoticeEvidence']]) {
+            const item = mainEstimateEvidence[key];
+            document.getElementById(id).textContent = item ? (item.inferred ? 'Предположение — проверьте. ' : '') + (item.quote ? `${item.source}: «${item.quote}»` : (item.reason || 'Подтверждение в документах не найдено.')) : 'В документах не найдено однозначного подтверждения.';
+        }
+    } catch (error) { console.warn(error); document.getElementById('mainEstimateAddress').textContent = 'Не удалось прочитать сведения из документов. Укажите условия вручную.'; }
+}
 async function loadWorksConstants() {
     if (!currentSessionId) return;
     try {
@@ -1465,7 +1749,7 @@ async function loadWorksConstants() {
         _lastAutoConstants = {};
         // Автоподстановка высоты здания (ИИ) из значения, определённого по IFC
         const buildingInput = document.getElementById('buildingHeightAR');
-        if (buildingInput && worksConstantsDetected.building_height_m !== undefined) {
+        if (buildingInput && !mainHeightEdited && mainTableHeight == null && worksConstantsDetected.building_height_m !== undefined) {
             buildingInput.value = worksConstantsDetected.building_height_m;
         }
         renderArConstantsFields();
@@ -1503,6 +1787,7 @@ function trackPosConstants(posStatus, pzStatus, vorStatus, pdStatus) {
             worksConstantsPosDetected = data.posDetected || {};
             worksConstantsPzDetected = data.pzDetected || {};
             renderArConstantsFields();
+            loadMainEstimateEvidence();
             if (data.posStatus === 'pos_completed') {
                 showToast(`Разбор ПОС завершён: параметры расценок подставлены из файла ПОС${data.posFileName ? ` (${data.posFileName})` : ''}`, 'success');
             } else if (data.posStatus === 'pos_error') {
@@ -1599,6 +1884,10 @@ function autoSelectConstant(c) {
     const docName = posValue !== undefined ? 'ПОС' : 'ПЗ';
     switch (c.name) {
         case 'building_height_m': {
+            if (mainTableHeight != null) {
+                const height = constNum(document.getElementById('buildingHeightAR').value);
+                if (height) return { value: heightToRange(height), hint: mainHeightEdited ? 'Указано пользователем. ' : `Высота из таблицы ПЗ: ${height} м. ` };
+            }
             const ifcH = constNum(worksConstantsDetected.building_height_m);
             if (ifcH) return { value: heightToRange(ifcH), hint: `Определено по IFC: ${ifcH} м. ` };
             if (docValue) return { value: docValue, hint: `Определено по файлу ${docName}. ` };
@@ -1849,6 +2138,364 @@ const SECTION_STRUCTURE = {
         ]}
     ]}
 };
+
+const typicalEstimateInput = document.getElementById('typicalEstimateFile');
+const typicalSourceLabels = value => String(value).replace(/\b(?:POS|PZ|PD|VOR)\b/g, label => ({POS:'ПОС', PZ:'ПЗ', PD:'ПД', VOR:'ВОР'})[label]);
+const typicalEstimateUpload = document.getElementById('typicalEstimateUpload');
+const typicalEstimateStart = document.getElementById('typicalEstimateStart');
+const typicalEstimateClear = document.getElementById('typicalEstimateClear');
+const typicalEstimateCurrent = document.getElementById('typicalEstimateCurrent');
+const typicalEstimatePeriod = document.getElementById('typicalEstimatePeriod');
+typicalEstimateCurrent.addEventListener('change', () => { typicalEstimatePeriod.disabled = typicalEstimateCurrent.checked; document.getElementById('typicalEstimateAddition').disabled = typicalEstimateCurrent.checked; });
+let typicalEstimateSelectedFile = null;
+let typicalEstimatePreparedJob = null;
+let typicalEstimateAutoHeight = null, typicalEstimateAutoPeriod = null, typicalEstimateAutoAddition = null;
+const typicalEstimateAnalyze = document.getElementById('typicalEstimateAnalyze');
+document.getElementById('typicalCustomerEstimate').addEventListener('change', invalidateTypicalEstimatePreparation);
+function showTypicalHeightCandidates(candidates) {
+    const container = document.getElementById('typicalEstimateHeightOptions');
+    container.replaceChildren();
+    for (const candidate of candidates || []) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'height-candidate';
+        const title = document.createElement('strong');
+        title.textContent = candidate.value + ' м' + (candidate.kind ? ' — ' + candidate.kind : '') + ' · ' + (candidate.sources || []).join(', ');
+        button.appendChild(title);
+        if (candidate.quote) {
+            const quote = document.createElement('small');
+            quote.textContent = '«' + candidate.quote + '»';
+            button.appendChild(quote);
+        }
+        button.addEventListener('click', () => {
+            document.getElementById('typicalEstimateHeight').value = candidate.value;
+            typicalEstimateAutoHeight = null;
+            saveTypicalEstimateDraft();
+        });
+        container.appendChild(button);
+    }
+}
+function showTypicalProjectEvidence(found, prefill) {
+    const evidence = found.project_evidence || {};
+    const address = evidence.address;
+    document.getElementById('typicalEstimateAddress').textContent = address
+        ? 'Адрес из документа: ' + address.value + ' (' + address.source + '). Проверьте и укажите расположение.'
+        : 'Расположение учитывается при проверке п. 3.4.30 ТСН-2001.12.';
+    for (const [key, input, hint] of [
+        ['work_conditions', 'typicalEstimateWorkConditions', 'typicalEstimateWorkEvidence'],
+        ['budget_funding', 'typicalEstimateFunding', 'typicalEstimateFundingEvidence'],
+        ['conditions_notice', 'typicalEstimateNotice', 'typicalEstimateNoticeEvidence']]) {
+        const item = evidence[key];
+        if (prefill && item && item.value && !document.getElementById(input).value) document.getElementById(input).value = item.value;
+        document.getElementById(hint).textContent = item ? (item.inferred ? 'Предположение — проверьте. ' : '') + (item.quote ? item.source + ': «' + item.quote + '»' : (item.reason || 'Подтверждение в документах не найдено.')) : 'В документах не найдено однозначного подтверждения.';
+    }
+}
+function invalidateTypicalEstimatePreparation() {
+    document.getElementById('typicalCustomerSavedName').textContent = '';
+    showTypicalProjectEvidence({}, false);
+    document.getElementById('typicalEstimateLocation').value = '';
+    document.getElementById('typicalEstimateWorkConditions').value = '';
+    document.getElementById('typicalEstimateFunding').value = '';
+    document.getElementById('typicalEstimateNotice').value = '';
+    document.getElementById('typicalEstimateConditions').hidden = true;
+    const height = document.getElementById('typicalEstimateHeight');
+    if (typicalEstimateAutoHeight !== null && String(height.value) === String(typicalEstimateAutoHeight)) height.value = '';
+    if (typicalEstimateAutoPeriod !== null && String(typicalEstimatePeriod.value) === String(typicalEstimateAutoPeriod)) typicalEstimatePeriod.value = '';
+    const addition = document.getElementById('typicalEstimateAddition');
+    if (typicalEstimateAutoAddition !== null && String(addition.value) === String(typicalEstimateAutoAddition)) addition.value = '';
+    typicalEstimateAutoHeight = typicalEstimateAutoPeriod = typicalEstimateAutoAddition = null;
+    document.getElementById('typicalEstimateHeightSource').textContent = 'После обработки документов здесь появится источник значения.';
+    showTypicalHeightCandidates([]);
+    document.getElementById('typicalEstimatePeriodSource').textContent = 'Индекс можно определить из сметы или указать вручную.';
+    typicalEstimatePreparedJob = null;
+    typicalEstimateStart.disabled = true;
+    typicalEstimateAnalyze.disabled = !typicalEstimateSelectedFile;
+}
+const typicalEstimateDocuments = ['Pos', 'Pz', 'Pd'].map(suffix => ({
+    input: document.getElementById('typicalEstimate' + suffix),
+    name: document.getElementById('typicalEstimate' + suffix + 'Name'),
+    clear: document.getElementById('typicalEstimate' + suffix + 'Clear')
+}));
+for (const doc of typicalEstimateDocuments) {
+    const update = () => {
+        const file = doc.input.files[0];
+        doc.name.textContent = file ? file.name : 'Выбрать PDF';
+        doc.clear.hidden = !file;
+        invalidateTypicalEstimatePreparation();
+    };
+    doc.input.addEventListener('change', update);
+    doc.clear.addEventListener('click', () => { doc.input.value = ''; update(); });
+}
+
+function selectTypicalEstimateFile(file) {
+    const status = document.getElementById('typicalEstimateStatus');
+    if (!file || !/\.(pdf|xlsx)$/i.test(file.name)) {
+        typicalEstimateSelectedFile = null;
+        typicalEstimateInput.value = '';
+        invalidateTypicalEstimatePreparation();
+        document.getElementById('typicalEstimateFileInfo').hidden = true;
+        document.getElementById('typicalEstimateResult').replaceChildren();
+        status.className = 'typical-estimate-status error';
+        status.textContent = 'Выберите файл ВОР в формате PDF или XLSX.';
+        return;
+    }
+    typicalEstimateSelectedFile = file;
+    document.getElementById('typicalEstimateFileName').textContent = file.name;
+    document.getElementById('typicalEstimateFileInfo').hidden = false;
+    invalidateTypicalEstimatePreparation();
+    status.textContent = '';
+    document.getElementById('typicalEstimateResult').replaceChildren();
+}
+
+typicalEstimateInput.addEventListener('change', () => {
+    if (typicalEstimateInput.files.length) selectTypicalEstimateFile(typicalEstimateInput.files[0]);
+});
+typicalEstimateUpload.addEventListener('dragover', event => {
+    event.preventDefault();
+    if (!typicalEstimateInput.disabled) typicalEstimateUpload.classList.add('dragover');
+});
+typicalEstimateUpload.addEventListener('dragleave', () => typicalEstimateUpload.classList.remove('dragover'));
+typicalEstimateUpload.addEventListener('drop', event => {
+    event.preventDefault();
+    typicalEstimateUpload.classList.remove('dragover');
+    if (!typicalEstimateInput.disabled && event.dataTransfer.files.length) {
+        typicalEstimateInput.value = '';
+        selectTypicalEstimateFile(event.dataTransfer.files[0]);
+    }
+});
+typicalEstimateClear.addEventListener('click', () => {
+    typicalEstimateSelectedFile = null;
+    typicalEstimateInput.value = '';
+    invalidateTypicalEstimatePreparation();
+    document.getElementById('typicalEstimateFileInfo').hidden = true;
+    document.getElementById('typicalEstimateStatus').textContent = '';
+    document.getElementById('typicalEstimateResult').replaceChildren();
+});
+
+typicalEstimateAnalyze.addEventListener('click', async function() {
+    const status = document.getElementById('typicalEstimateStatus');
+    const result = document.getElementById('typicalEstimateResult');
+    const file = typicalEstimateSelectedFile;
+    if (!file) return;
+    typicalEstimateAnalyze.disabled = typicalEstimateStart.disabled = typicalEstimateClear.disabled = typicalEstimateInput.disabled = true;
+    const documentInputs = ['typicalEstimatePos', 'typicalEstimatePz', 'typicalEstimatePd', 'typicalCustomerEstimate'].map(id => document.getElementById(id));
+    documentInputs.forEach(input => { input.disabled = true; });
+    typicalEstimateDocuments.forEach(doc => { doc.clear.disabled = true; });
+    typicalEstimateUpload.setAttribute('aria-disabled', 'true');
+    result.replaceChildren(); status.className = 'typical-estimate-status';
+    const progress = document.getElementById('typicalEstimateProgress');
+    progress.style.display = 'block'; progress.value = 0;
+    status.textContent = 'Обрабатываются документы. Это может занять несколько минут.';
+    try {
+        const body = new FormData(); body.append('vor', file);
+        const customer = document.getElementById('typicalCustomerEstimate').files[0];
+        if (customer) body.append('estimate', customer);
+        body.append('prepare_only', '1');
+        for (const [key, id] of [['pos', 'typicalEstimatePos'], ['pz', 'typicalEstimatePz'], ['pd', 'typicalEstimatePd']]) {
+            const doc = document.getElementById(id).files[0];
+            if (doc) body.append(key, doc);
+        }
+        let response = await fetch('/ifc-vor/api/typical-vor-estimate', {method: 'POST', body});
+        let data = await response.json();
+        if (!response.ok) throw new Error(data.detail || 'Не удалось запустить обработку');
+        const id = data.id;
+        while (data.status === 'processing') {
+            await new Promise(resolve => setTimeout(resolve, 2000));
+            response = await fetch('/ifc-vor/api/typical-vor-estimate/' + encodeURIComponent(id));
+            data = await response.json();
+            if (!response.ok) throw new Error(data.detail || 'Не удалось получить состояние задачи');
+            progress.value = Math.max(0, Math.min(100, Number(data.progress) || 0));
+            if (data.progress_message) status.textContent = data.progress_message;
+        }
+        if (data.status !== 'awaiting_input') throw new Error(data.detail || 'Не удалось обработать документы');
+        typicalEstimatePreparedJob = id;
+        const found = data.detected || {};
+        showTypicalProjectEvidence(found, true);
+        const height = document.getElementById('typicalEstimateHeight');
+        if (!height.value && found.building_height_m != null) { height.value = found.building_height_m; typicalEstimateAutoHeight = found.building_height_m; }
+        if (!typicalEstimatePeriod.value && !typicalEstimateCurrent.checked && found.period_index != null) { typicalEstimatePeriod.value = found.period_index; typicalEstimateAutoPeriod = found.period_index; }
+        if (!document.getElementById('typicalEstimateAddition').value && found.addition != null) {
+            document.getElementById('typicalEstimateAddition').value = found.addition; typicalEstimateAutoAddition = found.addition;
+        }
+        document.getElementById('typicalEstimateHeightSource').textContent = 'Высота: ' + (found.height_source || 'не найдена');
+        showTypicalHeightCandidates(found.height_candidates);
+        document.getElementById('typicalEstimatePeriodSource').textContent = 'Период: ' + typicalSourceLabels(found.period_source || 'не найден');
+        status.className = 'typical-estimate-status success';
+        progress.value = 100;
+        status.textContent = 'Документы обработаны. Проверьте высоту и период, затем сформируйте смету.';
+    } catch (error) {
+        status.className = 'typical-estimate-status error';
+        status.textContent = error.message;
+    } finally {
+        typicalEstimateAnalyze.disabled = typicalEstimateClear.disabled = typicalEstimateInput.disabled = false;
+        typicalEstimateStart.disabled = !typicalEstimatePreparedJob;
+        documentInputs.forEach(input => { input.disabled = false; });
+        typicalEstimateDocuments.forEach(doc => { doc.clear.disabled = false; });
+        typicalEstimateUpload.removeAttribute('aria-disabled');
+    }
+});
+
+document.getElementById('typicalEstimateForm').addEventListener('submit', async function(event) {
+    event.preventDefault();
+    if (!typicalEstimatePreparedJob) return;
+    const status = document.getElementById('typicalEstimateStatus');
+    const progress = document.getElementById('typicalEstimateProgress');
+    const result = document.getElementById('typicalEstimateResult');
+    const id = typicalEstimatePreparedJob;
+    if (document.getElementById('typicalEstimateWorkConditions').value === 'yes' && document.getElementById('typicalEstimateNotice').value === 'yes') {
+        status.className = 'typical-estimate-status error';
+        status.textContent = 'Противоречие: усложнённые условия подтверждены, но указано уведомление об их отсутствии. Проверьте ответы.';
+        document.getElementById('typicalEstimateNotice').focus();
+        return;
+    }
+    saveTypicalEstimateDraft();
+    let accepted = false;
+    typicalEstimateAnalyze.disabled = typicalEstimateStart.disabled = typicalEstimateClear.disabled = typicalEstimateInput.disabled = true;
+    document.getElementById('typicalCustomerEstimate').disabled = true;
+    typicalEstimateDocuments.forEach(doc => { doc.input.disabled = doc.clear.disabled = true; });
+    result.replaceChildren(); progress.value = 20; status.className = 'typical-estimate-status';
+    status.textContent = 'Формируется смета.';
+    try {
+        let response = await fetch('/ifc-vor/api/typical-vor-estimate/' + encodeURIComponent(id) + '/calculate', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({building_height_m:document.getElementById('typicalEstimateHeight').value,
+                                 period_mode:typicalEstimateCurrent.checked ? 'current' : '',
+                                 period_index:typicalEstimateCurrent.checked ? '' : typicalEstimatePeriod.value,
+                                 addition:typicalEstimateCurrent.checked ? '' : document.getElementById('typicalEstimateAddition').value,
+                                 location_zone:document.getElementById('typicalEstimateLocation').value,
+                                 work_conditions:document.getElementById('typicalEstimateWorkConditions').value,
+                                 budget_funding:document.getElementById('typicalEstimateFunding').value,
+                                 conditions_notice:document.getElementById('typicalEstimateNotice').value})
+        });
+        let data = await response.json();
+        if (!response.ok) throw new Error(data.detail || 'Не удалось запустить расчёт');
+        accepted = true;
+        while (data.status === 'processing') {
+            await new Promise(resolve => setTimeout(resolve, 2000));
+            response = await fetch('/ifc-vor/api/typical-vor-estimate/' + encodeURIComponent(id));
+            data = await response.json();
+            if (!response.ok) throw new Error(data.detail || 'Не удалось получить состояние задачи');
+            progress.value = Math.max(0, Math.min(100, Number(data.progress) || 0));
+            if (data.progress_message) status.textContent = data.progress_message;
+        }
+        if (data.status !== 'ready') throw new Error(data.detail || 'Не удалось сформировать смету');
+        typicalEstimatePreparedJob = null;
+        status.className = 'typical-estimate-status success'; progress.value = 100;
+        const periodTitle = typeof data.period === 'string' ? data.period : (data.period?.title || '');
+        status.textContent = (periodTitle ? 'Период: ' + periodTitle + '. ' : '') + 'Смета готова. Строк с отметками для проверки: ' + data.unresolved + '. Предупреждений расчёта: ' + data.estimate_warnings + '. Нет шифров в сборнике: ' + (data.missing_codes.join(', ') || 'нет') + '.';
+        if (data.report_error) status.textContent += ' ' + data.report_error;
+        const link = document.createElement('a'); link.href = '/ifc-vor/api/typical-vor-estimate/' + encodeURIComponent(id) + '/download';
+        link.textContent = 'Скачать смету'; link.className = 'btn btn-success'; result.appendChild(link);
+        const reportButton = document.createElement('button'); reportButton.type='button'; reportButton.className='btn btn-primary'; reportButton.textContent='Итоговый отчёт по сметам'; reportButton.onclick=()=>window.openEstimateReport(id, API_BASE); result.appendChild(reportButton);
+    } catch (error) {
+        if (accepted) typicalEstimatePreparedJob = null;
+        status.className = 'typical-estimate-status error'; status.textContent = error.message;
+    } finally {
+        typicalEstimateAnalyze.disabled = typicalEstimateClear.disabled = typicalEstimateInput.disabled = false;
+        document.getElementById('typicalCustomerEstimate').disabled = false;
+        typicalEstimateDocuments.forEach(doc => { doc.input.disabled = doc.clear.disabled = false; });
+        typicalEstimateStart.disabled = !typicalEstimatePreparedJob;
+    }
+});
+
+function saveTypicalEstimateDraft() {
+    if (!typicalEstimatePreparedJob) return;
+    try {
+        localStorage.setItem('typical-estimate:' + typicalEstimatePreparedJob, JSON.stringify({
+            building_height_m: document.getElementById('typicalEstimateHeight').value,
+            period_index: typicalEstimatePeriod.value,
+            addition: document.getElementById('typicalEstimateAddition').value,
+            location_zone: document.getElementById('typicalEstimateLocation').value,
+            work_conditions: document.getElementById('typicalEstimateWorkConditions').value,
+            budget_funding: document.getElementById('typicalEstimateFunding').value,
+            conditions_notice: document.getElementById('typicalEstimateNotice').value,
+            period_mode: typicalEstimateCurrent.checked ? 'current' : ''
+        }));
+    } catch (error) { /* Browser storage may be unavailable; server results remain restorable. */ }
+}
+for (const id of ['typicalEstimateHeight', 'typicalEstimatePeriod', 'typicalEstimateAddition', 'typicalEstimateLocation', 'typicalEstimateWorkConditions', 'typicalEstimateFunding', 'typicalEstimateNotice', 'typicalEstimateCurrent']) {
+    document.getElementById(id).addEventListener('input', saveTypicalEstimateDraft);
+    document.getElementById(id).addEventListener('change', saveTypicalEstimateDraft);
+}
+
+document.getElementById('typicalEstimateLocation').addEventListener('change', () => {
+    const hidden = !document.getElementById('typicalEstimateLocation').value;
+    document.getElementById('typicalEstimateConditions').hidden = hidden;
+});
+
+async function restoreTypicalEstimateSession(id) {
+    switchTab('typicalEstimate');
+    const status = document.getElementById('typicalEstimateStatus');
+    const progress = document.getElementById('typicalEstimateProgress');
+    const result = document.getElementById('typicalEstimateResult');
+    typicalEstimateSelectedFile = typicalEstimatePreparedJob = null;
+    typicalEstimateAutoHeight = typicalEstimateAutoPeriod = typicalEstimateAutoAddition = null;
+    typicalEstimateInput.value = '';
+    document.getElementById('typicalCustomerEstimate').value = '';
+    typicalEstimateDocuments.forEach(doc => { doc.input.value = ''; doc.name.textContent = 'Выбрать PDF'; doc.clear.hidden = true; });
+    result.replaceChildren();
+    showTypicalHeightCandidates([]);
+    document.getElementById('typicalEstimateFileInfo').hidden = true;
+    status.className = 'typical-estimate-status'; status.textContent = 'Восстановление сессии…';
+    progress.style.display = 'block'; progress.value = 0;
+    const controls = [typicalEstimateInput, typicalEstimateClear, document.getElementById('typicalCustomerEstimate'),
+                      ...typicalEstimateDocuments.flatMap(doc => [doc.input, doc.clear])];
+    controls.forEach(control => { control.disabled = true; });
+    typicalEstimateAnalyze.disabled = typicalEstimateStart.disabled = true;
+    try {
+        let data;
+        do {
+            const response = await fetch('/ifc-vor/api/typical-vor-estimate/' + encodeURIComponent(id));
+            data = await response.json();
+            if (!response.ok) throw new Error(data.detail || 'Не удалось восстановить сессию');
+            progress.value = Math.max(0, Math.min(100, Number(data.progress) || 0));
+            status.textContent = data.progress_message || 'Обработка…';
+            if (data.status === 'processing') await new Promise(resolve => setTimeout(resolve, 2000));
+        } while (data.status === 'processing');
+        document.getElementById('typicalEstimateFileName').textContent = data.source_name || 'Сохранённая ВОР';
+        document.getElementById('typicalEstimateFileInfo').hidden = false;
+        typicalEstimateDocuments.forEach(doc => {
+            const key = doc.input === document.getElementById('typicalEstimatePos') ? 'pos' : doc.input === document.getElementById('typicalEstimatePz') ? 'pz' : 'pd';
+            if (data.documents && data.documents[key]) doc.name.textContent = data.documents[key] + ' (сохранён)';
+        });
+        document.getElementById('typicalCustomerSavedName').textContent = data.customer_estimate_name ? data.customer_estimate_name + ' (сохранена)' : '';
+        const found = data.detected || {};
+        showTypicalProjectEvidence(found, false);
+        let parameters = {...found, ...(data.parameters || {})};
+        try { parameters = {...parameters, ...JSON.parse(localStorage.getItem('typical-estimate:' + id) || '{}')}; } catch (error) {}
+        document.getElementById('typicalEstimateHeight').value = parameters.building_height_m ?? '';
+        typicalEstimatePeriod.value = parameters.period_index ?? '';
+        document.getElementById('typicalEstimateAddition').value = parameters.addition ?? '';
+        document.getElementById('typicalEstimateLocation').value = parameters.location_zone ?? '';
+        document.getElementById('typicalEstimateConditions').hidden = !parameters.location_zone;
+        document.getElementById('typicalEstimateWorkConditions').value = parameters.work_conditions ?? '';
+        document.getElementById('typicalEstimateFunding').value = parameters.budget_funding ?? '';
+        document.getElementById('typicalEstimateNotice').value = parameters.conditions_notice ?? '';
+        if (data.status === 'awaiting_input' || (data.status === 'error' && data.detected)) showTypicalProjectEvidence(found, true);
+        typicalEstimateCurrent.checked = parameters.period_mode === 'current';
+        typicalEstimatePeriod.disabled = document.getElementById('typicalEstimateAddition').disabled = typicalEstimateCurrent.checked;
+        document.getElementById('typicalEstimateHeightSource').textContent = 'Высота: ' + (found.height_source || 'сохранённое значение');
+        showTypicalHeightCandidates(found.height_candidates);
+        document.getElementById('typicalEstimatePeriodSource').textContent = 'Период: ' + typicalSourceLabels(found.period_source || 'сохранённое значение');
+        if (data.status === 'awaiting_input' || (data.status === 'error' && data.detected)) {
+            typicalEstimatePreparedJob = id;
+            status.className = 'typical-estimate-status ' + (data.status === 'error' ? 'error' : 'success');
+            status.textContent = data.status === 'error' ? (data.detail || 'Расчёт прерван') + '. Проверьте параметры и повторите расчёт.' : 'Сессия восстановлена. Проверьте параметры и сформируйте смету.';
+        } else if (data.status === 'ready') {
+            status.className = 'typical-estimate-status success'; status.textContent = 'Сессия восстановлена. Смета готова.';
+            const link = document.createElement('a'); link.href = '/ifc-vor/api/typical-vor-estimate/' + encodeURIComponent(id) + '/download';
+            link.textContent = 'Скачать смету'; link.className = 'btn btn-success'; result.appendChild(link);
+        const reportButton = document.createElement('button'); reportButton.type='button'; reportButton.className='btn btn-primary'; reportButton.textContent='Итоговый отчёт по сметам'; reportButton.onclick=()=>window.openEstimateReport(id, API_BASE); result.appendChild(reportButton);
+        } else {
+            throw new Error(data.detail || 'Подготовка документов прервана. Загрузите ВОР повторно.');
+        }
+    } catch (error) {
+        status.className = 'typical-estimate-status error'; status.textContent = error.message;
+    } finally {
+        controls.forEach(control => { control.disabled = false; });
+        typicalEstimateStart.disabled = !typicalEstimatePreparedJob;
+        typicalEstimateAnalyze.disabled = !typicalEstimateSelectedFile;
+    }
+}
 
 // ========== Вкладки ==========
 function switchTab(tab) {
@@ -2297,12 +2944,14 @@ function handlePosFileSelect(file) {
     posSelectedFile = file;
     document.getElementById('posFileName').textContent = file.name;
     document.getElementById('posFileInfo').style.display = 'flex';
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 function resetPosUpload() {
     posSelectedFile = null;
     document.getElementById('posFileInfo').style.display = 'none';
     posFileInput.value = '';
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 // ========== Файл пояснительной записки ПЗ (режим ИИ) ==========
@@ -2328,12 +2977,14 @@ function handlePzFileSelect(file) {
     pzSelectedFile = file;
     document.getElementById('pzFileName').textContent = file.name;
     document.getElementById('pzFileInfo').style.display = 'flex';
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 function resetPzUpload() {
     pzSelectedFile = null;
     document.getElementById('pzFileInfo').style.display = 'none';
     pzFileInput.value = '';
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 // ========== Файл ВОР (режим ИИ) ==========
@@ -2359,12 +3010,14 @@ function handleVorFileSelect(file) {
     vorSelectedFile = file;
     document.getElementById('vorFileName').textContent = file.name;
     document.getElementById('vorFileInfo').style.display = 'flex';
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 function resetVorUpload() {
     vorSelectedFile = null;
     document.getElementById('vorFileInfo').style.display = 'none';
     vorFileInput.value = '';
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 // ========== Файл проектной документации ПД (режим ИИ) ==========
@@ -2390,12 +3043,14 @@ function handlePdFileSelect(file) {
     pdSelectedFile = file;
     document.getElementById('pdFileName').textContent = file.name;
     document.getElementById('pdFileInfo').style.display = 'flex';
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 function resetPdUpload() {
     pdSelectedFile = null;
     document.getElementById('pdFileInfo').style.display = 'none';
     pdFileInput.value = '';
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 // Показывает блоки загрузки ПОС, ПЗ, ВОР и ПД только в режиме ИИ
@@ -2422,9 +3077,13 @@ function handleFileSelect(file) {
     const legendSection = document.getElementById('legendSection');
     legendSection.style.display = isPdf ? 'block' : 'none';
     if (!isPdf) resetLegend();
+    mainTsnPending = detectMainTsnPeriod();
 }
 
 function resetUpload() {
+    mainTsnEdited = false;
+    mainTsnPeriod.disabled = mainTsnAddition.disabled = mainTsnCurrent.disabled = false;
+    mainTsnCurrent.checked = false;
     selectedFile = null;
     document.getElementById('fileInfo').style.display = 'none';
     document.getElementById('uploadBtn').disabled = true;
@@ -2434,10 +3093,58 @@ function resetUpload() {
     document.getElementById('uploadProgressText').textContent = '';
     isNewRunMode = false;
     resetLegend();
+    mainTsnPending = detectMainTsnPeriod();
+}
+
+let mainTsnDetection = 0;
+let mainTsnConflict = false;
+let mainTsnPending = Promise.resolve();
+let mainTsnEdited = false;
+const mainTsnPeriod = document.getElementById('mainTsnPeriod');
+const mainTsnCurrent = document.getElementById('mainTsnCurrent');
+const mainCustomerEstimate = document.getElementById('mainCustomerEstimate');
+const mainTsnAddition = document.getElementById('mainTsnAddition');
+mainCustomerEstimate.addEventListener('change', () => { mainTsnEdited = false; mainTsnPending = detectMainTsnPeriod(); });
+mainTsnPeriod.addEventListener('input', () => { mainTsnEdited = true; });
+mainTsnAddition.addEventListener('input', () => { mainTsnEdited = true; });
+mainTsnCurrent.addEventListener('change', () => {
+    mainTsnEdited = true;
+    mainTsnPeriod.disabled = mainTsnCurrent.checked;
+    mainTsnAddition.disabled = mainTsnCurrent.checked;
+});
+async function detectMainTsnPeriod() {
+    const generation = ++mainTsnDetection;
+    if (mainTsnEdited) return;
+    const files = [selectedFile, ...(isAIorArchMode(currentProcessingType) ? [posSelectedFile, pzSelectedFile, vorSelectedFile, pdSelectedFile] : [])]
+        .filter(file => file && file.name.toLowerCase().endsWith('.pdf'));
+    const info = document.getElementById('mainTsnPeriodInfo');
+    mainTsnPeriod.value = '';
+    mainTsnAddition.value = '';
+    mainTsnConflict = false;
+    const customer = mainCustomerEstimate.files[0];
+    if (!files.length && !customer) { info.textContent = 'Если индекс не указан, используется текущий период.'; return; }
+    const body = new FormData(); files.forEach(file => body.append('documents', file));
+    if (customer) body.append('estimate', customer);
+    info.textContent = 'Поиск периода в документах…';
+    try {
+        const response = await fetch(`${API_BASE}/detect-tsn-period`, {method: 'POST', body});
+        const result = await response.json();
+        if (generation !== mainTsnDetection || mainTsnEdited) return;
+        if (!response.ok) throw new Error(result.detail || 'Не удалось прочитать документы');
+        if (result.index) mainTsnPeriod.value = result.index;
+        mainTsnAddition.value = result.addition || '';
+        mainTsnConflict = !!result.conflict || !!result.addition_conflict;
+        info.textContent = result.conflict || result.addition_conflict ? 'Найдены разные значения. Проверьте индекс и дополнение вручную.' :
+            result.index ? `Найден индекс ${result.index}` + (result.addition ? `, дополнение ${result.addition}.` : '; дополнение определяется по периоду в сборнике.') :
+            'Индекс не найден; укажите его вручную или используйте текущий период.';
+    } catch (error) {
+        if (generation === mainTsnDetection && !mainTsnEdited) info.textContent = 'Не удалось определить период; укажите его вручную.';
+    }
 }
 
 async function uploadFile() {
     if (!selectedFile) return;
+    await mainTsnPending;
     const btn = document.getElementById('uploadBtn');
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> Загрузка...';
@@ -2486,6 +3193,14 @@ async function uploadFile() {
         }
         const data = await response.json();
         currentSessionId = data.sessionId;
+        mainTsnEdited = true;
+        if (mainCustomerEstimate.files[0]) {
+            try {
+                const estimate = new FormData(); estimate.append('estimate', mainCustomerEstimate.files[0]);
+                const saved = await fetch(`${API_BASE}/session/${currentSessionId}/customer-estimate`, {method:'POST', body:estimate});
+                if (!saved.ok) throw new Error('Не удалось сохранить смету заказчика');
+            } catch (error) { showToast(error.message, 'warning'); }
+        }
         showProjectHeading(currentSessionId, 'projectHeading');
         isNewRunMode = false;
         // Сбрасываем ссылки позиций от предыдущей сессии
@@ -2639,6 +3354,9 @@ async function startNewRun() {
 
 async function confirmRowSelection() {
     if (selectedRows.size === 0) { showToast('Выберите хотя бы одну строку', 'warning'); return; }
+    await mainTsnPending;
+    if (!mainTsnCurrent.checked && mainTsnConflict && (!mainTsnPeriod.value || !mainTsnAddition.value)) { showToast('Проверьте индекс и дополнение ТСН', 'warning'); return; }
+    if ((!mainTsnCurrent.checked && mainTsnPeriod.value && !mainTsnPeriod.validity.valid) || (!mainTsnCurrent.checked && mainTsnAddition.value && !mainTsnAddition.validity.valid)) { showToast('Укажите корректные индекс и дополнение ТСН', 'warning'); return; }
     const isAI = isAIorArchMode(currentProcessingType);
     let height = null;
     let floorHeight = null;
@@ -2699,6 +3417,8 @@ async function confirmRowSelection() {
         rowMaterials: selectedRowMaterials,
         rowMaterialCodes: selectedRowMaterialCodes,
         buildingHeight: height,
+        tsnPeriodIndex: mainTsnCurrent.checked ? '' : mainTsnPeriod.value,
+        tsnAddition: mainTsnCurrent.checked ? '' : mainTsnAddition.value,
         groupedData: null,
         processingType: currentProcessingType,
         globalConstants: isAIorArchMode(currentProcessingType) ? collectArConstants() : {}
@@ -2905,7 +3625,7 @@ async function refreshResultFiles() {
     } catch(error) { console.error('Не удалось обновить список файлов:',error); }
 }
 setInterval(()=>{
-    if(!currentStatusInterval && (window._calcRunning || ['typVorBtn','estimateBtn','estimateCompareBtn','vorCmpBtn'].some(id=>document.getElementById(id)?.disabled)))refreshResultFiles();
+    if(!currentStatusInterval && (window._calcRunning || ['typVorBtn','estimateBtn','vorCmpBtn'].some(id=>document.getElementById(id)?.disabled)))refreshResultFiles();
 },2000);
 
 function downloadAll() { if (!currentSessionId) return; window.location.href = `${API_BASE}/session/${currentSessionId}/download_all`; }
@@ -5885,20 +6605,23 @@ async function loadHistory() {
         }
         container.innerHTML = data.sessions.map(s => {
             const cls = {ifc_processing:'status-processing',ifc_processed:'status-waiting',selecting_rows:'status-waiting',processing:'status-processing',check_model_processing:'status-processing',completed:'status-completed',error:'status-error',reference_processing:'status-processing',models_processing:'status-processing',comparing:'status-processing',models_ready:'status-waiting',parameters_required:'status-waiting'}[s.status]||'status-waiting';
-            const txt = {ifc_processing:'Обработка IFC...',ifc_processed:'IFC обработан',selecting_rows:'Выбор строк',processing:'Обработка...',check_model_processing:'Проверка ЦИМ...',completed:'✅ Завершена',error:'❌ Ошибка',reference_processing:'JSON-справочники...',models_processing:'Обработка моделей...',models_ready:'ВОР готовы — загрузите ВОР заказчика',parameters_required:'Проверьте параметры расчёта',comparing:'Сравнение...'}[s.status]||s.status;
+            const txt = {ifc_processing:'Обработка IFC...',ifc_processed:'IFC обработан',selecting_rows:'Выбор строк',processing:'Обработка...',check_model_processing:'Проверка ЦИМ...',completed:'✅ Завершена',error:'❌ Ошибка',reference_processing:'JSON-справочники...',models_processing:'Обработка моделей...',models_ready:'ВОР готовы — загрузите ВОР заказчика',parameters_required:'Проверьте параметры расчёта',awaiting_input:'Ожидает ввода',comparing:'Сравнение...'}[s.status]||s.status;
             const ptLabel = normalizeProcessingType(s.processingType || s.processing_type);
             const ptIcon = ptLabel === 'AI' ? '🏛️' : '🏗️';
             const isComparison = s.sessionType === 'comparison';
             const isVorGeneration = s.sessionType === 'vor_generation';
             const isCheckModel = s.sessionType === 'check_model';
+            const isTypicalEstimate = s.sessionType === 'typical_vor_estimate';
             const isReference = s.isReferenceSession;
             const isArchivedWorkflow = isComparison || isVorGeneration || isReference;
-            const primaryAction = isCheckModel
+            const primaryAction = isTypicalEstimate
+                ? `<button class="btn btn-sm btn-primary" onclick="restoreTypicalEstimateSession('${s.sessionId}')">Восстановить</button>${s.status === 'completed' ? `<a class="btn btn-sm btn-success" href="${API_BASE}/typical-vor-estimate/${s.sessionId}/download">Скачать смету</a>` : ''}`
+                : isCheckModel
                 ? `<button class="btn btn-sm btn-primary" onclick="openCheckModelSession('${s.sessionId}')">Открыть проверку</button>`
                 : isArchivedWorkflow
                     ? ((s.files||[]).length ? `<button class="btn btn-sm btn-primary" onclick="downloadAllFiles('${s.sessionId}')">Скачать результаты</button>` : '<span class="progress-text">Архивная сессия</span>')
                     : `<button class="btn btn-sm btn-primary" onclick="restoreSession('${s.sessionId}')">Восстановить</button>`;
-            return `<div class="session-item"><div data-project-session="${s.sessionId}">${projectHeading(s)}</div><div class="top"><span class="id">${s.sessionId.substring(0,8)}…</span><span class="status ${cls}">${txt}</span></div><div class="info"><span>📅 ${new Date(s.createdAt).toLocaleString('ru-RU')}</span>${s.ifcFileName?` · 📄 ${_cmEscape(s.ifcFileName)}`:''}${s.buildingHeight?` · 📏 ${s.buildingHeight}м`:''}${(s.files||[]).length?` · 📦 ${s.files.length} файлов`:''} · ${ptIcon} ${ptLabel}${isComparison?' · ⚖️ Сравнение':isReference?' · 🧪 Справочник':isCheckModel?' · 🧩 Проверка ЦИМ':''}</div><div class="actions">${primaryAction}${!isArchivedWorkflow&&(s.files||[]).length?`<button class="btn btn-sm btn-success" onclick="downloadAllFiles('${s.sessionId}')">Скачать всё</button>`:''}<button class="btn btn-sm btn-danger" onclick="deleteSession('${s.sessionId}')">Удалить</button></div></div>`;
+            return `<div class="session-item"><div data-project-session="${s.sessionId}">${projectHeading(s)}</div><div class="top"><span class="id">${s.sessionId.substring(0,8)}…</span><span class="status ${cls}">${txt}</span></div><div class="info"><span>📅 ${new Date(s.createdAt).toLocaleString('ru-RU')}</span>${s.ifcFileName?` · 📄 ${_cmEscape(s.ifcFileName)}`:''}${s.buildingHeight?` · 📏 ${s.buildingHeight}м`:''}${(s.files||[]).length?` · 📦 ${s.files.length} файлов`:''} · ${ptIcon} ${ptLabel}${isTypicalEstimate?' · Смета по ВОР':isComparison?' · ⚖️ Сравнение':isReference?' · 🧪 Справочник':isCheckModel?' · 🧩 Проверка ЦИМ':''}</div><div class="actions">${primaryAction}${!isTypicalEstimate&&!isArchivedWorkflow&&(s.files||[]).length?`<button class="btn btn-sm btn-success" onclick="downloadAllFiles('${s.sessionId}')">Скачать всё</button>`:''}<button class="btn btn-sm btn-danger" onclick="deleteSession('${s.sessionId}')">Удалить</button></div></div>`;
         }).join('');
         refreshHistoryAddresses(data.sessions, container);
     } catch (e) { container.innerHTML = `<p style="color:#fc8181;">Ошибка: ${e.message}</p>`; }
@@ -5921,6 +6644,12 @@ async function restoreSession(sessionId) {
             return;
         }
         currentSessionId = sessionId;
+        mainTsnPeriod.value = data.tsnPeriodIndex || '';
+        mainTsnAddition.value = data.tsnAddition || '';
+        mainTsnCurrent.checked = !data.tsnPeriodIndex;
+        mainTsnCurrent.disabled = false;
+        mainTsnPeriod.disabled = mainTsnAddition.disabled = mainTsnCurrent.checked;
+        mainTsnEdited = true;
         isNewRunMode = false;
         currentRunId = data.current_run_id || null;
         if (window.resetVorComparisons) window.resetVorComparisons();
@@ -6049,7 +6778,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } finally {worksConstantsPosDetected=savedPos;worksConstantsPzDetected=savedPz;}
         render();
       });
-      c.querySelector('#pdEdit').onclick=e=>{ e.preventDefault(); const f=fields(); if(f){ f.style.display = f.style.display==='none' ? '' : 'none'; if(f.style.display!=='none') f.scrollIntoView({behavior:'smooth',block:'center'}); } };
+      c.querySelector('#pdEdit').onclick=e=>{ e.preventDefault(); const f=fields(); if(f){ f.style.display = f.style.display==='none' ? '' : 'none'; document.getElementById('mainEstimateProject').hidden = f.style.display==='none'; if(f.style.display!=='none') f.scrollIntoView({behavior:'smooth',block:'center'}); } };
       const all=document.createElement('button');
       all.className='btn btn-success'; all.id='pdAllBtn'; all.style.marginLeft='8px';
       all.textContent='✅ Подобрать работы по документам исполнителя';
@@ -6395,41 +7124,31 @@ document.addEventListener('DOMContentLoaded', () => {
     box.innerHTML='<button class="btn btn-primary" id="vorCmpBtn">⚖️ Сравнить с ВОР исполнителя</button> <span id="vorCmpMsg" style="color:#718096;font-size:13px;margin-left:8px">сформированный перечень ↔ ВОР исполнителя: где совпадает, кто прав и почему</span>'
       +'<div style="margin-top:8px"><button class="btn btn-primary" id="typVorBtn">📋 Разложить в типовую ВОР и сравнить</button> <button class="btn btn-primary" id="finalReportBtn" type="button">Итоговый отчёт</button> <span id="typVorMsg" style="color:#718096;font-size:13px;margin-left:8px">оба типовых ВОР по модели IFC и документам, с общей сверкой</span></div>'
       +'<div style="margin-top:8px"><button class="btn btn-primary" id="estimateBtn">📄 Смета по сформированному перечню</button> <span id="estimateMsg" style="color:#718096;font-size:13px;margin-left:8px">отдельный Excel в сметной форме; обоснования коэффициентов — в комментариях</span></div>'
-      +'<div style="margin-top:8px"><button class="btn btn-primary" id="estimateCompareBtn">⚖️ Сравнить смету заказчика с нашей ЛСР</button><input type="file" id="estimateCompareFile" accept=".pdf,.xlsx,.json" hidden> <span id="estimateCompareMsg" style="color:#718096;font-size:13px;margin-left:8px">смета PDF, XLSX или расчётный JSON; объёмы, стоимость и начисления</span></div>';
+      +'<div style="margin-top:8px"><button class="btn btn-primary" id="estimateReportBtn" type="button">Итоговый отчёт по сметам</button></div>';
     const title=card.querySelector('.step-title'); (title||card.firstChild).after(box);
     $('vorCmpBtn').onclick=showCompare;
     $('typVorBtn').onclick=showTypical;
     $('finalReportBtn').onclick=()=>window.openFinalReport(currentSessionId, API_BASE);
     $('estimateBtn').onclick=showEstimate;
-    $('estimateCompareBtn').onclick=()=>$('estimateCompareFile').click();
-    $('estimateCompareFile').onchange=compareEstimate;
-  }
-  async function compareEstimate(){
-    const input=$('estimateCompareFile'),file=input.files[0];if(!file)return;
-    const sid=currentSessionId,run=currentViewRun(),generation=viewGeneration;
-    if(!sid)return;
-    const btn=$('estimateCompareBtn'),msg=$('estimateCompareMsg');
-    btn.disabled=true;msg.textContent='Сравниваю сметы…';
-    try{
-      const data=new FormData();data.append('estimate',file);
-      const response=await fetch(`${API_BASE}/session/${sid}/estimate/compare`,{method:'POST',body:data});
-      const d=await response.json();if(!viewIsCurrent(sid,run,generation))return;
-      if(!response.ok || d.status!=='ready')throw new Error(d.detail||'Не удалось сравнить сметы');
-      if($('estimateCompareCard'))$('estimateCompareCard').remove();
-      const card=document.createElement('div');card.id='estimateCompareCard';card.className='file-info';
-      const label=document.createElement('span');label.textContent='Сравнение нашей ЛСР и сметы заказчика';
-      card.append(label);$('vorCmpBtnBox').after(card);await refreshResultFiles();
-      msg.textContent=`Сопоставление завершено: ${d.positions} строк.`+(d.priceBasisComparable?'':' Разница рассчитана по указанным суммам; сопоставимость периодов и уровней цен не подтверждена.');
-    }catch(error){if(viewIsCurrent(sid,run,generation))msg.textContent=error.message;}
-    finally{btn.disabled=false;input.value='';}
+    $('estimateReportBtn').onclick=()=>window.openEstimateReport(currentSessionId, API_BASE);
   }
   async function showEstimate(){
     const btn=$('estimateBtn'),msg=$('estimateMsg');
     const sid=currentSessionId,run=currentViewRun(),generation=viewGeneration;
     if(!sid)return;
+    await mainTsnPending;
+    if(mainTsnConflict && !mainTsnCurrent.checked && (!mainTsnPeriod.value || !mainTsnAddition.value)){msg.textContent='Проверьте индекс и дополнение ТСН.';return;}
+    if(!mainTsnCurrent.checked && mainTsnPeriod.value && (!mainTsnPeriod.validity.valid || Number(mainTsnPeriod.value) < 1)){msg.textContent='Укажите корректный индекс периода.';return;}
     btn.disabled=true;btn.textContent='⏳ Проверяю коэффициенты и формирую смету…';
     try{
-      const response=await fetch(`${API_BASE}/session/${sid}/estimate`),d=await response.json();
+      if (mainCustomerEstimate.files[0]) {
+        const upload = new FormData(); upload.append('estimate', mainCustomerEstimate.files[0]);
+        const saved = await fetch(`${API_BASE}/session/${sid}/customer-estimate`, {method:'POST', body:upload});
+        if (!saved.ok) { const error = await saved.json(); throw new Error(error.detail || 'Не удалось сохранить смету заказчика'); }
+      }
+      const conditions = new URLSearchParams(Object.fromEntries(Object.entries(mainEstimateFields).map(([key,id]) => [key, document.getElementById(id).value])));
+      if (conditions.get('work_conditions') === 'yes' && conditions.get('conditions_notice') === 'yes') throw Error('Усложнённые условия подтверждены, но указано уведомление об их отсутствии. Проверьте ответы.');
+      const response=await fetch(`${API_BASE}/session/${sid}/estimate?period_index=${encodeURIComponent(mainTsnCurrent.checked ? 'current' : (mainTsnPeriod.value || 'current'))}&addition=${encodeURIComponent(mainTsnCurrent.checked ? '' : mainTsnAddition.value)}&${conditions}`),d=await response.json();
       if(!viewIsCurrent(sid,run,generation))return;
       if(!response.ok || d.status!=='ready')throw new Error(d.detail||'Сметная форма пока недоступна');
       if($('estimateCard'))$('estimateCard').remove();
@@ -6529,7 +7248,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const viewIsCurrent=(sid,run,generation)=>generation===viewGeneration && sid===currentSessionId && run===currentViewRun();
   window.resetVorComparisons=function(){
     ++viewGeneration;
-    ['vorCmpCard','typVorCard','estimateCard','estimateCompareCard','vorCmpBtnBox'].forEach(id=>{if($(id)) $(id).remove();});
+    ['vorCmpCard','typVorCard','estimateCard','vorCmpBtnBox'].forEach(id=>{if($(id)) $(id).remove();});
     compareButton();
   };
   window.restoreVorComparisons=async function(){

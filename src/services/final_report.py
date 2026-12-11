@@ -17,6 +17,12 @@ def identify(rows):
         identity = [row.get(k) for k in ('part', 'section', 'subsection', 'elementGroup', 'code', 'kind',
                                         'generatedWork', 'customerWork', 'generatedSourceRow', 'customerSourceRow',
                                         'unit', 'generatedQuantity', 'customerQuantity', 'parameterComparison')]
+        if row.get('sections'):
+            identity.append(row['sections'])
+        if row.get('sectionPartial'):
+            identity.append('sectionPartial')
+        if row.get('sectionResourceDifference'):
+            identity.append('sectionResourceDifference')
         row['reviewId'] = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:24]
     return rows
 
@@ -44,15 +50,18 @@ def save(folder, row_id, reason, decision, comment=None):
 
 
 STATUS = {'matched':'Совпало', 'tolerance':'В допуске', 'different':'Отклонение',
-          'expert':'Только у экспертизы', 'customer':'Только у заказчика', 'empty':'Нет данных'}
+          'expert':'Только у экспертизы', 'customer':'Только у заказчика', 'empty':'Нет данных',
+          'unassigned':'Без разбивки'}
 DEFAULT_TOLERANCES = {'concrete':3, 'formwork':3, 'rebar':3, 'pieces':0, 'other':3}
 
 
 def quantity_state(row, tolerances):
     import re
     g, c = row.get('generatedQuantity'), row.get('customerQuantity')
-    if g is None and c is None:
+    if g in (None, 0) and c in (None, 0):
         return 'empty'
+    if row.get('sectionUnassigned'):
+        return 'unassigned'
     if g is None:
         return 'customer'
     if c is None:
@@ -69,20 +78,28 @@ def quantity_state(row, tolerances):
 def row_state(row, tolerances):
     state = quantity_state(row, tolerances)
     if state in ('matched','tolerance') and ((row.get('parameterComparison') or {}).get('status') in ('mismatch','missing_data')
-                               or row.get('status') == 'group_composition_difference'):
+                               or row.get('status') == 'group_composition_difference' or row.get('sectionResourceDifference')):
         return 'different'
+    if state == 'matched' and row.get('sectionPartial'):
+        return 'tolerance'
     return state
 
 
 def deviation_reason(row, tolerances):
     state = quantity_state(row, tolerances)
     reasons = []
+    if state == 'unassigned':
+        return 'Секция не определена; объёмы не сравниваются'
+    if row.get('sectionPartial'):
+        reasons.append('Часть элементов группы не распределена по секциям; объём экспертизы неполный')
     if state in ('empty','customer','expert'):
         reasons.append({'empty':'Нет данных об объёмах','customer':'Нет объёма экспертизы','expert':'Нет объёма заказчика'}[state])
     elif state == 'different':
         reasons.append('Объём за пределами допуска')
     if row.get('status') == 'group_composition_difference':
         reasons.append('Различается состав группы')
+    if row.get('sectionResourceDifference'):
+        reasons.append('Различается состав или параметры ресурсов')
     parameters = row.get('parameterComparison') or {}
     status = parameters.get('status')
     if status in ('mismatch', 'missing_data'):
@@ -147,7 +164,7 @@ def export(folder, row_ids, tolerances):
                 cell.font = Font(name='Arial', size=10, bold=True)
         scope = hierarchy
         g, c = row.get('generatedQuantity'), row.get('customerQuantity')
-        delta = None if g is None or c is None else g-c
+        delta = None if g is None or c is None or row.get('sectionUnassigned') else g-c
         review = reviews.get(key) or ({'reason':'none', 'decision':'passed'} if row_state(row,tolerances) == 'matched' else {})
         from .estimate_parameter_comparison import explanation
         parameters = row.get('parameterComparison') or {}
@@ -199,6 +216,7 @@ def export(folder, row_ids, tolerances):
 
 
 SNAPSHOT = 'Итоговый_отчёт_данные.json'
+SECTION_SNAPSHOT = 'Итоговый_отчёт_секции.json'
 
 
 def _write(target, value):
@@ -221,7 +239,7 @@ EXPLANATION = ('Сравнение: часть здания → раздел →
                'Разность = экспертиза − заказчик; процент — относительно объёма заказчика. '
                'Точное равенство объёмов — «Совпало», расхождение в пределах процентного допуска — «В допуске», включая оценочные объёмы. '
                'Различия сметных параметров и состава группы проверяются отдельно. '
-               'Пустое значение не равно нулю.')
+               'Строки без ненулевых объёмов считаются пустыми.')
 
 
 def prepare_rows(rows):
@@ -233,6 +251,7 @@ def prepare_rows(rows):
     rows = [r for r in original if not (r.get('isSeparator') or r.get('sourceOnly') or r.get('coveredByAggregate'))]
     restore_parent_works(rows, original)
     display_groups(rows)
+    rows = merge_duplicate_works(rows)
     from .vor_generation import template, mapping
     from .vor_generation.rates import category, norm
     template_works = [r for r in template.parse_template() if r.kind == 'work']
@@ -267,7 +286,25 @@ def prepare_rows(rows):
                 yield from sorted(value, key=work_order)
             else:
                 yield from walk(value)
-    result = identify(list(walk(tree)))
+    result = list(walk(tree))
+    from .comparison_typical import norm as normalize_name
+    section_parents = {(tuple(row.get(k) or '' for k in fields), str(row.get('code'))): row
+                       for row in result if row.get('kind') == 'work' and row.get('sectionPartial')}
+    for row in result:
+        match = re.fullmatch(r'(\d+)[.,]\d+', str(row.get('code') or ''))
+        if row.get('kind') != 'resource' or not match:
+            continue
+        parent = section_parents.get((tuple(row.get(k) or '' for k in fields), match[1]))
+        if not parent:
+            continue
+        g, c = row.get('generatedQuantity'), row.get('customerQuantity')
+        if (g is None) != (c is None) and (g or c):
+            parent['sectionResourceDifference'] = True
+        elif g is not None and c is not None:
+            names = [normalize_name(row.get(key)) for key in ('generatedWork', 'customerWork')]
+            if (all(names) and names[0] != names[1]) or (row.get('parameterComparison') or {}).get('status') in ('mismatch', 'missing_data'):
+                parent['sectionResourceDifference'] = True
+    result = identify(result)
     scope, work, resource = None, 0, 0
     parents = {}
     for row in result:
@@ -290,6 +327,67 @@ def prepare_rows(rows):
             work, resource = work + 1, 0
             row['displayCode'] = str(work)
     return result
+
+
+def merge_duplicate_works(rows):
+    """Sum identical works and resources within the same source group."""
+    import re
+    from .comparison_typical import norm
+    def scope(row):
+        return tuple(row.get(k) or '' for k in ('part', 'section', 'subsection', 'elementGroup', 'sections'))
+    def key(row):
+        return (scope(row), norm(row.get('work')), norm(row.get('generatedWork')), norm(row.get('customerWork')),
+               norm(row.get('unit')), json.dumps(row.get('parameterComparison'), ensure_ascii=False, sort_keys=True),
+               row.get('status') in ('group_composition_difference', 'quantity_estimate'),
+               row.get('generatedQuantity') is None, row.get('customerQuantity') is None)
+    def add(target, row):
+        for side in ('generated', 'customer'):
+            field = side + 'Quantity'
+            if target.get(field) is not None:
+                target[field] = round(target[field] + row[field], 8)
+            for suffix in ('Calculation', 'VolumeSource'):
+                field = side + suffix
+                target[field] = '\n'.join(filter(None, dict.fromkeys((target.get(field), row.get(field)))))
+        target['generatedSourceRow'] = str(target.get('generatedSourceRow') or '') + ',' + str(row.get('generatedSourceRow') or '')
+        target['customerSourceRow'] = str(target.get('customerSourceRow') or '') + ',' + str(row.get('customerSourceRow') or '')
+        g, c = target.get('generatedQuantity'), target.get('customerQuantity')
+        target['difference'] = None if g is None or c is None else round(c-g, 8)
+        target['differencePercent'] = None if g in (None, 0) or c is None else (c-g)/abs(g)*100
+    result, merged, aliases, merged_owners = [], {}, {}, set()
+    for source in rows:
+        row = dict(source)
+        code = str(row.get('code') or '')
+        eligible = (row.get('kind') == 'work' and re.fullmatch(r'\d+', code) and row.get('work')
+                    and not row.get('isAggregate') and row.get('status') not in ('ifc_quantity_incomplete', 'project_quantity_incomplete'))
+        if eligible and key(row) in merged:
+            target = merged[key(row)]
+            add(target, row)
+            aliases[(scope(row), code)] = str(target['code'])
+            merged_owners.add((scope(row), str(target['code'])))
+        else:
+            result.append(row)
+            if eligible:
+                merged[key(row)] = row
+    resources, numbers, output = {}, {}, []
+    for row in result:
+        match = re.fullmatch(r'(\d+)[.,]\d+', str(row.get('code') or ''))
+        if row.get('kind') != 'resource' or not match:
+            output.append(row)
+            continue
+        owner = aliases.get((scope(row), match[1]), match[1])
+        owner_key = (scope(row), owner)
+        if owner_key not in merged_owners:
+            output.append(row)
+            continue
+        resource_key = (owner_key, key(row))
+        if resource_key in resources and not row.get('isAggregate') and row.get('status') not in ('ifc_quantity_incomplete', 'project_quantity_incomplete'):
+            add(resources[resource_key], row)
+            continue
+        numbers[owner_key] = numbers.get(owner_key, 0) + 1
+        row['code'] = f'{owner}.{numbers[owner_key]}'
+        resources[resource_key] = row
+        output.append(row)
+    return output
 
 
 def group_key(row):
@@ -374,21 +472,25 @@ def display_groups(rows):
             row['displayGroup'] = next(iter(choices))
 
 
-def object_sections(folder):
+def object_sections(folder, extra_sections=()):
     """The current report covers every section of the input model."""
     from . import vor_comparison as vc
     import re
     raw = vc._find_session_dir(str(folder), 'IFC_исходные_параметры.json')
     numbers = set()
+    for label in extra_sections:
+        match = re.fullmatch(r'Секция\s+(\d+)', label)
+        if match:
+            numbers.add(int(match[1]))
     if raw:
-        from .vor_generation.section_reports import section
+        from types import SimpleNamespace
+        from .vor_generation.section_reports import model_section, model_section_properties
         data = json.loads(Path(raw).read_text(encoding='utf-8'))
         for row in data:
-            for key, value in row.items():
-                if key.lower().endswith('section') or 'секци' in key.lower() or key in ('Этаж', 'RUS_Level'):
-                    label = section(value, code=True)
-                    if label:
-                        numbers.add(int(re.search(r'\d+', label)[0]))
+            values = model_section_properties(row)
+            label = model_section(SimpleNamespace(model_section='', model_section_values=values, storey=row.get('Этаж', '')))
+            if label:
+                numbers.add(int(re.search(r'\d+', label)[0]))
     source_rows, _ = vc._load_vor_rows(str(folder))
     for row in source_rows:
         for key in ('section', 'block', 'construction', 'source_context'):
@@ -412,9 +514,9 @@ def summarize(rows, tolerances=None):
     counts = Counter(row_state(row,tolerances) for row in rows)
     return {'total':len(rows), 'counts':{key:counts[key] for key in STATUS}, 'labels':STATUS,
             'tolerances':tolerances, 'explanation':EXPLANATION,
-            'filled_ours':sum(row.get('generatedQuantity') is not None for row in rows),
-            'filled_vor':sum(row.get('customerQuantity') is not None for row in rows),
-            'filled_both':sum(row.get('generatedQuantity') is not None and row.get('customerQuantity') is not None for row in rows)}
+            'filled_ours':sum(row.get('generatedQuantity') not in (None, 0) for row in rows),
+            'filled_vor':sum(row.get('customerQuantity') not in (None, 0) for row in rows),
+            'filled_both':sum(row.get('generatedQuantity') not in (None, 0) and row.get('customerQuantity') not in (None, 0) for row in rows)}
 
 
 def build(folder):
@@ -429,9 +531,20 @@ def build(folder):
     with formation_cache.session_lock(folder):
         comparison = compare_workbooks(*pair)
         rows = prepare_rows(comparison['rows'])
-        sections = object_sections(folder)
+        section_path = folder / SECTION_SNAPSHOT
+        section_data = json.loads(section_path.read_text(encoding='utf-8')) if section_path.exists() else {}
+        if section_data.get('sources') != [formation_cache.digest(path) for path in pair]:
+            section_data = {}
+        section_rows = section_data.get('rows', [])
+        from .vor_generation.section_reports import UNASSIGNED
+        section_labels = [label for label in section_data.get('sections', []) if label != UNASSIGNED]
+        sections = object_sections(folder, section_labels)
         for row in rows:
             row['sections'] = sections
-        _write(folder / SNAPSHOT, {'comparisonRows':rows})
+        for row in section_rows:
+            if row.get('sections') == UNASSIGNED:
+                row['sections'] = sections
+        _write(folder / SNAPSHOT, {'comparisonRows':rows + section_rows})
         return {'comparisonRows':rows, 'summary':summarize(rows), 'expertReviews':load(folder),
+                'sectionRows': section_rows, 'sectionLabels': section_labels, 'sectionDataAvailable': section_data.get('available', False),
                 'reviewReasons':REASONS, 'reviewDecisions':DECISIONS}

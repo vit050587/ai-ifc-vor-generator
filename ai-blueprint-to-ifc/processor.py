@@ -81,9 +81,7 @@ class Processor:
         if not self.legend_layout_processor:
             self.legend_layout_processor = LegendLayoutProcessor(self.pdf_processor, self.dino_service)
 
-        global_blueprint_scale = self._get_scale()
-        if not global_blueprint_scale:
-            self.layout_processor.parse_drawings_scales()
+        self.layout_processor.parse_drawings_scales()
 
         legends = self.layout_processor.get_legends()
         drawings = self.layout_processor.get_drawings()
@@ -103,7 +101,7 @@ class Processor:
         all_walls_bboxes_pix = []
         walls_processors = []
         for i, drawing in enumerate(drawings):
-            blueprint_scale = self._choose_drawing_scale(global_blueprint_scale, (drawing or {}).get("scale", None))
+            blueprint_scale = self._choose_drawing_scale(None, (drawing or {}).get("scale", None))
 
             drawing_result = self._process_drawing(i, blueprint_scale, settings.WALL_DETECTION, drawings)
             all_walls_bboxes_pix += drawing_result["walls_for_full_drawing"]
@@ -255,14 +253,6 @@ class Processor:
             logger.warning(f"Масштаб чертежа не найден, используется: {result_scale}.")
 
         return result_scale
-    
-    def _get_scale(self):
-        blueprint_scale = self.layout_processor.get_blueprint_scale()
-        if not blueprint_scale or blueprint_scale == (0, 0):
-            return None
-            
-        return blueprint_scale
-    
     
     def _prepare_walls(self, walls):
         walls, deleted_walls = self._delete_wrong_walls(walls)

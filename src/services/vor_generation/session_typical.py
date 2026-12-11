@@ -52,7 +52,8 @@ def _compare_sources(generated, customer, output_path, llm, section_context=None
     summary = reconcile.explain(display_rows)
     try:
         from .section_reports import write as write_sections
-        section_summary = write_sections(book, include_ai='aiReasonVersion' in typical, **(section_context or {}))
+        section_rows = []
+        section_summary = write_sections(book, include_ai='aiReasonVersion' in typical, report_rows=section_rows, **(section_context or {}))
         _copy_source(book, generated, 'Сформированная ВОР')
         _copy_source(book, customer, 'ВОР заказчика')
         from .stair_report import ELEMENTS_TITLE
@@ -63,6 +64,10 @@ def _compare_sources(generated, customer, output_path, llm, section_context=None
         if stair_generated is not None:
             write_comparison(book, stair_generated, stair_customer or [])
         reconcile.write_excel(display_rows, summary, str(output_path), workbook=book)
+        from ..final_report import _write, SECTION_SNAPSHOT
+        from .formation_cache import digest
+        _write(Path(output_path).parent / SECTION_SNAPSHOT, {'rows': section_rows, 'sections': list(section_summary['sections']),
+               'sources': [digest(generated), digest(customer)], 'available': bool(section_context and section_context.get('index') and section_context.get('docs'))})
     finally:
         book.close()
     rows = [row for row in typical['rows'] if not row.get('isSeparator')]

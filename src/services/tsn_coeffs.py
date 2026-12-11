@@ -19,6 +19,13 @@ _REFS = []           # (doc, item) — сверка по ссылкам на т�
 _DOCS = []
 _CACHE = None
 
+LOCATION_ZONES = {
+    'garden': ('а', 'в пределах Садового кольца'),
+    'ttk': ('б', 'между Садовым кольцом и ТТК'),
+    'mkad': ('в', 'между ТТК и МКАД'),
+    'outside': ('г', 'за МКАД, в границах Москвы'),
+}
+
 
 def _load():
     global _IDX, _DOCS
@@ -102,7 +109,7 @@ def _text_coef_items(clause, ncoll):
         a, b = r.get("from") or "", r.get("to")
         pa = a.split("-")
         if not ncoll or pa[0] != ncoll:
-            continue                          # ссылки на другие сборники / графы пропускаем
+            continue
         if b:
             pb = b.split("-")
             if len(pa) == 2 and len(pb) == 2:
@@ -113,7 +120,7 @@ def _text_coef_items(clause, ncoll):
             refs.append({"kind": "table", "table": a})
         elif len(pa) == 3:
             refs.append({"kind": "rate", "table": "-".join(pa[:2]), "rate": a})
-    if not refs and ncoll:
+    if not refs and ncoll and not clause.get('refs'):
         refs = [{"kind": "table_range", "from_table": f"{ncoll}-1", "to_table": f"{ncoll}-999"}]   # весь сборник
     return [{"clause": clause.get("num"), "condition": t[:400], "applies_to_resource": None,
              "applies_to": {"raw": "текст п." + str(clause.get("num")), "refs": refs, "expanded_rate_codes": []},
@@ -162,6 +169,22 @@ def candidates(pressmark):
     return out
 
 
+def general_candidates(pressmark, addition, title=''):
+    """Versioned general rules; existing collection indexing remains unchanged."""
+    if not re.match(r'^3\.\d+-', str(pressmark)) or not isinstance(addition, int):
+        return []
+    path = os.path.join(_PROJECT_DATA, 'tsn_general', f'{addition}.json')
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return []
+    if data.get('document', {}).get('addition') != addition:
+        return []
+    return [('ТСН-2001.12', item) for item in data.get('items', [])
+            if item.get('clause') != '3.4.16' or re.search(r'освещен|иллюминац', title, re.I)]
+
+
 def docs(processing_type=None):
     _load()
     if processing_type is None:
@@ -169,7 +192,7 @@ def docs(processing_type=None):
     from src.core.modes import normalize_processing_type
     mode = normalize_processing_type(processing_type)
     # Separate the structural and architectural collections loaded by this app.
-    allowed = {'5', '6', '7', '9'} if mode in ('CS', 'AI') else {'8', '10', '11', '12', '13', '15', '26'} if mode == 'ARCH' else set()
+    allowed = {'1', '4', '5', '6', '7', '9'} if mode in ('CS', 'AI') else {'8', '10', '11', '12', '13', '15', '26'} if mode == 'ARCH' else set()
     return [doc for doc in _DOCS if re.search(r'-(\d+)$', doc['code']) and re.search(r'-(\d+)$', doc['code']).group(1) in allowed]
 
 
@@ -190,8 +213,11 @@ def coef_text(it):
 def _el_facts(el, q):
     out = {}
     for k, v in (el or {}).items():
-        if isinstance(v, (str, int, float)) and v not in ("", None) and len(str(v)) < 150:
-            out[k] = v
+        if isinstance(v, (str, int, float)) and v not in ("", None):
+            if k == 'примечание':
+                out[k] = str(v)[:2000]
+            elif len(str(v)) < 150:
+                out[k] = v
     for k, v in (q or {}).items():
         if isinstance(v, (int, float)) and v:
             out["q_" + k] = round(v, 3)
@@ -210,7 +236,7 @@ def _cache():
 
 def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
     """-> [{doc, clause, condition, coef, decision: да|нет|неясно, why}]"""
-    cands = candidates(pressmark)
+    cands = candidates(pressmark) + general_candidates(pressmark, (extra or {}).get('_tsn_addition'), rate_title)
     from .work_height import height_decisions
     height = height_decisions(pressmark, rate_title, el or {}, cands, [])
     keys = {(item['doc'],str(item['clause'])) for item in height}
@@ -218,7 +244,7 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
     if not cands:
         return height
     facts = _el_facts(el, q)
-    key = hashlib.md5(json.dumps([3, pressmark, rate_title, facts, [(d, i["clause"], i["condition"], i.get("coefficients")) for d, i in cands], extra or {}],
+    key = hashlib.md5(json.dumps([9, pressmark, rate_title, facts, [(d, i["clause"], i["condition"], i.get("coefficients")) for d, i in cands], extra or {}],
                                  ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
     cache = _cache()
     if key in cache:
@@ -227,6 +253,23 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
     for n, (d, it) in enumerate(cands, 1):
         res = f" (относится к ресурсу: {it['applies_to_resource']})" if it.get("applies_to_resource") else ""
         lines.append(f'{n}. {d} п.{it["clause"]}: «{it["condition"]}»{res} → {coef_text(it)}')
+    model_extra = extra or {}
+    if 'Фрагменты проектных документов' in model_extra or 'pd_full.json' in model_extra:
+        relevant = {'work_restrictions', 'operating_site', 'work_height', 'special_conditions',
+                    'scaffold', 'height', 'floor_height'}
+        documents = []
+        for name in ('pd_full.json', 'ПД_параметры.json'):
+            documents.extend(item for item in model_extra.get(name, [])
+                             if isinstance(item, dict) and item.get('id') in relevant and item.get('value'))
+        model_extra = {
+            'Параметры расчёта': model_extra.get('Параметры расчёта модели и документов', {}),
+            'Условия из документов': [{key: item.get(key) for key in ('title', 'value', 'src', 'page', 'quote')}
+                                     for item in documents],
+            'Цитаты из документов': model_extra.get('Фрагменты проектных документов', []),
+            'Расположение, указанное пользователем': LOCATION_ZONES.get(model_extra.get('_location_zone'), ('', 'не определено'))[1],
+            'Усложнённые условия по ответу пользователя': model_extra.get('_work_conditions') or 'неизвестно',
+            'Бюджетное финансирование по ответу пользователя': model_extra.get('_budget_funding') or 'неизвестно',
+        }
     prompt = (
         "Ты опытный инженер-сметчик. К расценке могут относиться поправочные коэффициенты из сборника ТСН. "
         "Реши для КАЖДОГО пункта, выполняется ли его условие для данного элемента.\n"
@@ -234,10 +277,14 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
         "«да» — только если по данным элемента это ТОЧНО видно (например, толщина, высота помещения, материал совпадают).\n"
         "«нет» — если условие точно не выполняется или относится к другому виду работ/материалу.\n"
         "«неясно» — если по данным элемента нельзя понять (например, криволинейность, цветность, условия производства).\n"
-        "why — ОЧЕНЬ простыми словами до 110 символов, что у элемента (например: «толщина утеплителя в модели 150 мм»).\n"
+        "why — простыми словами обоснование из данных проекта, а не пересказ норматива.\n"
+        "При обосновании по документу укажи ПОС, ПЗ или ПД и страницу из предоставленных данных; не придумывай источник.\n"
+        "Для ТСН-2001.12 решение «да» допускается только при подтверждении всех условий проекта. "
+        "Для условий из документов в why приведи точные короткие цитаты в кавычках «...» и источник с номером страницы; явный ответ пользователя можно использовать без цитаты; для 3.4.30 нужны цитаты об условиях работ и, если расположение не указано пользователем, о положении относительно транспортных колец; для редакций с бюджетным условием нужна также цитата о финансировании. "
+        "Явные ответы пользователя подтверждают указанные им условия; проверяй соответствие вида работы пункту. Расположение, указанное пользователем, подтверждает только расположение. Для остальных условий нужны данные проекта. Адрес сам по себе не подтверждает расположение относительно колец. Заголовок раздела не подтверждает условие. Подпункты 3.4.30 взаимоисключающие; не утверждай несколько сразу.\n"
         f"\nРасценка {pressmark}: {rate_title}\n"
         f"Элемент из модели: {json.dumps(facts, ensure_ascii=False)}\n"
-        + (f"Данные ПОС/ПЗ и параметры расчёта: {json.dumps(extra, ensure_ascii=False)}\n" if extra else "")
+        + (f"Данные ПОС/ПЗ и параметры расчёта: {json.dumps(model_extra, ensure_ascii=False)}\n" if model_extra else "")
         + "\nПункты поправок:\n" + "\n".join(lines)
         + '\n\nОтвет строго JSON: {"1": {"decision": "да|нет|неясно", "why": "..."}, "2": {...}}'
     )
@@ -246,6 +293,8 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
         ans = (ask_fn or ask)(prompt)
     except Exception as e:
         logger.warning(f"ТСН-поправки: LLM недоступна: {e}")
+        if ask_fn:
+            raise
         ans = {}
     out = []
     for n, (d, it) in enumerate(cands, 1):
@@ -253,10 +302,17 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
         dec = str(a.get("decision") or "неясно").strip().lower()
         if dec not in ("да", "нет", "неясно"):
             dec = "неясно"
+        why = str(a.get("why") or "")[:1000]
+        if dec == 'нет' and re.search(r'(?:нет|отсутству\w*|не (?:найден\w*|указан\w*|предоставлен\w*|выявлен\w*|подтвержден\w*))\s+(?:в\s+\S+\s+)?(?:информац\w*|сведени\w*|данн\w*|доказательств\w*|подтверждени\w*)|(?:информац\w*|сведени\w*|данн\w*)[^.;]{0,80}(?:нет|отсутству\w*|не (?:найден\w*|указан\w*|предоставлен\w*|выявлен\w*|подтвержден\w*))', why, re.I):
+            dec = 'неясно'
         out.append({"doc": d, "clause": it["clause"], "condition": it["condition"],
-                    "coef": coef_text(it), "decision": dec, "why": str(a.get("why") or "")[:140]})
+                    "coef": coef_text(it), "decision": dec, "why": why})
     if not all(isinstance(ans.get(str(n)), dict) and ans[str(n)].get("decision") in ("да","нет","неясно")
                and ans[str(n)].get("why") for n in range(1, len(cands) + 1)):
+        return out + height
+    if any(item['doc'] == 'ТСН-2001.12' and item['decision'] == 'да' and
+           (not re.search(r'«[^»]{5,}»', item['why']) or not re.search(r'(ПОС|ПЗ|ПД).*?стр', item['why'], re.I))
+           for item in out):
         return out + height
     cache[key] = out
     try:

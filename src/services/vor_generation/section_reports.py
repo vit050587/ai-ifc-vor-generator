@@ -14,7 +14,7 @@ _SECTION = re.compile(r'секци[яиюй]\s*(?:№|N)?\s*(\d+)', re.I)
 _SECTION_LABEL = re.compile(r'секци[яиюй]\s*(?:№|N)?\s*\d+(?:\s*[-–—,и]\s*(?:№|N)?\s*\d+)*\.?', re.I)
 
 
-def section(value, *, code=False):
+def section(value, *, code=False, bare_number=True):
     text = ''.join(c for c in str(value or '') if unicodedata.category(c) != 'Cf').strip()
     matches = list(_SECTION.finditer(text))
     numbers = {int(m[1]) for m in matches}
@@ -23,15 +23,66 @@ def section(value, *, code=False):
             return None
     if not numbers and code:
         match = re.match(r'^[СC]0*(\d+)(?:[_\s]|$)', text, re.I)
-        if match or text.isdigit():
-            numbers.add(int(match[1]) if match else int(text))
+        if match or (bare_number and re.fullmatch(r'\d+(?:[.,]0+)?', text)):
+            numbers.add(int(match[1]) if match else int(float(text.replace(',', '.'))))
     return f'Секция {next(iter(numbers))}' if len(numbers) == 1 else None
 
 
 def model_section(element):
-    labels = {section(element.model_section, code=True), section(element.storey, code=True)}
+    values = [value for value in (getattr(element, 'model_section_values', ()) or (element.model_section,)) if value]
+    labels = {section(value, code=True) for value in values}
+    if None in labels:
+        return None
+    labels.add(section(element.storey, code=True, bare_number=False))
     labels.discard(None)
     return next(iter(labels)) if len(labels) == 1 else None
+
+
+def model_section_properties(row):
+    """Only building-section properties, never cross-section dimensions."""
+    names = {'mge_section', 'rus_section', 'section', 'buildingsection', 'building_section',
+             'секция', 'номер секции', 'номер_секции'}
+    return tuple(str(value).strip() for key, value in row.items()
+                 if (str(key).startswith('Свойство::') or '::' not in str(key))
+                 and str(key).split('::')[-1].strip().lower() in names
+                 and value is not None and str(value).strip().lower() not in ('', '-', '—', 'none', 'не указано', 'n/a')
+                 and (str(key).split('::')[-1].strip().lower() not in ('section', 'rus_section')
+                      or not re.fullmatch(r'\d+(?:[.,]0+)?', str(value).strip())))
+
+
+def hydrate_model_groups(index, raw_path, ifc_path=None):
+    """Use explicit section labels on IFC groups that contain the element."""
+    import logging
+    from ..stair_formwork import find_ifc
+    source = find_ifc(raw_path, ifc_path)
+    if source is None:
+        return
+    try:
+        import ifcopenshell
+        model = ifcopenshell.open(str(source))
+        labels_by_guid = {}
+        for group in model.by_type('IfcGroup'):
+            labels = set()
+            for name in (getattr(group, 'Name', ''), getattr(group, 'ObjectType', '')):
+                text = str(name or '')
+                label = section(text)
+                if label:
+                    labels.add(label)
+                for match in re.finditer(r'(?:^|:)\s*[СC]0*(\d+)(?=\s|\(|:|$)', text, re.I):
+                    labels.add(f'Секция {int(match[1])}')
+            if not labels:
+                continue
+            for relation in getattr(group, 'IsGroupedBy', ()) or ():
+                for item in relation.RelatedObjects or ():
+                    guid = getattr(item, 'GlobalId', None)
+                    if guid:
+                        labels_by_guid.setdefault(guid, set()).update(labels)
+        for element in index.elements:
+            labels = labels_by_guid.get(element.guid)
+            if labels:
+                element.model_section_values = (*element.model_section_values, *sorted(labels))
+    except (OSError, RuntimeError, ValueError):
+        logging.getLogger(__name__).warning('Не удалось прочитать группы секций IFC: %s', source, exc_info=True)
 
 
 def source_section(row):
@@ -91,11 +142,10 @@ def _append(target, source, label, incomplete=()):
                 annotate(destination, _UNASSIGNED_NOTE, warning=True)
             elif label != UNASSIGNED and (part, kind) in incomplete and cells[1].value:
                 if cell.column in (4, 6):
-                    note = ('Полный объём секции не определён: у части элементов этой конструкции '
-                            'в этой части здания отсутствует секция. Расхождение не рассчитывается.')
+                    note = ('Объём секции может быть неполным: у части элементов этой конструкции '
+                            'в этой части здания отсутствует секция. Расхождение рассчитано по распределённой части.')
                     if cell.column == 4 and isinstance(cell.value, (int, float)):
                         note += f' Частичный объём элементов с указанной секцией: {cell.value:g} {cells[2].value or ""}.'
-                    destination.value = None
                     annotate(destination, note, warning=True)
         dimension = copy(source.row_dimensions[cells[0].row])
         dimension.index = banner + cells[0].row
@@ -108,14 +158,14 @@ def _append(target, source, label, incomplete=()):
     if label == UNASSIGNED:
         target.cell(banner + 1, 1, 'Нераспределённые объёмы каждой стороны; между собой не сравниваются')
     elif incomplete:
-        target.cell(banner + 1, 1, 'При неполном распределении ЦИМ объём секции не определён; частичный расчёт — в комментарии')
+        target.cell(banner + 1, 1, 'При неполном распределении расхождение рассчитано по частичному объёму')
     target.page_setup = copy(source.page_setup)
     target.print_options = copy(source.print_options)
     target.sheet_properties.pageSetUpPr = copy(source.sheet_properties.pageSetUpPr)
 
 
-def write(book, *, index=None, docs=None, template_path=None, prepared_template=None, vor_path='', ifc_name='', include_ai=False):
-    from . import builder, customer_vor, documents
+def write(book, *, index=None, docs=None, template_path=None, prepared_template=None, vor_path='', ifc_name='', include_ai=False, report_rows=None):
+    from . import builder, customer_vor, documents, mapping
     from .elements import ElementIndex
     from ..comparison_typical import compare_workbooks
     from ..comparison_layout import typical_views
@@ -167,6 +217,17 @@ def write(book, *, index=None, docs=None, template_path=None, prepared_template=
                     ifc_name=ifc_name, prepared_index=local_index, prepared_template=prepared_template,
                     shared_rebar_scopes=shared)
             comparison = compare_workbooks(generated, customer)
+            if report_rows is not None:
+                from ..final_report import prepare_rows
+                section_rows = deepcopy(comparison['rows'])
+                for row in section_rows:
+                    row['sections'] = label
+                    part, kind = mapping.detect_part(row.get('part')), mapping.detect_kind(row.get('subsection'))
+                    if selected is not None and (part, kind) in incomplete and row.get('generatedQuantity') is not None:
+                        row['sectionPartial'] = True
+                    if selected is None:
+                        row['sectionUnassigned'] = True
+                report_rows.extend(prepare_rows(section_rows))
             if include_ai:
                 comparison['aiReasonVersion'] = 'section-layout'
             if selected is None:

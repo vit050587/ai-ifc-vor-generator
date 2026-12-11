@@ -70,10 +70,8 @@ class WallDetectionPipeline:
 
         result_object: dict[str, Any] = {"drawings": []}
         self.legend_row_items = None
-        
-        global_blueprint_scale = self._get_scale()
-        if not global_blueprint_scale:
-            self.layout_processor.parse_drawings_scales()
+
+        self.layout_processor.parse_drawings_scales()
 
         drawings = self.layout_processor.get_drawings()
         if not drawings:
@@ -92,9 +90,9 @@ class WallDetectionPipeline:
         drawings.sort(key=lambda drawing : get_4p_bbox_area(drawing["object"]["bbox"]) if drawing and drawing["object"]["bbox"] else 0, reverse=True)
         
         for i, drawing in enumerate(drawings):
-            blueprint_scale = self._choose_drawing_scale(global_blueprint_scale, (drawing or {}).get("scale", None))
+            blueprint_scale = self._choose_drawing_scale(None, (drawing or {}).get("scale", None))
 
-            tiles = self.walls_processor.get_tiles(i, drawings, self.layout_processor, True)
+            tiles = self.walls_processor.get_tiles(i, drawings, self.layout_processor, True, settings.HATCHING_DETECTION.tile_overlap_hatchfinder)
             walls_result = self.hatching_detector.get_walls(
                 tiles,
                 self.hatching_processor.legends,
@@ -186,13 +184,6 @@ class WallDetectionPipeline:
             "Выполняется повторная обработка без найденной легенды."
         )
         return True
-
-    def _get_scale(self):
-        blueprint_scale = self.layout_processor.get_blueprint_scale()
-        if not blueprint_scale or blueprint_scale == (0, 0):
-            return None
-
-        return blueprint_scale
 
     def _choose_drawing_scale(self, global_blueprint_scale: Tuple[int, int] | None, blueprint_scale: Tuple[int, int] | None) -> Tuple[int, int]:
         result_scale = None

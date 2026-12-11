@@ -36,7 +36,23 @@ def enrich(row):
     return result
 
 
-def enrich_frame(frame):
+def enrich_frame(frame, source_path=None):
     """Keep one calculation for previews, legacy workbooks and new exports."""
     import pandas as pd
-    return pd.DataFrame([enrich(row) for row in frame.to_dict('records')],index=frame.index) if len(frame) else frame
+    rows = frame.to_dict('records')
+    if source_path and rows:
+        import json
+        from pathlib import Path
+        directory = Path(source_path).parent
+        raw_path = next((p / 'IFC_исходные_параметры.json' for p in (directory, *list(directory.parents)[:2])
+                         if (p / 'IFC_исходные_параметры.json').is_file()), None)
+        if raw_path:
+            raw = json.loads(raw_path.read_text(encoding='utf-8'))
+            properties = {str(r.get('GlobalId')): {k:v for k,v in r.items()
+                          if re.search(r'LoadBearing|Несущая|Несущий|ClearStoreyHeight|Высота_этажа_в_свету', k, re.I)}
+                          for r in raw if r.get('GlobalId')}
+            for row in rows:
+                for key, value in properties.get(str(row.get('GlobalId')), {}).items():
+                    if key not in row or str(row[key]).strip().lower() in ('', '-', 'nan', 'none'):
+                        row[key] = value
+    return pd.DataFrame([enrich(row) for row in rows],index=frame.index) if rows else frame

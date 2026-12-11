@@ -46,7 +46,8 @@ def flatten(value, prefix=''):
 
 
 def factor_metrics(a, b):
-    ours, theirs = flatten(a.get('factors') or {}), flatten(b.get('factors') or {})
+    ours, theirs = (flatten({key: value for key, value in (side.get('factors') or {}).items() if key != 'drivers'})
+                    for side in (a, b))
     keys = sorted(ours.keys() | theirs.keys())
     return [(key, ours.get(key), theirs.get(key), metric(ours.get(key), theirs.get(key), exact=True)[2]) for key in keys]
 
@@ -223,7 +224,7 @@ def write(result, path):
         for key, av, bv, verdict in factors:
             detail.append([part, scope, code, name, key, display(av), display(bv), None, None, VERDICTS[verdict]])
             paint(detail, detail.max_row, range(1, 11), verdict)
-        for key in sorted((a.get('components') or {}).keys() | (b.get('components') or {}).keys()):
+        for key in sorted(((a.get('components') or {}).keys() | (b.get('components') or {}).keys()) - {'drivers'}):
             av, bv = (a.get('components') or {}).get(key), (b.get('components') or {}).get(key)
             delta, percent, verdict = metric(av, bv)
             detail_states.append(verdict)

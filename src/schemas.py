@@ -43,6 +43,8 @@ class SessionFull(CamelModel):
     selected_rows: Optional[List[int]] = None
     construction_types: Dict[str, str] = {}
     building_height: Optional[float] = None
+    tsn_period_index: Optional[int] = None
+    tsn_addition: Optional[int] = None
     files: List[SessionFile] = []
     error: Optional[str] = None
     progress: int = 0
@@ -162,6 +164,8 @@ class RestoreResponse(CamelModel):
     files: List[SessionFile] = []
     construction_types: Dict[str, str] = {}
     building_height: Optional[float] = None
+    tsn_period_index: Optional[int] = None
+    tsn_addition: Optional[int] = None
     # Высота этажа текущего запуска (АР)
     floor_height: Optional[float] = None
     selected_rows_count: int = 0

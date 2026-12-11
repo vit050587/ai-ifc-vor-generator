@@ -105,15 +105,18 @@ def validate_native_coverage(path, document):
     """A successful header match alone is not proof that all rates were read."""
     import re
     from openpyxl import load_workbook
+    if '_nativeComplete' in document:
+        return document['_nativeComplete']
     consumed={(p['source'].get('sheet'),p['source'].get('row'))
               for parent in document['positions'] for p in [parent,*parent.get('resources',[])]}
     book=load_workbook(path,read_only=True,data_only=True)
     try:
         for sheet in book:
             if sheet.sheet_state!='visible': continue
-            for index,row in enumerate(sheet.iter_rows(values_only=True),1):
+            from ..estimate_comparison import _estimate_rows
+            for index,row in enumerate(_estimate_rows(sheet),1):
                 if (sheet.title,index) in consumed: continue
-                code=any(re.fullmatch(r'\d+(?:[.-]\d+){1,}(?:[а-яa-z])?',clean(v),re.I) for v in row if v is not None)
+                code=any(re.fullmatch(r'\d+(?:[.-]\d+){1,}(?:[а-яa-z])?',clean(v),re.I) for v in row if isinstance(v, str))
                 if code and any(isinstance(v,str) and re.search(r'[а-яa-z]{3}',v,re.I) for v in row):
                     return False
         return True

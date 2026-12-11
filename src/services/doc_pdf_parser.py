@@ -396,7 +396,7 @@ def extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[dic
     """Reuse deterministic table extraction, invalidating on changed PDF contents."""
     if isinstance(pdf_source, (str, Path)) and Path(pdf_source).is_file():
         path = Path(pdf_source).resolve()
-        return _cached_vor_rows(str(path), path.read_bytes(), 2)
+        return _cached_vor_rows(str(path), path.read_bytes(), 4)
     return _extract_vor_rows(pdf_source)
 
 
@@ -414,9 +414,12 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
     from .vor_parser import quantity_kind, choose_quantity, heading
     rows: List[dict] = []
     quantity_col = was_col = None
+    note_cols = []
     section: Optional[str] = None
     block: Optional[str] = None
     construction: Optional[str] = None
+    part_text: Optional[str] = None
+    subsection: Optional[str] = None
     with _open_pdf(pdf_source) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
             try:
@@ -440,6 +443,9 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                         if candidates:
                             quantity_col = choose_quantity(candidates, None)[0]
                         was_col = next((i for i, cell in enumerate(cells) if heading(cell) == 'было'), was_col)
+                        found_notes = [i for i, cell in enumerate(cells) if any(w in heading(cell) for w in ('примечан', 'комментар', 'дополнительнаяинформация'))]
+                        if found_notes:
+                            note_cols = found_notes
                         continue
                     filled = [c for c in cells if c]
                     # строка-шапка «1 2 3 4 5 6 7» — пропускаем
@@ -453,6 +459,8 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                         rows.append({
                             "page": page_no,
                             "section": section,
+                            "part": part_text,
+                            "subsection": subsection,
                             "block": block,
                             "construction": construction,
                             "pos": cells[0] if _VOR_POS_RX.match(cells[0]) else "",
@@ -461,6 +469,7 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                             "volume_was": _vor_num(cells[was_col]) if was_col is not None and was_col < len(cells) else None,
                             "volume_now": _vor_num(cells[current_col]) if current_col < len(cells) else None,
                             "quantity_column": current_col,
+                            "notes": [cells[i] for i in note_cols if i < len(cells) and cells[i]],
                         })
                         continue
                     # заголовок раздела / блока — единственная текстовая ячейка
@@ -469,11 +478,15 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                         if (_VOR_FURNITURE_RX.search(head) or len(head) < 4
                                 or not _LETTER_RE.search(head)):
                             continue
-                        from .vor_generation.mapping import detect_kind
-                        if detect_kind(head) == 'seam':
+                        from .vor_generation.mapping import detect_kind, detect_part
+                        if re.match(r'^подраздел\s', head, re.I):
+                            subsection, block, construction = head, None, None
+                        elif re.match(r'^раздел\s', head, re.I) or _VOR_SECTION_RX.match(head):
+                            section, subsection, block, construction = head, None, None, None
+                        elif detect_part(head) and not detect_kind(head):
+                            part_text, section, subsection, block, construction = head, None, None, None, None
+                        elif detect_kind(head) == 'seam':
                             construction = head
-                        elif _VOR_SECTION_RX.match(head):
-                            section, block, construction = head, None, None
                         elif _VOR_BLOCK_RX.search(head):
                             block, construction = head, None
                         elif detect_kind(head):

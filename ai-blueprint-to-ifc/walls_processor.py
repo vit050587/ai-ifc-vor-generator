@@ -31,13 +31,13 @@ class WallsProcessor:
 
         self.walls = None
 
-    def _get_blueprint_crops(self, drawing_index: int, drawing_bbox: dict | None, exclude_bboxes: list | None = None, use_cleaned_pdf: bool = False):
+    def _get_blueprint_crops(self, drawing_index: int, drawing_bbox: dict | None, exclude_bboxes: list | None = None, use_cleaned_pdf: bool = False, tile_overlap: float | None = None):
         blueprint = self.detection_settings
         tiles = self.pdf_proc.split_image_to_tiles(
             drawing_bbox,
             blueprint.tile_size,
             blueprint.tile_size,
-            blueprint.tile_overlap,
+            blueprint.tile_overlap if tile_overlap is None else tile_overlap,
             self.zoom,
             exclude_bboxes,
             self.dpi,
@@ -50,7 +50,7 @@ class WallsProcessor:
 
         return tiles
 
-    def get_tiles(self, drawing_index: int, drawings: list, layout_processor: LayoutProcessor, use_cleaned_pdf: bool = False):
+    def get_tiles(self, drawing_index: int, drawings: list, layout_processor: LayoutProcessor, use_cleaned_pdf: bool = False, tile_overlap: float | None = None):
         drawings_bboxes = [drawing["object"]["bbox"] if drawing else None for drawing in drawings]
 
         layouts_bboxes = []
@@ -63,7 +63,12 @@ class WallsProcessor:
                 layouts_bboxes.append(layout["object"]["bbox"])
 
         drawing_bbox_2points = get_two_points_bbox(drawings_bboxes[drawing_index])
-        tiles = self._get_blueprint_crops(drawing_index, drawing_bbox_2points, exclude_bboxes=(drawings_bboxes[:drawing_index] + drawings_bboxes[drawing_index + 1:] + layouts_bboxes), use_cleaned_pdf=use_cleaned_pdf)
+        tiles = self._get_blueprint_crops(
+            drawing_index, 
+            drawing_bbox_2points, 
+            exclude_bboxes=(drawings_bboxes[:drawing_index] + drawings_bboxes[drawing_index + 1:] + layouts_bboxes), 
+            use_cleaned_pdf=use_cleaned_pdf,
+            tile_overlap=tile_overlap)
         return tiles
 
     def get_walls_cords(self, drawing_index: int, drawings: list, layout_processor: LayoutProcessor):

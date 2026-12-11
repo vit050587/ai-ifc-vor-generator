@@ -61,6 +61,12 @@ PARAMS = {
   ("fireproof", "Огнезащита конструкций", r"огнезащит"),
   ("joints", "Деформационные швы", r"деформационн|шов|швы"),
  ]),
+ "Условия производства работ": ("ПЗ,ПОС", [
+  ("work_restrictions", "Стеснённые условия, ограничения территории и пространства", r"стесн[её]н|ограниченн\w* пространств|ограниченн\w* территор"),
+  ("operating_site", "Работы в действующем предприятии или эксплуатируемом здании", r"действующ\w* предприяти|эксплуатируем\w* здани|без остановки производств"),
+  ("work_height", "Высота выполнения работ и отметки рабочих мест", r"высот\w* выполнени\w* работ|работ\w* на высот|отметк\w* рабоч\w* мест"),
+  ("special_conditions", "Опасные и особые условия производства работ", r"опасн\w* услови|вредн\w* услови|особ\w* услови\w* производств|усложн[её]нн\w* услови"),
+ ]),
  "Общее": ("ПЗ,ПОС", [
   ("height", "Высота здания, м", r"высот\w* здани|высот\w* объект"),
   ("storeys", "Этажность, подземные этажи", r"этажн|подземн\w* эт"),
@@ -132,6 +138,7 @@ def extract(pos_path=None, pz_path=None, log=print, progress=None):
     if key in cache:
         return cache[key]
     result = []
+    failed = False
     for _gi, (group, (where, items)) in enumerate(PARAMS.items(), 1):
         if progress:
             try:
@@ -162,13 +169,15 @@ def extract(pos_path=None, pz_path=None, log=print, progress=None):
         try:
             ans = ask(prompt)
         except Exception as e:
-            log(f"  ! {group}: ошибка LLM {e}"); ans = {}
+            log(f"  ! {group}: ошибка LLM {e}"); ans = {}; failed = True
         for pid, title in todo:
             a = ans.get(pid) or {}
             result.append({"group": group, "id": pid, "title": title,
                            "value": str(a.get("value") or "").strip(), "src": a.get("doc") or "",
                            "page": a.get("page"), "quote": str(a.get("quote") or "")[:200], "use": USE.get(pid, "info")})
         log(f"  {group}: {sum(1 for p,_ in todo if (ans.get(p) or {}).get('value'))}/{len(items)} найдено, {time.time()-t0:.0f} с")
+    if failed:
+        return result
     cache[key] = result
     try:
         import tempfile

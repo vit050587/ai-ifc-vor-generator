@@ -106,6 +106,14 @@ class SessionManager:
         self._state_lock = threading.RLock()
         self._glb_threads: Dict[str, threading.Thread] = {}
         self._load()
+        interrupted = False
+        for session in self._sessions.values():
+            if session.get('session_type') == 'typical_vor_estimate' and session.get('status') == 'processing':
+                session.update(status='error', error='Обработка прервана перезапуском сервиса',
+                               progress_message='Обработка прервана; восстановите сессию и повторите расчёт' if session.get('detected') else 'Обработка прервана; загрузите ВОР заново')
+                interrupted = True
+        if interrupted:
+            self._save()
         
         os.makedirs(upload_folder, exist_ok=True)
         os.makedirs(output_folder, exist_ok=True)
@@ -2321,6 +2329,10 @@ class SessionManager:
                     f"Запуск {run_number}: Формирование финального перечня работ..."
                 )
                 build_final_works_from_api(api_results, run_dir)
+                period_index = self._sessions.get(session_id, {}).get('tsn_period_index')
+                if period_index is not None:
+                    from src.services.works_fetcher import prepare_estimate_period
+                    prepare_estimate_period(run_dir, session_dir, period_index)
 
                 self._update_progress(session_id, 95, f"Запуск {run_number}: Сохранение результатов...")
             else:
@@ -2420,7 +2432,8 @@ class SessionManager:
                     else:
                         from src.services.works_fetcher import fetch_and_save_works
 
-                    fetch_and_save_works(works_json_path, session_dir, run_dir)
+                    period_index = self._sessions.get(session_id, {}).get('tsn_period_index')
+                    fetch_and_save_works(works_json_path, session_dir, run_dir, **({'period_index': period_index} if period_index is not None else {}))
                 except Exception as exc:
                     # The local selector may continue without this API; the
                     # digital-collection selector requires its output below.

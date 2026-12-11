@@ -425,18 +425,24 @@ def compact_resources(output, rows):
             result[-1][1].append(item)
         else:
             result.append((item, []))
-    from .mapping import classify_work
+    from .mapping import classify_work, parse_concrete_spec
     flattened = []
     for parent, children in result:
         filled = [r for r in children if r.volume is not None and not r.hidden]
         if (len(filled) == 1 and parent.volume is not None and not parent.hidden
-                and classify_work(by_index[parent.src_index].name) != "embedded"
+                and classify_work(by_index[parent.src_index].name) not in ("embedded", "rebar", "thermoliner")
                 and by_index[parent.src_index].element_kind not in ("insulation", "seam")):
             child = filled[0]
             source = by_index[child.src_index]
             name = child.name_override or source.name
-            unit = child.extra.get(3, source.unit)
             parent_source = by_index[parent.src_index]
+            work_spec = parse_concrete_spec(parent.name_override or parent_source.name)
+            resource_spec = parse_concrete_spec(name)
+            if (classify_work(parent_source.name) == 'concrete' and work_spec and resource_spec
+                    and work_spec != resource_spec):
+                flattened.extend([parent, *children])
+                continue
+            unit = child.extra.get(3, source.unit)
             same = unit == parent.extra.get(3, parent_source.unit) and abs(float(parent.volume)-float(child.volume)) < 1e-8
             detail = name if same else f'{name} ({float(child.volume):g} {unit})'
             parent = replace(parent, name_override=(parent.name_override or parent_source.name) + '; Ресурс: ' + detail,

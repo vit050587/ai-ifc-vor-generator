@@ -18,7 +18,7 @@ class WallDetectionProfile(BaseWallDetectionProfile):
 
 class HatchFinderProfile(WallDetectionProfile):
     mask_offset: float = Field(default=20, ge=0, lt=100)
-    tile_overlap: float = Field(default=60, ge=0, lt=100)
+    tile_overlap_hatchfinder: float = Field(default=60, ge=0, lt=100)
 
 class UnhatchedWallDetectionProfile(BaseWallDetectionProfile):
     image_size: int = Field(default=896, gt=0)

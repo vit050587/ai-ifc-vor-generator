@@ -1646,6 +1646,8 @@ def _get_cached_or_compute(input_excel_path: str, output_dir: str,
     start_time = time.time()
     
     df = pd.read_excel(input_excel_path)
+    from src.services.column_section import enrich_frame
+    df = enrich_frame(df, input_excel_path)
     headers = df.columns.tolist()
     rows = df.to_dict('records')
     

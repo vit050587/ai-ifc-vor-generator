@@ -146,8 +146,6 @@ def _group_header(elements: List[Element], param: Optional[str], label: Optional
 def _model_quantity(el, value, expression=None):
     source = ', '.join(filter(None, [el.guid, el.storey,
                                     el.quantity_sources.get('volume')]))
-    if expression and not re.fullmatch(r'[\d\s.eE+*/×()−-]+', expression):
-        expression = None
     return Quantity(value, expression or f'{value:g}', (source,), (el.guid,))
 
 

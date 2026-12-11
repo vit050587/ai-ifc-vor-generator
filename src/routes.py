@@ -203,6 +203,30 @@ def health_check():
     ))
 
 
+@bp.route('/api/detect-tsn-period', methods=['POST'])
+def detect_tsn_period():
+    from src.services.tsn_period import pdf_indexes, estimate_parameters
+    files = request.files.getlist('documents')
+    estimate = request.files.get('estimate')
+    if len(files) > 5:
+        return jsonify({'detail': 'Слишком много документов'}), 400
+    found = set()
+    try:
+        parameters = estimate_parameters(estimate.stream, estimate.filename) if estimate and estimate.filename else {}
+        if parameters.get('index') or parameters.get('conflict'):
+            return jsonify(parameters)
+        for document in files:
+            if not (document.filename or '').lower().endswith('.pdf'):
+                return jsonify({'detail': 'Поддерживаются только PDF'}), 400
+            found.update(pdf_indexes(document.stream))
+    except Exception:
+        logger.exception('Не удалось определить период в документе')
+        return jsonify({'detail': 'Не удалось прочитать документы'}), 400
+    if parameters.get('index') or parameters.get('conflict'):
+        return jsonify(parameters)
+    return jsonify({**parameters, 'index': next(iter(found)) if len(found) == 1 else None, 'conflict': len(found) > 1})
+
+
 @bp.route("/api/upload_ifc", methods=["POST"])
 def upload_ifc():
     """
@@ -328,6 +352,11 @@ def upload_ifc():
     if size > max_size:
         return _err(ErrorResponse(detail=f"Файл слишком большой. Максимум {max_size // (1024*1024)} МБ"), 413)
 
+    period_text = request.form.get('period_index', '').strip()
+    if period_text and (not period_text.isascii() or not period_text.isdigit() or not 1 <= int(period_text) <= 999999):
+        return _err(ErrorResponse(detail='Укажите номер индекса периода ТСН целым числом'), 400)
+    period_index = int(period_text) if period_text else None
+
     # Получаем режим обработки (ЦС или ИИ; легаси-коды KR/AR принимаются
     # как синонимы и приводятся к внутренним кодам пайплайна)
     processing_type = to_pipeline_type(request.form.get("processingType"))
@@ -387,6 +416,8 @@ def upload_ifc():
                 f, f.filename, processing_type, manual_legend=manual_legend
             )
             result["source_type"] = "pdf"
+
+        _get_manager()._update(result['session_id'], tsn_period_index=period_index, owner=current_user.get_id())
 
         # Дополнительный файл ПОС (режим ИИ): разбирается в фоне,
         # константы сохраняются в ПОС_глобальные_константы.json
@@ -964,6 +995,8 @@ def restore_session(session_id: str):
         files=current_files,
         construction_types=s.get("construction_types", {}),
         building_height=s.get("building_height"),
+        tsn_period_index=s.get("tsn_period_index"),
+        tsn_addition=s.get("tsn_addition"),
         floor_height=current_run_floor_height,
         selected_rows_count=len(s.get("selected_rows", []) or []),
         source_type=s.get("source_type"),
@@ -1054,7 +1087,7 @@ def preview_excel(session_id: str):
         return _err(ErrorResponse(detail=f"Ошибка чтения файла: {str(e)}"), 500)
 
     from .services.column_section import enrich_frame
-    df = enrich_frame(df)
+    df = enrich_frame(df, excel_path)
     headers = df.columns.tolist()
     rows = df.fillna("-").astype(str).values.tolist()
     saved_types = s.get("construction_types", {})
@@ -1241,6 +1274,22 @@ def get_works_constants(session_id: str):
     s = _get_manager().get(session_id)
     if not s:
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
+
+    if request.args.get('project_evidence') == '1':
+        from pathlib import Path
+        from src.services.typical_vor_documents import detect
+        folder = Path(_get_manager().output_folder) / session_id
+        documents = {kind: s.get(f'{kind}_file_path') for kind in ('pos', 'pz', 'pd')
+                     if s.get(f'{kind}_file_path') and Path(s[f'{kind}_file_path']).is_file()}
+        found = detect(folder / 'model.ifc', documents, folder)
+        evidence = found.get('project_evidence', {})
+        run_dir = _vor_comparison_run_dir(str(folder), session_id)
+        parameters_path = Path(run_dir) / 'Параметры_проекта_ВОР.json' if run_dir else None
+        try:
+            parameters = json.loads(parameters_path.read_text(encoding='utf-8')) if parameters_path and parameters_path.is_file() else {}
+        except (OSError, ValueError):
+            parameters = {}
+        return _pd_jsonify({'project_evidence': evidence, 'parameters': parameters, 'building_height_m': found.get('building_height_m'), 'height_source': found.get('height_source'), 'height_from_table': found.get('height_from_table', False), 'height_candidates': found.get('height_candidates', [])})
 
     from src.services.works_table_selector import get_constants_schema
 
@@ -2268,6 +2317,16 @@ def select_rows(session_id: str):
             validated_codes[str(int_key)] = str(value).strip()
         row_material_codes = validated_codes
 
+    if 'tsnPeriodIndex' in data:
+        period_text = str(data.get('tsnPeriodIndex') or '').strip()
+        addition_text = str(data.get('tsnAddition') or '').strip()
+        if period_text and (not period_text.isascii() or not period_text.isdigit() or not 1 <= int(period_text) <= 999999):
+            return _err(ErrorResponse(detail='Некорректный индекс периода ТСН'), 400)
+        if addition_text and (not addition_text.isascii() or not addition_text.isdigit() or not 1 <= int(addition_text) <= 999):
+            return _err(ErrorResponse(detail='Некорректное дополнение ТСН'), 400)
+        _get_manager()._update(session_id, tsn_period_index=int(period_text) if period_text else None,
+                               tsn_addition=int(addition_text) if addition_text else None)
+
     logger.info(f"select_rows: session={session_id}, строк={len(row_indices)}, тип={processing_type}")
 
     try:
@@ -2416,6 +2475,16 @@ def new_run(session_id: str):
                 continue
             validated_codes[str(int_key)] = str(value).strip()
         row_material_codes = validated_codes
+
+    if 'tsnPeriodIndex' in data:
+        period_text = str(data.get('tsnPeriodIndex') or '').strip()
+        addition_text = str(data.get('tsnAddition') or '').strip()
+        if period_text and (not period_text.isascii() or not period_text.isdigit() or not 1 <= int(period_text) <= 999999):
+            return _err(ErrorResponse(detail='Некорректный индекс периода ТСН'), 400)
+        if addition_text and (not addition_text.isascii() or not addition_text.isdigit() or not 1 <= int(addition_text) <= 999):
+            return _err(ErrorResponse(detail='Некорректное дополнение ТСН'), 400)
+        _get_manager()._update(session_id, tsn_period_index=int(period_text) if period_text else None,
+                               tsn_addition=int(addition_text) if addition_text else None)
 
     logger.info(f"new_run: session={session_id}, строк={len(row_indices)}, тип={processing_type}")
 
@@ -3042,11 +3111,41 @@ def export_session_estimate(session_id):
         return _pd_jsonify({"status":"none","detail":"Сначала сформируйте перечень работ"})
     try:
         session = _get_manager().get(session_id) or {}
-        result = estimate_export.build(run_dir, project_name=session.get("ifc_file_name") or session.get("original_filename") or "",
-            force=request.args.get("rebuild") == "1")
-        _get_manager().register_file(session_id, result["file"])
-        result.update(status="ready",file=estimate_export.FILENAME,
-            download_url=f"/ifc-vor/api/session/{session_id}/download/{estimate_export.FILENAME}")
+        requested = request.args.get("period_index")
+        if requested is not None:
+            if requested != "current" and (not requested.isascii() or not requested.isdigit() or not 1 <= int(requested) <= 999999):
+                raise ValueError("Укажите корректный индекс периода ТСН")
+            period_index = None if requested == "current" else int(requested)
+        else:
+            period_index = None
+        addition_text = request.args.get('addition', '').strip()
+        if addition_text and (not addition_text.isascii() or not addition_text.isdigit() or not 1 <= int(addition_text) <= 999):
+            raise ValueError('Укажите корректный номер дополнения ТСН')
+        if 'location_zone' in request.args:
+            from pathlib import Path
+            from src.services.tsn_coeffs import LOCATION_ZONES
+            from src.services.typical_vor_documents import detect
+            parameters = {key: request.args.get(key, '') for key in ('location_zone', 'work_conditions', 'budget_funding', 'conditions_notice')}
+            if parameters['location_zone'] and parameters['location_zone'] not in LOCATION_ZONES:
+                raise ValueError('Выберите корректное расположение объекта')
+            if any(parameters[key] not in ('', 'yes', 'no') for key in ('work_conditions', 'budget_funding', 'conditions_notice')):
+                raise ValueError('Выберите корректные условия проекта')
+            if parameters['work_conditions'] == 'yes' and parameters['conditions_notice'] == 'yes':
+                raise ValueError('Усложнённые условия подтверждены, но указано уведомление об их отсутствии')
+            folder = Path(base)
+            documents = {kind: session.get(f'{kind}_file_path') for kind in ('pos', 'pz', 'pd')
+                         if session.get(f'{kind}_file_path') and Path(session[f'{kind}_file_path']).is_file()}
+            evidence = detect(folder / 'model.ifc', documents, folder).get('project_evidence', {})
+            parameters['sources'] = {key: evidence[key] for key in ('work_conditions', 'budget_funding', 'conditions_notice')
+                                     if parameters[key] and key in evidence and evidence[key].get('value') == parameters[key]}
+            (Path(run_dir) / 'Параметры_проекта_ВОР.json').write_text(json.dumps(parameters, ensure_ascii=False), encoding='utf-8')
+        result = estimate_export.build_periods(run_dir, period_index, addition=int(addition_text) if addition_text else None,
+            project_name=session.get("ifc_file_name") or session.get("original_filename") or "",
+            document_paths={kind: session.get(f'{kind}_file_path') for kind in ('pos', 'pz', 'pd')})
+        result_file = result["file"]
+        _get_manager().register_file(session_id, result_file)
+        result.update(status="ready",file=os.path.basename(result_file),
+            download_url=f"/ifc-vor/api/session/{session_id}/download/{os.path.basename(result_file)}")
         return _pd_jsonify(result)
     except ValueError as exc:
         return _pd_jsonify({"status":"none","detail":str(exc)})
@@ -3055,12 +3154,39 @@ def export_session_estimate(session_id):
         return _pd_jsonify({"status":"error","detail":str(exc)}), 500
 
 
-@bp.route("/api/session/<session_id>/estimate/compare", methods=["POST"])
+@bp.route('/api/session/<session_id>/customer-estimate', methods=['POST'])
+def upload_customer_estimate(session_id):
+    from pathlib import Path
+    manager = _get_manager()
+    session = manager.get(session_id)
+    if not session or session.get('owner') != current_user.get_id():
+        return jsonify({'detail':'Сессия не найдена'}), 404
+    document = request.files.get('estimate')
+    suffix = Path(document.filename or '').suffix.lower() if document else ''
+    if suffix not in ('.pdf', '.xlsx'):
+        return jsonify({'detail':'Смета должна быть в формате PDF или XLSX'}), 400
+    from src.services.tsn_period import estimate_parameters
+    try:
+        parameters = estimate_parameters(document.stream, document.filename)
+        document.stream.seek(0)
+        folder = Path(manager.output_folder) / session_id
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ('customer_estimate' + suffix)
+        document.save(path)
+        manager._update(session_id, customer_estimate_path=str(path), customer_estimate_name=document.filename)
+        return jsonify(parameters)
+    except Exception:
+        logger.exception('Не удалось прочитать смету заказчика')
+        return jsonify({'detail':'Не удалось прочитать смету заказчика'}), 400
+
+
+@bp.route("/api/session/<session_id>/estimate/compare", methods=["GET", "PATCH"])
 def compare_session_estimate(session_id):
     """Compare a customer estimate separately from the customer's VOR."""
     from pathlib import Path
-    from tempfile import TemporaryDirectory
-    from src.services import estimate_export, estimate_comparison
+    from zipfile import BadZipFile
+    from pdfplumber.utils.exceptions import PdfminerException
+    from src.services import estimate_comparison
     manager = _get_manager()
     try:
         session = manager.get(session_id)
@@ -3068,26 +3194,40 @@ def compare_session_estimate(session_id):
         session = None
     if not session:
         return _pd_jsonify({"status": "error", "detail": "Сессия не найдена"}), 404
-    upload = request.files.get("estimate")
-    suffix = Path(upload.filename or "").suffix.lower() if upload else ""
-    if suffix not in (".xlsx", ".json", ".pdf"):
-        return _pd_jsonify({"status": "error", "detail": "Загрузите смету в формате PDF, XLSX или расчётный JSON сметы"}), 400
-    base = os.path.join(manager.output_folder, session_id)
-    run_dir = _vor_comparison_run_dir(base, session_id)
-    if not run_dir:
-        return _pd_jsonify({"status": "none", "detail": "Сначала сформируйте перечень работ"}), 400
+    if session.get('owner') and session.get('owner') != current_user.get_id():
+        return _pd_jsonify({"status": "error", "detail": "Сессия не найдена"}), 404
+    base = Path(manager.output_folder) / session_id
+    run_dir = base / 'result' if session.get('session_type') == 'typical_vor_estimate' else _vor_comparison_run_dir(str(base), session_id)
+    if not run_dir or not Path(run_dir).is_dir():
+        return _pd_jsonify({"status": "none", "detail": "Сначала сформируйте смету"}), 400
+    run_dir = Path(run_dir)
+    reviews_path = run_dir / 'Сравнение_смет_решения.json'
     try:
-        estimate_export.build(run_dir, project_name=session.get("ifc_file_name") or session.get("original_filename") or "")
-        with TemporaryDirectory(prefix="estimate_comparison_") as temporary:
-            customer_path = Path(temporary) / ("customer" + suffix)
-            upload.save(customer_path)
-            result = estimate_comparison.build(run_dir, customer_path, customer_name=Path(upload.filename).name)
-        manager.register_file(session_id, result["file"])
-        manager.register_file(session_id, result["data_file"])
-        result.update(status="ready", file=estimate_comparison.FILENAME, data_file=estimate_comparison.DATA_FILENAME,
-                      download_url=f"/ifc-vor/api/session/{session_id}/download/{estimate_comparison.FILENAME}")
+        if request.method == 'PATCH':
+            import json
+            payload = request.get_json(silent=True) or {}
+            if not isinstance(payload, dict):
+                raise ValueError('Некорректное решение экспертизы')
+            row_id, decision, comment = payload.get('rowId'), payload.get('decision'), payload.get('comment', '')
+            if not isinstance(row_id, str) or not row_id or len(row_id) > 4000 or decision not in ('Не рассмотрено', 'Согласовано', 'Требует уточнения', 'Отклонено') or not isinstance(comment, str) or len(comment) > 10000:
+                raise ValueError('Некорректное решение экспертизы')
+            from src.services.vor_generation.formation_cache import session_lock
+            with session_lock(run_dir):
+                reviews = json.loads(reviews_path.read_text(encoding='utf-8')) if reviews_path.is_file() else {}
+                reviews[row_id] = {'decision': decision, 'comment': comment}
+                temp = reviews_path.with_suffix('.tmp')
+                temp.write_text(json.dumps(reviews, ensure_ascii=False), encoding='utf-8')
+                os.replace(temp, reviews_path)
+            return _pd_jsonify({'status': 'ready'})
+        customer_path = session.get('customer_estimate_path')
+        if not customer_path:
+            customer_path = next((str(path) for path in (base/'customer_estimate.xlsx', base/'customer_estimate.pdf', base/'customer_estimate.json') if path.is_file()), None)
+        import json
+        result = estimate_comparison.interactive_report(run_dir, customer_path, session.get('customer_estimate_name'))
+        result['reviews'] = json.loads(reviews_path.read_text(encoding='utf-8')) if reviews_path.is_file() else {}
+        result['status'] = 'ready'
         return _pd_jsonify(result)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, BadZipFile, PdfminerException) as exc:
         return _pd_jsonify({"status": "error", "detail": str(exc)}), 400
     except Exception:
         logger.exception("Сравнение смет")
@@ -3722,3 +3862,248 @@ def vor_generation_preview(job_id, filename):
     except Exception as exc:
         logger.exception("Не удалось подготовить предпросмотр ВОР: %s", exc)
         return _err(ErrorResponse(detail="Ошибка чтения файла"), 500)
+
+# ---------- Смета по загруженной типовой ВОР ----------
+@bp.route('/api/typical-vor-estimate', methods=['POST'])
+def start_typical_vor_estimate():
+    import uuid
+    from datetime import datetime, timezone
+    from pathlib import Path
+    upload = request.files.get('vor')
+    prepare_only = request.form.get('prepare_only') == '1'
+    extension = Path(upload.filename or '').suffix.lower() if upload else ''
+    if extension not in ('.pdf', '.xlsx'):
+        return jsonify({'detail': 'Загрузите ВОР в формате PDF или XLSX'}), 400
+    documents = {}
+    customer = request.files.get('estimate')
+    if customer and customer.filename and Path(customer.filename).suffix.lower() not in ('.pdf', '.xlsx'):
+        return jsonify({'detail':'Смета заказчика должна быть в формате PDF или XLSX'}), 400
+    for key, label in (('pos', 'ПОС'), ('pz', 'ПЗ'), ('pd', 'ПД')):
+        document = request.files.get(key)
+        if document and document.filename:
+            if Path(document.filename).suffix.lower() != '.pdf':
+                return jsonify({'detail': f'Файл {label} должен быть в формате PDF'}), 400
+            documents[key] = document
+    height_text = request.form.get('building_height_m', '').strip().replace(',', '.')
+    try:
+        building_height_m = float(height_text) if height_text else None
+        if building_height_m is not None and not 0 < building_height_m < 1000:
+            raise ValueError
+    except ValueError:
+        return jsonify({'detail': 'Укажите высоту здания в метрах: число больше 0 и меньше 1000'}), 400
+    period_mode = request.form.get('period_mode', '').strip()
+    if period_mode not in ('', 'current'):
+        return jsonify({'detail': 'Неизвестный режим выбора периода'}), 400
+    period_text = request.form.get('period_index', '').strip()
+    if period_mode == 'current' and period_text:
+        return jsonify({'detail': 'Выберите текущий период или укажите индекс'}), 400
+    if period_text and (not period_text.isascii() or not period_text.isdigit() or not 1 <= int(period_text) <= 999999):
+        return jsonify({'detail': 'Укажите номер индекса периода ТСН целым числом'}), 400
+    period_index = int(period_text) if period_text else None
+    if not prepare_only and period_index is None and period_mode != 'current' and extension == '.xlsx':
+        from src.services.typical_vor_estimate import estimate_period_index
+        try:
+            period_index = estimate_period_index(upload.stream)
+        except Exception:
+            return jsonify({'detail': 'Не удалось прочитать XLSX. Проверьте файл и попробуйте снова'}), 400
+        finally:
+            upload.stream.seek(0)
+    if not prepare_only and period_index is None and period_mode != 'current':
+        return jsonify({'detail': 'Не удалось однозначно определить период из сметы. Введите номер индекса ТСН'}), 400
+    manager = _get_manager()
+    job_id = str(uuid.uuid4())
+    folder = Path(manager.output_folder) / job_id
+    folder.mkdir(parents=True)
+    source = folder / ('vor' + extension)
+    upload.save(source)
+    customer_path = None
+    if customer and customer.filename:
+        customer_path = folder / ('customer_estimate' + Path(customer.filename).suffix.lower())
+        customer.save(customer_path)
+    document_paths = {}
+    for key, document in documents.items():
+        document_paths[key] = folder / f'{key}.pdf'
+        document.save(document_paths[key])
+    owner = current_user.get_id()
+    session = {'session_id': job_id, 'session_type': 'typical_vor_estimate',
+               'source_type': 'typical_vor_estimate', 'created_at': datetime.now(timezone.utc).isoformat(),
+               'status': 'processing', 'processing_type': 'KR', 'ifc_file_name': upload.filename,
+               'title': upload.filename, 'owner': owner, 'files': [], 'has_results': False,
+               'progress': 0, 'progress_message': 'Подготовка документов',
+               'uploaded_documents': {key: document.filename for key, document in documents.items()},
+               'customer_estimate_name': customer.filename if customer_path else None}
+    with manager._state_lock:
+        manager._sessions[job_id] = session
+        manager._save()
+
+    def run():
+        try:
+            from src.services.typical_vor_estimate import build
+            if document_paths:
+                from src.services.typical_vor_documents import parse
+                manager._update(job_id, progress=5, progress_message='Разбор проектных документов')
+                parse(document_paths, folder, progress=lambda message: manager._update(job_id, progress_message=message))
+            if prepare_only:
+                from src.services.typical_vor_documents import detect
+                manager._update(job_id, progress=90, progress_message='Определение высоты и периода')
+                detected = detect(source, document_paths, folder)
+                if customer_path:
+                    from src.services.tsn_period import estimate_parameters
+                    with customer_path.open('rb') as stream:
+                        parameters = estimate_parameters(stream, customer_path.name)
+                    detected.update(period_index=parameters['index'], addition=parameters['addition'],
+                                    period_source='смета заказчика' if parameters['index'] else 'в смете заказчика не найден',
+                                    addition_conflict=parameters['addition_conflict'], period_conflict=parameters['conflict'])
+                manager._update(job_id, status='awaiting_input', progress=100,
+                                progress_message='Документы обработаны. Проверьте параметры.', detected=detected)
+                return
+            result = build(source, folder / 'result', period_index=period_index,
+                           progress=lambda value, message: manager._update(job_id, progress=value, progress_message=message),
+                           **({'building_height_m': building_height_m} if building_height_m is not None else {}))
+            target = Path(result['file'])
+            manager._update(job_id, status='completed', has_results=True, progress=100,
+                            progress_message='Смета сформирована', unresolved=result['unresolved'],
+                            missing_codes=result['missing_codes'], estimate_warnings=len(result.get('warnings', [])), period=result.get('period'),
+                            files=[{'path': str(target), 'filename': target.name, 'size': target.stat().st_size}])
+        except Exception as exc:
+            logger.exception('Ошибка формирования сметы по типовой ВОР')
+            manager._update(job_id, status='error', error=str(exc), progress_message='Ошибка формирования сметы')
+
+    threading.Thread(target=run, daemon=True).start()
+    return jsonify({'id': job_id, 'status': 'processing'}), 202
+
+
+@bp.route('/api/typical-vor-estimate/<job_id>', methods=['GET'])
+def typical_vor_estimate_status(job_id):
+    from pathlib import Path
+    manager = _get_manager()
+    job = manager.get(job_id)
+    if not job or job.get('session_type') != 'typical_vor_estimate' or job.get('owner') != current_user.get_id():
+        return jsonify({'detail': 'Задача не найдена'}), 404
+    status = 'ready' if job['status'] == 'completed' else job['status']
+    period = job.get('period')
+    if isinstance(period, dict):
+        period = period.get('title')
+    detected = job.get('detected')
+    if detected and 'height_candidates' not in detected:
+        from src.services.typical_vor_documents import height_candidates
+        detected = {**detected, 'height_candidates': height_candidates(Path(manager.output_folder) / job_id)}
+    if detected and detected.get('evidence_version') != 2 and status != 'processing':
+        folder = Path(manager.output_folder) / job_id
+        source = next((path for path in (folder/'vor.xlsx', folder/'vor.pdf') if path.is_file()), None)
+        documents = {key: folder / (key + '.pdf') for key in ('pos', 'pz', 'pd') if (folder / (key + '.pdf')).is_file()}
+        if source:
+            try:
+                from src.services.typical_vor_documents import detect
+                refreshed = detect(source, documents, folder)
+                detected = {**detected, 'project_evidence': refreshed.get('project_evidence', detected.get('project_evidence', {})), 'evidence_version': 2}
+                manager._update(job_id, detected=detected)
+            except Exception:
+                logger.exception('Не удалось восстановить основания из проектных документов')
+    return jsonify({'status': status, 'detail': job.get('error'), 'unresolved': job.get('unresolved', 0),
+                    'missing_codes': job.get('missing_codes', []), 'estimate_warnings': job.get('estimate_warnings', 0), 'period': period,
+                    'report_error': job.get('report_error'),
+                    'progress': job.get('progress', 0), 'progress_message': job.get('progress_message', ''),
+                    'detected': detected, 'source_name': job.get('ifc_file_name'),
+                    'parameters': job.get('estimate_parameters', {}), 'customer_estimate_name': job.get('customer_estimate_name'),
+                    'documents': job.get('uploaded_documents') or {key: key.upper() + '.pdf' for key in ('pos', 'pz', 'pd')
+                        if (Path(manager.output_folder) / job_id / (key + '.pdf')).is_file()}})
+
+
+@bp.route('/api/typical-vor-estimate/<job_id>/calculate', methods=['POST'])
+def calculate_typical_vor_estimate(job_id):
+    from pathlib import Path
+    manager = _get_manager()
+    job = manager.get(job_id)
+    if not job or job.get('session_type') != 'typical_vor_estimate' or job.get('owner') != current_user.get_id():
+        return jsonify({'detail':'Задача не найдена'}), 404
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'detail':'Неверные параметры расчёта'}), 400
+    try:
+        raw_height = str(data.get('building_height_m') or '').strip().replace(',', '.')
+        height = float(raw_height) if raw_height else None
+        if height is not None and not 0 < height < 1000:
+            raise ValueError
+    except ValueError:
+        return jsonify({'detail':'Укажите высоту здания в метрах: число больше 0 и меньше 1000'}), 400
+    from src.services.tsn_coeffs import LOCATION_ZONES
+    location_zone = data.get('location_zone') or ''
+    if not isinstance(location_zone, str) or (location_zone and location_zone not in LOCATION_ZONES):
+        return jsonify({'detail':'Выберите корректное расположение объекта'}), 400
+    project_conditions = {key: data.get(key) or '' for key in ('work_conditions', 'budget_funding', 'conditions_notice')}
+    if any(not isinstance(value, str) or value not in ('', 'yes', 'no') for value in project_conditions.values()):
+        return jsonify({'detail':'Выберите корректные условия проекта'}), 400
+    if project_conditions['work_conditions'] == 'yes' and project_conditions['conditions_notice'] == 'yes':
+        return jsonify({'detail':'Противоречие: условия подтверждены, но указано уведомление об их отсутствии. Проверьте ответы перед расчётом.'}), 400
+    mode = data.get('period_mode') or ''
+    raw_index = str(data.get('period_index') or '').strip()
+    raw_addition = str(data.get('addition') or '').strip()
+    if raw_addition and (not raw_addition.isascii() or not raw_addition.isdigit() or not 1 <= int(raw_addition) <= 999):
+        return jsonify({'detail':'Укажите корректный номер дополнения ТСН'}), 400
+    if mode not in ('', 'current') or (mode == 'current' and raw_index) or (raw_index and (not raw_index.isascii() or not raw_index.isdigit() or not 1 <= int(raw_index) <= 999999)):
+        return jsonify({'detail':'Выберите текущий период или укажите номер индекса ТСН'}), 400
+    if not raw_index and mode != 'current':
+        return jsonify({'detail':'Укажите номер индекса ТСН или выберите текущий период'}), 400
+    with manager._state_lock:
+        current = manager._sessions.get(job_id)
+        if not current or not (current.get('status') == 'awaiting_input' or
+                               (current.get('status') == 'error' and current.get('detected'))):
+            return jsonify({'detail':'Документы ещё не обработаны или расчёт уже запущен'}), 409
+        current.update(status='processing', progress=20, progress_message='Подготовка сметы', error=None,
+                       estimate_parameters={'building_height_m': height, 'period_mode': mode,
+                                            'period_index': int(raw_index) if raw_index else None,
+                                            'addition': int(raw_addition) if raw_addition else None,
+                                            'location_zone': location_zone, **project_conditions})
+        manager._save()
+    evidence = (job.get('detected') or {}).get('project_evidence') or {}
+    project_conditions['sources'] = {key: evidence[key] for key, value in project_conditions.items()
+                                     if value and isinstance(evidence.get(key), dict) and evidence[key].get('value') == value}
+    folder = Path(manager.output_folder) / job_id
+    source = next((p for p in (folder/'vor.xlsx', folder/'vor.pdf') if p.is_file()), None)
+    def run():
+        try:
+            from src.services.typical_vor_estimate import build
+            if source is None:
+                raise ValueError('Исходная ВОР не найдена')
+            result = build(source, folder/'result', period_index=int(raw_index) if raw_index else None,
+                           building_height_m=height, location_zone=location_zone, project_conditions=project_conditions,
+                           progress=lambda value, message: manager._update(job_id, progress=min(75, int(value * 75 / 95)), progress_message=message))
+            from src.services import estimate_export, estimate_comparison
+            import json
+            selected_data = json.loads((folder/'result'/estimate_export.DATA_FILENAME).read_text(encoding='utf-8'))
+            combined = estimate_export.build_periods(folder/'result', int(raw_index) if raw_index else None,
+                addition=int(raw_addition) if raw_addition else None, project_name=source.stem, selected_data=selected_data,
+                progress=lambda step, total, message: manager._update(job_id, progress=75 + int(20 * step / total), progress_message=message))
+            result.update(combined)
+            manager._update(job_id, progress=97, progress_message='Подготовка итогового отчёта по сметам')
+            customer_path = next((p for p in (folder/'customer_estimate.xlsx', folder/'customer_estimate.pdf', folder/'customer_estimate.json') if p.is_file()), None)
+            report_error = None
+            try:
+                estimate_comparison.interactive_report(folder/'result', customer_path, job.get('customer_estimate_name'))
+            except Exception:
+                logger.exception('Не удалось подготовить итоговый отчёт по сметам')
+                report_error = 'Не удалось подготовить итоговый отчёт; попробуйте открыть его повторно.'
+            target = Path(result['file'])
+            period = result.get('period')
+            if isinstance(period, dict):
+                period = period.get('title')
+            manager._update(job_id, status='completed', has_results=True, progress=100,
+                            progress_message='Смета сформирована', unresolved=result['unresolved'],
+                            missing_codes=result['missing_codes'], estimate_warnings=len(result.get('warnings', [])),
+                            report_error=report_error, period=period, files=[{'path':str(target), 'filename':target.name, 'size':target.stat().st_size}])
+        except Exception as exc:
+            logger.exception('Ошибка формирования сметы по типовой ВОР')
+            manager._update(job_id, status='error', error=str(exc), progress_message='Ошибка формирования сметы')
+    threading.Thread(target=run, daemon=True).start()
+    return jsonify({'id':job_id, 'status':'processing'}), 202
+
+
+@bp.route('/api/typical-vor-estimate/<job_id>/download', methods=['GET'])
+def typical_vor_estimate_download(job_id):
+    job = _get_manager().get(job_id)
+    if not job or job.get('session_type') != 'typical_vor_estimate' or job.get('owner') != current_user.get_id():
+        return jsonify({'detail': 'Задача не найдена'}), 404
+    if job['status'] != 'completed' or not job.get('files'):
+        return jsonify({'detail': 'Смета ещё не готова'}), 409
+    return send_file(job['files'][0]['path'], as_attachment=True, download_name='Смета_по_типовой_ВОР.xlsx')

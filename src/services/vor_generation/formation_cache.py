@@ -79,6 +79,10 @@ def save(folder, key, result):
     if result.get('aiReasonSummary', {}).get('failed', 0) or result.get('documentImport',{}).get('status')=='partial':
         return
     paths = [result['file'], *[item['file'] for item in result['source_files']]]
+    from ..final_report import SECTION_SNAPSHOT
+    section_file = Path(folder) / SECTION_SNAPSHOT
+    if section_file.is_file():
+        paths.append(str(section_file))
     paths.extend(str(Path(path).with_suffix('.model-links.json')) for path in list(paths)
                  if Path(path).with_suffix('.model-links.json').is_file())
     payload = {'key':key,'result':result,'artifacts':{str(path):digest(path) for path in paths}}
