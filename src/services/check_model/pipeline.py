@@ -3,11 +3,14 @@
 На вход подаётся каталог сессии, в котором уже сформирован сырой дамп IFC
 (``IFC_исходные_параметры.json``). Пайплайн:
 
-1. читает требования из ``data/parametrs_name.json``;
+1. читает требования КР из ``data/kr_cim_attributes_rev5.1.json``;
 2. для каждого IFC-класса выбирает набор требований;
-3. просит LLM сопоставить требуемые параметры с колонками модели;
-4. дополняет каждый элемент требуемыми параметрами (``RUS_*``);
-5. сохраняет результат и отчёт в каталог сессии.
+3. сопоставляет требуемые параметры с колонками модели детерминированными
+   правилами;
+4. дополняет каждый элемент требуемыми параметрами (``RUS_*``) и проверяет
+   их заполненность и качество значений;
+5. сверяет класс IFC железобетонных стен и колонн с геометрией сечения;
+6. сохраняет результат и отчёт в каталог сессии.
 """
 
 from __future__ import annotations
@@ -17,29 +20,34 @@ import os
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
 
 from src.core.logger import setup_logger
+from src.services.structural_classification import LABELS, assess
 
-from .llm_client import CheckModelLLM
 from .mapping import (
     MappingEntry,
-    MappingResult,
     apply_mapping,
-    build_mapping,
-    mapping_to_json,
+    deterministic_mapping,
+    model_columns,
 )
 from .requirements import (
     Requirement,
+    attribute_applies,
     element_mssk_code,
+    element_set_names,
     group_by_ifc_class,
     iter_required_attributes,
     load_requirements,
+    mssk_code_hint,
+    mssk_code_valid,
     row_text,
     select_requirement,
 )
+from .values import value_issue
+from .summary import build_summary
 
 logger = setup_logger(__name__)
 
@@ -47,7 +55,6 @@ RAW_DUMP_JSON = "IFC_исходные_параметры.json"
 CHECK_MODEL_RESULT_JSON = "Проверка_ЦИМ_модели.json"
 CHECK_MODEL_RESULT_XLSX = "Проверка_ЦИМ_модели.xlsx"
 CHECK_MODEL_REPORT_JSON = "Проверка_ЦИМ_модели_отчет.json"
-CHECK_MODEL_MAPPING_JSON = "Сопоставление_параметров.json"
 
 # Фактические IFC-классы, которые наследуются от классов из справочника.
 # Проектировщики выгружают как «обычные», так и *StandardCase/*ElementedCase
@@ -67,29 +74,46 @@ _CLASS_ALIASES = {
 # точному наименованию элемента из справочника.
 _PROXY_CLASSES = {"IfcBuildingElementProxy"}
 
+# Параметры заводского изготовления: замечания по ним показываются в
+# рекомендациях, но не влияют на вывод о соответствии модели.
+ADVISORY_ATTRIBUTES = frozenset({"RUS_Standard", "RUS_SerialNumber"})
+
+# Ожидаемые класс IFC и код МССК для вида конструкции по геометрии сечения.
+_KIND_TARGET = {
+    "wall": ("IfcWall", "ЭЛ 30 10 15"),
+    "column": ("IfcColumn", "ЭЛ 30 16 40"),
+    "pylon": ("IfcColumn", "ЭЛ 30 16 50"),
+}
+
 ProgressCallback = Callable[[int, str], None]
+
+
+def _geometry_kind(row: Dict[str, Any], values: Dict[str, Any]) -> Optional[str]:
+    """Вид железобетонного элемента по геометрии сечения (``None`` — не определить).
+
+    Расхождение IFC-класса с геометрией разбирает проверка 5.3, поэтому в
+    проверке кода МССК такие элементы не учитываются.
+    """
+    material = str(values.get("RUS_MSSK_Material_Code") or "")
+    if not material.replace(" ", "").upper().startswith("СТ0015"):
+        return None
+    check = assess({**row, **values})
+    if not check or check.get("status") != "conflict":
+        return None
+    return "column" if check["candidates"][0] in ("column", "pylon") else "wall"
+
+
+def _target_mssk_code(requirement: Requirement) -> str:
+    """Код МССК требования с названием элемента: «ЭЛ 30 10 15» для стены."""
+    element = requirement.element.strip().casefold()
+    for allowed in requirement.mssk_codes:
+        if mssk_code_hint(allowed).split(",")[0].strip().casefold() == element:
+            return allowed
+    return requirement.mssk_codes[0] if requirement.mssk_codes else ""
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _is_llm_unavailable(error: Optional[str]) -> bool:
-    """True, если ошибка LLM означает недоступность сервиса (а не промпта)."""
-    if not error:
-        return False
-    text = error.lower()
-    return any(
-        marker in text
-        for marker in (
-            "llm недоступна",
-            "connection",
-            "connect",
-            "timed out",
-            "timeout",
-            "max retries",
-        )
-    )
 
 
 def _requirement_class(ifc_class: str, grouped: Dict[str, List[Requirement]]) -> Optional[str]:
@@ -161,7 +185,8 @@ def _write_xlsx(
     path: Path,
     rows: List[Dict[str, Any]],
     columns: List[str],
-    *, audits=(), raw_rows=(), requirements=None, meanings=(),
+    *,
+    report: Optional[Dict[str, Any]] = None,
 ) -> None:
     full_rows = [{column: row.get(column, "") for column in columns} for row in rows]
     frame = pd.DataFrame(full_rows, columns=columns)
@@ -169,47 +194,130 @@ def _write_xlsx(
         frame = frame.fillna("")
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         frame.to_excel(writer, sheet_name="Проверка_ЦИМ", index=False)
-        if requirements is not None:
-            from .field_audit import write
-            write(writer.book, audits, raw_rows, requirements, meanings)
+        if report is not None:
+            _write_summary_sheets(writer.book, report)
+            # «Итог» и «Рекомендации» — первыми: пользователь открывает их
+            # сразу, подробные листы остаются следом.
+            for title, position in (("Итог", 0), ("Рекомендации", 1)):
+                index = writer.book.sheetnames.index(title)
+                writer.book.move_sheet(title, offset=position - index)
+
+
+def _write_summary_sheets(book, report: Dict[str, Any]) -> None:
+    """Листы «Итог» и «Рекомендации» — понятный отчёт для пользователя."""
+    from openpyxl.styles import Alignment
+
+    summary = book.create_sheet("Итог")
+    summary.append(["Проверка ЦИМ модели (КР)"])
+    summary.append(["Источник требований", report.get("requirements_source", "")])
+    summary.append(["Вывод", report.get("verdict_text", "")])
+    # Вывод — многострочный: без переноса Excel покажет его одной строкой.
+    summary.cell(row=summary.max_row, column=2).alignment = Alignment(
+        wrap_text=True, vertical="top"
+    )
+    summary.append(["Элементов в моделях", report.get("elements_total", 0)])
+    summary.append(["Проверено элементов", report.get("elements_checked", 0)])
+    summary.append(["Вне области проверки (элементов)", report.get("elements_skipped", 0)])
+    summary.append(["Требуемых значений", report.get("required_values", 0)])
+    summary.append(["Заполнено значений", report.get("filled_values", 0)])
+    summary.append(["Не заполнено значений", report.get("empty_values", 0)])
+    summary.append(["Некорректных значений", report.get("invalid_values", 0)])
+    summary.append(["Рекомендательных замечаний (не влияют на вывод)", report.get("advisory_values", 0)])
+    summary.append(["Замечаний по наборам атрибутов", len(report.get("set_issues") or [])])
+    summary.append(["Замечаний по коду МССК", len(report.get("mssk_issues") or [])])
+    summary.append([
+        "Замечаний по классу IFC (геометрия сечения)",
+        len(report.get("class_issues") or []),
+    ])
+    for name, count in (report.get("skipped_classes") or {}).items():
+        summary.append([f"Класс вне требований КР: {name}", count])
+    for item in report.get("source_files") or []:
+        summary.append([f"Файл: {item.get('name')}", item.get("elements", 0)])
+    summary.column_dimensions["A"].width = 46
+    summary.column_dimensions["B"].width = 90
+
+    rec = book.create_sheet("Рекомендации")
+    rec.append([
+        "Проверка", "Класс IFC", "Требования", "Элемент ЦИМ", "Параметр / набор",
+        "Характеристика", "Ед. изм.", "Замечаний", "Проверено",
+        "Примеры элементов", "Рекомендация",
+    ])
+    for item in report.get("recommendations") or []:
+        rec.append([
+            item.get("check", ""),
+            item.get("ifc_class", ""),
+            item.get("code", ""),
+            item.get("element", ""),
+            item.get("parameter", ""),
+            item.get("characteristic", ""),
+            item.get("unit") or "",
+            item.get("missing", 0),
+            item.get("applicable", 0),
+            ", ".join(
+                (example.get("name") or example.get("guid") or "")
+                + (
+                    f" ({example['guid']})"
+                    if example.get("name") and example.get("guid")
+                    else ""
+                )
+                + (f" = {example['value']}" if example.get("value") is not None else "")
+                for example in item.get("examples") or []
+            ),
+            item.get("recommendation", ""),
+        ])
+    for key, width in (
+        ("A", 20), ("B", 22), ("C", 12), ("D", 24), ("E", 32), ("F", 32),
+        ("G", 10), ("H", 14), ("I", 12), ("J", 46), ("K", 90),
+    ):
+        rec.column_dimensions[key].width = width
+    rec.freeze_panes = "A2"
+    rec.auto_filter.ref = rec.dimensions
 
 
 def _count_filled(
     requirement: Requirement,
     values_by_row: List[Dict[str, Any]],
-) -> Dict[str, int]:
-    """Посчитать заполненные значения по каждому требуемому параметру."""
-    result: Dict[str, int] = {}
+) -> tuple[Dict[str, int], Dict[str, int]]:
+    """Посчитать заполненные значения и число применимых элементов.
+
+    Возвращает ``(filled, applicable)``: сколько элементов имеют значение и
+    сколько элементов параметр вообще требуется (условия справочника
+    ограничивают часть параметров по коду материала и способу возведения).
+    """
+    filled: Dict[str, int] = {}
+    applicable: Dict[str, int] = {}
     for attribute in requirement.attributes:
-        result[attribute.name] = sum(
-            1
-            for values in values_by_row
-            if values.get(attribute.name) not in (None, "")
-        )
-    return result
+        total = 0
+        count = 0
+        for values in values_by_row:
+            if not attribute_applies(attribute, values):
+                continue
+            total += 1
+            if values.get(attribute.name) not in (None, ""):
+                count += 1
+        filled[attribute.name] = count
+        applicable[attribute.name] = total
+    return filled, applicable
 
 
 def run_check_model(
     session_dir: str,
     *,
     progress: Optional[ProgressCallback] = None,
-    llm: Any = None,
-    use_llm: Optional[bool] = None,
     class_totals: Optional[Dict[str, int]] = None,
+    source_files: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     """Выполнить проверку ЦИМ модели в каталоге сессии.
 
     Args:
         session_dir: каталог сессии с ``IFC_исходные_параметры.json``.
         progress: необязательный callback ``(percent, message)``.
-        llm: необязательный клиент LLM (для тестов). ``None`` — создать
-            :class:`CheckModelLLM`; ``False`` — не использовать LLM.
-        use_llm: принудительно включить/выключить LLM. По умолчанию
-            управляется переменной окружения ``CHECK_MODEL_USE_LLM``.
         class_totals: необязательная карта «IFC-класс → количество элементов
             этого класса в файле IFC» (считается по открытой модели до
             выгрузки дампа). Если не передана, количество берётся из сырого
             дампа. Нужна, чтобы в отчёте показать «проверено X из Y».
+        source_files: необязательная карта «имя файла → элементов в дампе».
+            По умолчанию берётся из колонки ``Файл`` сырого дампа.
 
     Returns:
         Отчёт о проверке (он же сохраняется в
@@ -226,27 +334,15 @@ def run_check_model(
                 logger.debug("Ошибка callback прогресса", exc_info=True)
 
     report_progress(45, "Чтение параметров элементов IFC...")
-    from .field_meaning import is_bbox
-    raw_rows = [{key: value for key, value in row.items() if not is_bbox(key)}
-                for row in _read_raw_dump(session_path)]
+    # Габариты bbox — служебные колонки дампа, в отчёт они не нужны.
+    raw_rows = [
+        {key: value for key, value in row.items() if "bbox" not in str(key).casefold()}
+        for row in _read_raw_dump(session_path)
+    ]
 
     requirements = load_requirements()
     grouped = group_by_ifc_class(requirements)
     required_attributes = iter_required_attributes(requirements.values())
-
-    if use_llm is None:
-        use_llm = os.getenv("CHECK_MODEL_USE_LLM", "1").strip().lower() not in (
-            "0",
-            "false",
-            "no",
-            "off",
-        )
-
-    llm_client = None
-    if use_llm:
-        llm_client = llm if llm is not None else CheckModelLLM()
-        if llm_client is False:
-            llm_client = None
 
     # 1. Распределяем элементы по наборам требований.
     report_progress(50, "Определение требований по IFC-классам...")
@@ -255,20 +351,22 @@ def run_check_model(
     dump_class_counts: Dict[str, int] = {}
     for row in raw_rows:
         ifc_class = str(row.get("IfcClass") or "")
-        requirement_class = _requirement_class(ifc_class, grouped)
-        if requirement_class:
-            requirement = select_requirement(row, grouped[requirement_class])
-        elif ifc_class in _PROXY_CLASSES:
-            # Класс-заглушка: требования определяются по коду МССК/названию.
+        if ifc_class in _PROXY_CLASSES:
+            # Класс-заглушка: требования определяются по коду МССК/названию
+            # (в т.ч. В.15, где IfcBuildingElementProxy указан вторым классом).
             requirement = _infer_proxy_requirement(row, requirements)
             if requirement is None:
                 skipped_classes[ifc_class] = skipped_classes.get(ifc_class, 0) + 1
                 continue
         else:
-            skipped_classes[ifc_class or "—"] = (
-                skipped_classes.get(ifc_class or "—", 0) + 1
-            )
-            continue
+            requirement_class = _requirement_class(ifc_class, grouped)
+            if requirement_class:
+                requirement = select_requirement(row, grouped[requirement_class])
+            else:
+                skipped_classes[ifc_class or "—"] = (
+                    skipped_classes.get(ifc_class or "—", 0) + 1
+                )
+                continue
         dump_class_counts[requirement.ifc_class] = (
             dump_class_counts.get(requirement.ifc_class, 0) + 1
         )
@@ -282,11 +380,8 @@ def run_check_model(
         group["rows"].append(row)
 
     total_groups = max(1, len(groups))
-    mappings: Dict[str, MappingResult] = {}
+    mappings: Dict[str, Dict[str, MappingEntry]] = {}
     values_by_code: Dict[str, List[Dict[str, Any]]] = {}
-    audits_by_code = {}
-    llm_disabled = llm_client is None
-    llm_errors: Dict[str, str] = {}
 
     # 2. Строим карту параметров и заполняем значения.
     for index, (code, group) in enumerate(sorted(groups.items()), start=1):
@@ -298,46 +393,27 @@ def run_check_model(
             f"({requirement.element})...",
         )
 
-        if llm_disabled:
-            mapping_result = build_mapping(requirement, rows, llm=None)
-        else:
-            mapping_result = build_mapping(requirement, rows, llm=llm_client)
-            if mapping_result.llm_error:
-                llm_errors[code] = mapping_result.llm_error
-                if _is_llm_unavailable(mapping_result.llm_error):
-                    llm_disabled = True
-                    logger.warning(
-                        "LLM недоступна — дальнейшие классы обрабатываются "
-                        "детерминированными правилами"
-                    )
-
-        mappings[code] = mapping_result
-        from .field_audit import explain
-        from .mapping import deterministic_mapping
-        baseline = deterministic_mapping(requirement, mapping_result.candidates)
-        values_by_code[code], audits_by_code[code] = [], []
-        for row in rows:
-            traces = {}
-            values_by_code[code].append(apply_mapping(requirement, mapping_result.mapping, row, traces=traces))
-            for name, trace in traces.items():
-                trace['selection'] = ('Сопоставление предложено моделью; соответствие смыслу параметра требует проверки.'
-                                      if mapping_result.llm_used and mapping_result.mapping.get(name) != baseline.get(name)
-                                      else 'Источник выбран правилом сопоставления: порядок шаблонов имени, затем приоритет типа исходной колонки.')
-            audits_by_code[code].append({'guid': row.get('GlobalId', ''), 'fields': explain(requirement, row, traces)})
+        columns = model_columns(rows, exclude=requirement.attribute_names)
+        mappings[code] = deterministic_mapping(requirement, columns)
+        values_by_code[code] = [
+            apply_mapping(requirement, mappings[code], row) for row in rows
+        ]
 
     # 3. Формируем итоговые строки.
     report_progress(86, "Формирование результата проверки...")
     required_names = [attribute.name for attribute in required_attributes]
     result_rows: List[Dict[str, Any]] = []
     class_stats: Dict[str, Dict[str, Any]] = {}
+    requirement_by_class: Dict[str, Requirement] = {}
 
     for code, group in sorted(groups.items()):
         requirement: Requirement = group["requirement"]
         rows: List[Dict[str, Any]] = group["rows"]
         values_by_row = values_by_code.get(code, [])
-        filled = _count_filled(requirement, values_by_row)
+        filled, applicable = _count_filled(requirement, values_by_row)
 
         class_key = requirement.ifc_class
+        requirement_by_class[class_key] = requirement
         stats = class_stats.setdefault(
             class_key,
             {
@@ -354,12 +430,10 @@ def run_check_model(
             "elements": len(rows),
             "attributes": requirement.attribute_names,
             "filled": filled,
+            "applicable": applicable,
             "missing": {
-                name: len(rows) - count for name, count in filled.items()
+                name: applicable[name] - count for name, count in filled.items()
             },
-            "llm_used": mappings[code].llm_used,
-            "from_cache": mappings[code].from_cache,
-            "llm_error": mappings[code].llm_error,
         }
 
         for row, values in zip(rows, values_by_row):
@@ -382,7 +456,10 @@ def run_check_model(
     for class_key, stats in class_stats.items():
         total = None
         if class_totals:
-            total = class_totals.get(class_key)
+            total = sum(
+                int(class_totals.get(item, 0))
+                for item in requirement_by_class[class_key].ifc_classes
+            ) or None
         if total is None:
             total = dump_class_counts.get(class_key, stats["elements"])
         # Проверенных не может быть больше, чем есть в файле (страховка от
@@ -408,74 +485,460 @@ def run_check_model(
         if column not in service_columns and column not in required_names
     ] + service_columns + required_names
 
-    # 5. Сохраняем файлы.
-    report_progress(92, "Сохранение результата проверки...")
-    result_json_path = session_path / CHECK_MODEL_RESULT_JSON
-    result_xlsx_path = session_path / CHECK_MODEL_RESULT_XLSX
-    mapping_path = session_path / CHECK_MODEL_MAPPING_JSON
-    report_path = session_path / CHECK_MODEL_REPORT_JSON
-
-    _write_json(result_json_path, result_rows)
-    audits = [audit for code in sorted(groups) for audit in audits_by_code[code]]
-    from .field_meaning import analyse
-    expected = {name for requirement in requirements.values() for name in requirement.attribute_names}
-    meanings = analyse(raw_rows, expected)
-    _write_xlsx(result_xlsx_path, result_rows, ordered_columns, audits=audits,
-                raw_rows=raw_rows, requirements=requirements, meanings=meanings)
-
-    mapping_payload: Dict[str, Any] = {}
-    for code, mapping_result in sorted(mappings.items()):
-        requirement = groups[code]["requirement"]
-        mapping_payload[code] = {
-            "ifc_class": requirement.ifc_class,
-            "element": requirement.element,
-            "section": requirement.section,
-            "llm_used": mapping_result.llm_used,
-            "from_cache": mapping_result.from_cache,
-            "llm_error": mapping_result.llm_error,
-            "mapping": mapping_to_json(mapping_result.mapping),
-            "elements": audits_by_code[code],
-        }
-    _write_json(mapping_path, mapping_payload)
-
-    # 6. Отчёт.
+    # 5. Сводка, вердикт и рекомендации для пользователя.
     required_values = 0
     filled_values = 0
-    for code, group in groups.items():
-        requirement = group["requirement"]
+    recommendations: List[Dict[str, Any]] = []
+    set_issues: List[Dict[str, Any]] = []
+    mssk_issues: List[Dict[str, Any]] = []
+    class_issues: List[Dict[str, Any]] = []
+    value_issues: List[Dict[str, Any]] = []
+    advisory_empty = 0
+    advisory_required = 0
+
+    def examples_of(rows: List[Dict[str, Any]], predicate) -> List[Dict[str, str]]:
+        return [
+            {
+                "guid": row.get("GlobalId", ""),
+                "name": row.get("Name", ""),
+                "file": row.get("Файл", ""),
+            }
+            for row in rows
+            if predicate(row)
+        ][:5]
+
+    def bad_value_examples(
+        items: List[tuple], limit: int = 5
+    ) -> List[Dict[str, str]]:
+        return [
+            {
+                "guid": row.get("GlobalId", ""),
+                "name": row.get("Name", ""),
+                "file": row.get("Файл", ""),
+                "value": value,
+            }
+            for row, value, _reason in items[:limit]
+        ]
+
+    for code, group in sorted(groups.items()):
+        requirement: Requirement = group["requirement"]
+        rows: List[Dict[str, Any]] = group["rows"]
         values_by_row = values_by_code.get(code, [])
-        required_values += len(requirement.attributes) * len(values_by_row)
-        filled_values += sum(
-            1
-            for values in values_by_row
+        stats = class_stats[requirement.ifc_class]["requirements"][code]
+        required_values += sum(stats["applicable"].values())
+        filled_values += sum(stats["filled"].values())
+        advisory_empty += sum(
+            stats["missing"].get(attribute.name, 0)
             for attribute in requirement.attributes
-            if values.get(attribute.name) not in (None, "")
+            if attribute.name in ADVISORY_ATTRIBUTES
+        )
+        advisory_required += sum(
+            stats["applicable"].get(attribute.name, 0)
+            for attribute in requirement.attributes
+            if attribute.name in ADVISORY_ATTRIBUTES
         )
 
+        # 5.1. Наборы атрибутов: требуемые наборы должны быть в модели под
+        # своими именами (RusSet_Common, RusSet_Quantities, ...). Набор с
+        # условными параметрами (RusSet_Manufacture) требуется только там, где
+        # применим хотя бы один его параметр.
+        rows_sets = [element_set_names(row) for row in rows]
+        set_stats: Dict[str, Dict[str, Any]] = {}
+        for item in requirement.sets:
+            set_name = item.get("name") or ""
+            set_attributes = [
+                attribute
+                for attribute in (
+                    requirement.attribute(name) for name in item.get("attributes") or []
+                )
+                if attribute is not None
+            ]
+            applicable_rows = [
+                (row, names)
+                for row, names, values in zip(rows, rows_sets, values_by_row)
+                if not set_attributes
+                or any(attribute_applies(attribute, values) for attribute in set_attributes)
+            ]
+            present = sum(1 for _, names in applicable_rows if set_name in names)
+            set_stats[set_name] = {
+                "set": set_name,
+                "section": item.get("section", ""),
+                "present": present,
+                "elements": len(applicable_rows),
+            }
+            if present >= len(applicable_rows):
+                continue
+            missing_rows = [row for row, names in applicable_rows if set_name not in names]
+            issue = {
+                "check": "Набор атрибутов",
+                "code": code,
+                "ifc_class": requirement.ifc_class,
+                "element": requirement.element,
+                "set": set_name,
+                "section": item.get("section", ""),
+                "missing": len(missing_rows),
+                "applicable": len(applicable_rows),
+                # Набор только из рекомендательных параметров не влияет на вывод.
+                "advisory": bool(set_attributes)
+                and all(
+                    attribute.name in ADVISORY_ATTRIBUTES
+                    for attribute in set_attributes
+                ),
+                "examples": examples_of(missing_rows, lambda row: True),
+            }
+            set_issues.append(issue)
+            recommendations.append({
+                **issue,
+                "parameter": set_name,
+                "characteristic": item.get("section", ""),
+                "unit": None,
+                "recommendation": (
+                    f"Создать набор атрибутов «{set_name}» с правильным именем "
+                    f"у {issue['missing']} из {len(applicable_rows)} элементов "
+                    f"«{requirement.element}» ({requirement.ifc_class})."
+                ),
+            })
+        stats["sets"] = set_stats
+
+        # 5.2. Код МССК элемента должен соответствовать IFC-классу элемента.
+        without_code = sum(1 for row in rows if not element_mssk_code(row))
+        expected_kind = "column" if requirement.ifc_class == "IfcColumn" else "wall"
+        invalid_rows = [
+            (row, element_mssk_code(row))
+            for row, values in zip(rows, values_by_row)
+            if element_mssk_code(row)
+            and not mssk_code_valid(element_mssk_code(row), requirement)
+            and _geometry_kind(row, values) in (None, expected_kind)
+        ]
+        stats["mssk"] = {
+            "without_code": without_code,
+            "invalid": len(invalid_rows),
+            "allowed": requirement.mssk_codes,
+        }
+        if without_code:
+            issue = {
+                "check": "Код МССК",
+                "code": code,
+                "ifc_class": requirement.ifc_class,
+                "element": requirement.element,
+                "parameter": "RUS_MSSK_Element_Code",
+                "characteristic": "Код элемента МССК",
+                "unit": None,
+                "missing": without_code,
+                "applicable": len(rows),
+                "examples": examples_of(rows, lambda row: not element_mssk_code(row)),
+                "recommendation": (
+                    f"Заполнить код элемента МССК у {without_code} из {len(rows)} "
+                    f"элементов «{requirement.element}» ({requirement.ifc_class})."
+                ),
+            }
+            mssk_issues.append(issue)
+            recommendations.append(issue)
+        if invalid_rows:
+            target_code = _target_mssk_code(requirement)
+            issue = {
+                "check": "Код МССК",
+                "code": code,
+                "ifc_class": requirement.ifc_class,
+                "element": requirement.element,
+                "parameter": "RUS_MSSK_Element_Code",
+                "characteristic": "Код элемента МССК",
+                "unit": None,
+                "missing": len(invalid_rows),
+                "applicable": len(rows),
+                "examples": [
+                    {
+                        "guid": row.get("GlobalId", ""),
+                        "name": row.get("Name", ""),
+                        "file": row.get("Файл", ""),
+                    }
+                    for row, _value in invalid_rows[:5]
+                ],
+                "invalid_codes": sorted({value for _, value in invalid_rows})[:10],
+                "recommendation": (
+                    f"Исправить код МССК у {len(invalid_rows)} элементов "
+                    f"«{requirement.element}» ({requirement.ifc_class}): текущий "
+                    + "; ".join(
+                        f"{value} — {mssk_code_hint(value)}"
+                        for value in sorted({value for _, value in invalid_rows})[:3]
+                    )
+                    + (
+                        f"; требуется {target_code} — {mssk_code_hint(target_code)}"
+                        if target_code
+                        else ""
+                    )
+                    + ". Заменить RUS_MSSK_Element_Code и RUS_MSSK_Element_Name."
+                ),
+            }
+            mssk_issues.append(issue)
+            recommendations.append(issue)
+
+        # 5.3. Геометрия железобетонных стен и колонн: класс IFC должен
+        # соответствовать сечению. Колонна — b/a <= 2,5 или hэт/b > 3,
+        # пилон — b/a <= 4, остальное — стена. IfcWall — только стены,
+        # IfcColumn — колонны и пилоны (различаются кодом МССК:
+        # ЭЛ 30 16 40 — колонна, ЭЛ 30 16 50 — пилон).
+        if requirement.ifc_class in ("IfcWall", "IfcColumn"):
+            class_rows = []
+            rc_rows = 0
+            for row, values in zip(rows, values_by_row):
+                material = str(values.get("RUS_MSSK_Material_Code") or "")
+                if not material.replace(" ", "").upper().startswith("СТ0015"):
+                    continue
+                rc_rows += 1
+                check = assess({**row, **values})
+                if not check or check.get("status") != "conflict":
+                    continue
+                expected = (
+                    "column"
+                    if check["candidates"][0] in ("column", "pylon")
+                    else "wall"
+                )
+                # Класс IFC разошёлся с геометрией — этот случай ведёт эта
+                # проверка, в 5.2 такие элементы не попадают.
+                if check.get("model_kind") != expected:
+                    class_rows.append((row, check))
+            if class_rows:
+                kind_counts = Counter(
+                    check["candidates"][0] for _, check in class_rows
+                )
+                parts = []
+                for kind, count in kind_counts.items():
+                    ifc, mssk = _KIND_TARGET[kind]
+                    parts.append(
+                        f"{LABELS[kind].lower()} — {count} (класс {ifc}"
+                        + (f", код МССК {mssk}" if mssk else "")
+                        + ")"
+                    )
+                issue = {
+                    "check": "Класс IFC по геометрии",
+                    "code": code,
+                    "ifc_class": requirement.ifc_class,
+                    "element": requirement.element,
+                    "parameter": "IfcClass",
+                    "characteristic": "Класс IFC и код МССК по сечению элемента",
+                    "unit": None,
+                    "missing": len(class_rows),
+                    "applicable": rc_rows,
+                    "examples": [
+                        {
+                            "guid": row.get("GlobalId", ""),
+                            "name": row.get("Name", ""),
+                            "file": row.get("Файл", ""),
+                            "value": (
+                                f"b/a = {check['section_ratio']:g}; требуется "
+                                + _KIND_TARGET[check["candidates"][0]][0]
+                            ),
+                        }
+                        for row, check in class_rows[:5]
+                    ],
+                    "recommendation": (
+                        f"Исправить класс IFC у {len(class_rows)} элементов "
+                        f"«{requirement.element}» ({requirement.ifc_class}): "
+                        f"по геометрии сечения — " + "; ".join(parts)
+                        + ". IfcWall применяется только для стен, IfcColumn — "
+                        "для колонн и пилонов."
+                    ),
+                }
+                class_issues.append(issue)
+                recommendations.append(issue)
+
+        for attribute in requirement.attributes:
+            missing = stats["missing"].get(attribute.name, 0)
+            if missing <= 0:
+                continue
+            empty_guids = {
+                row.get("GlobalId")
+                for row, values in zip(rows, values_by_row)
+                if attribute_applies(attribute, values)
+                and values.get(attribute.name) in (None, "")
+            }
+            unit = f", {attribute.unit}" if attribute.unit else ""
+            recommendations.append({
+                "check": "Значение параметра",
+                "code": code,
+                "ifc_class": requirement.ifc_class,
+                "element": requirement.element,
+                "parameter": attribute.name,
+                "characteristic": attribute.characteristic,
+                "unit": attribute.unit,
+                "missing": missing,
+                "applicable": stats["applicable"].get(attribute.name, 0),
+                "examples": examples_of(
+                    rows, lambda row: row.get("GlobalId") in empty_guids
+                ),
+                "recommendation": (
+                    f"Заполнить {attribute.name} («{attribute.characteristic}»{unit}) "
+                    f"у {missing} из {stats['applicable'].get(attribute.name, 0)} "
+                    f"элементов «{requirement.element}» ({requirement.ifc_class})."
+                ),
+            })
+
+        # 5.4. Качество значений: недопустимые значения, заглушки («No»),
+        # текст в числовом параметре.
+        for attribute in requirement.attributes:
+            bad = []
+            for row, values in zip(rows, values_by_row):
+                if not attribute_applies(attribute, values):
+                    continue
+                value = values.get(attribute.name)
+                if value in (None, ""):
+                    continue
+                reason = value_issue(attribute, value)
+                if reason:
+                    bad.append((row, value, reason))
+            stats.setdefault("invalid", {})[attribute.name] = len(bad)
+            if not bad:
+                continue
+            reasons = sorted({reason for _, _, reason in bad})
+            invalid_values = sorted({str(value) for _, value, _ in bad})
+            issue = {
+                "check": "Качество значения",
+                "code": code,
+                "ifc_class": requirement.ifc_class,
+                "element": requirement.element,
+                "parameter": attribute.name,
+                "characteristic": attribute.characteristic,
+                "unit": attribute.unit,
+                "missing": len(bad),
+                "applicable": stats["applicable"].get(attribute.name, 0),
+                "invalid_values": invalid_values[:10],
+                "examples": bad_value_examples(bad),
+                "recommendation": (
+                    f"Исправить {attribute.name} («{attribute.characteristic}») "
+                    f"у {len(bad)} элементов «{requirement.element}» "
+                    f"({requirement.ifc_class}): {reasons[0]}"
+                    + (f" и др." if len(reasons) > 1 else "")
+                    + "."
+                ),
+            }
+            value_issues.append(issue)
+            recommendations.append(issue)
+    recommendations.sort(key=lambda item: item["missing"], reverse=True)
+
+    empty_values = required_values - filled_values
+    invalid_values = sum(item["missing"] for item in value_issues)
+    mssk_issue_elements = sum(item["missing"] for item in mssk_issues)
+    class_issue_elements = sum(item["missing"] for item in class_issues)
+    # Рекомендательные параметры не влияют на вывод о соответствии модели.
+    advisory_invalid = sum(
+        item["missing"]
+        for item in value_issues
+        if item["parameter"] in ADVISORY_ATTRIBUTES
+    )
+    advisory_sets = sum(
+        item["missing"] for item in set_issues if item.get("advisory")
+    )
+    advisory_values = advisory_empty + advisory_invalid + advisory_sets
+    blocking_set_issues = [item for item in set_issues if not item.get("advisory")]
+    blocking_value_issues = [
+        item for item in value_issues if item["parameter"] not in ADVISORY_ATTRIBUTES
+    ]
+    blocking_empty = empty_values - advisory_empty
+    blocking_invalid = invalid_values - advisory_invalid
+    if not result_rows:
+        verdict = "not_checked"
+        verdict_text = (
+            "В загруженных моделях не найдено элементов, к которым применимы "
+            "требования КР ЦИМ. Проверьте, что загружена модель конструктивных "
+            "решений (КР)."
+        )
+    elif not (
+        blocking_empty
+        or blocking_set_issues
+        or mssk_issues
+        or blocking_value_issues
+        or class_issues
+    ):
+        verdict = "compliant"
+        verdict_text = (
+            f"Модель соответствует всем требованиям КР ЦИМ: проверено "
+            f"{len(result_rows)} элементов, наборы атрибутов названы правильно, "
+            f"все {required_values - advisory_required} обязательных значений "
+            f"заполнены корректно, коды МССК соответствуют IFC-классам."
+        )
+        if advisory_values:
+            verdict_text += (
+                f" Замечания по RUS_Standard и RUS_SerialNumber ({advisory_values}) "
+                "не влияют на соответствие и приведены в рекомендациях."
+            )
+    else:
+        verdict = "non_compliant"
+        parts = []
+        if blocking_set_issues:
+            parts.append(
+                f"наборы атрибутов — {len(blocking_set_issues)} замечаний "
+                f"({sum(item['missing'] for item in blocking_set_issues)} элементов)"
+            )
+        if blocking_empty:
+            parts.append(
+                f"незаполненные параметры — {blocking_empty} значений из "
+                f"{required_values - advisory_required}"
+            )
+        if blocking_value_issues:
+            parts.append(
+                f"некорректные значения параметров — {blocking_invalid} значений"
+            )
+        if mssk_issues:
+            parts.append(
+                f"код МССК не соответствует IFC-классу — {mssk_issue_elements} элементов"
+            )
+        if class_issues:
+            parts.append(
+                f"класс IFC не соответствует геометрии сечения — "
+                f"{class_issue_elements} элементов"
+            )
+        verdict_text = (
+            "Отчет: " + ";\n".join(parts) + ".\n"
+            "Рекомендации по исправлению ниже."
+        )
+
+    source_files = source_files or dict(
+        sorted(Counter(row.get("Файл") for row in raw_rows if row.get("Файл")).items())
+    )
     report: Dict[str, Any] = {
         "generated_at": _now_iso(),
-        "llm_model": getattr(llm_client, "model", None) if llm_client else None,
-        "llm_enabled": bool(use_llm and llm_client is not None),
-        "llm_errors": llm_errors,
+        "requirements_source": "data/kr_cim_attributes_rev5.1.json",
+        "requirements_scope": "Конструктивные решения (КР)",
+        "verdict": verdict,
+        "verdict_text": verdict_text,
         "raw_dump": RAW_DUMP_JSON,
         "outputs": {
             "result_json": CHECK_MODEL_RESULT_JSON,
             "result_xlsx": CHECK_MODEL_RESULT_XLSX,
             "report_json": CHECK_MODEL_REPORT_JSON,
-            "mapping_json": CHECK_MODEL_MAPPING_JSON,
         },
+        "source_files": [
+            {"name": name, "elements": count} for name, count in source_files.items()
+        ],
         "elements_total": len(raw_rows),
         "elements_checked": len(result_rows),
         "elements_skipped": len(raw_rows) - len(result_rows),
         "skipped_classes": dict(sorted(skipped_classes.items())),
         "required_attributes": len(required_names),
-        "nonstandard_fields": meanings,
-        "field_audit": dict(Counter(item['status'] for audit in audits for item in audit['fields'].values())),
         "required_values": required_values,
         "filled_values": filled_values,
-        "empty_values": required_values - filled_values,
+        "empty_values": empty_values,
+        "invalid_values": invalid_values,
+        "advisory_values": advisory_values,
+        "set_issues": set_issues,
+        "mssk_issues": mssk_issues,
+        "class_issues": class_issues,
+        "value_issues": value_issues,
+        "recommendations": recommendations,
         "classes": dict(sorted(class_stats.items())),
     }
+
+    # 6. Заключение ИИ и сохранение файлов.
+    report_progress(90, "Формирование заключения ИИ по отчёту...")
+    report["llm_summary"] = build_summary(report)
+    report_progress(96, "Сохранение результата проверки...")
+    result_json_path = session_path / CHECK_MODEL_RESULT_JSON
+    result_xlsx_path = session_path / CHECK_MODEL_RESULT_XLSX
+    report_path = session_path / CHECK_MODEL_REPORT_JSON
+
+    _write_json(result_json_path, result_rows)
+    _write_xlsx(result_xlsx_path, result_rows, ordered_columns, report=report)
     _write_json(report_path, report)
     report_progress(100, "Проверка ЦИМ модели завершена")
     return report

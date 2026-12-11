@@ -69,12 +69,29 @@ def _assess_geometry(row, model_kind=None):
     if re.search(r'кругл|кругов|оваль|тавров|двутавр|сечени\w*\s*(?:Ø|⌀)|[Ø⌀]', text, re.I):
         result['message'] = 'Прямоугольное сечение не подтверждено; проверка по двум размерам неприменима.'
         return result
+    column_height, chs = None, ''
     if 'Wall' in cls:
         first, fs = _first(row, ('QTO::Qto_WallBaseQuantities::Width', 'RUS_Thickness', 'RUS_Width', 'QTO_Qto_WallBaseQuantities_Длина_Width_мм', 'Толщина, мм', 'Ширина, мм'))
         second, ss = _first(row, ('QTO::Qto_WallBaseQuantities::Length', 'RUS_Length', 'QTO_Qto_WallBaseQuantities_Длина_Length_мм', 'Длина, мм'))
     else:
         first, fs = _first(row, ('QTO::Qto_ColumnBaseQuantities::Width', 'RUS_Width', 'QTO_Qto_ColumnBaseQuantities_Длина_Width_мм', 'Ширина_сечения_мм', 'Ширина, мм'))
-        second, ss = _first(row, ('QTO::Qto_ColumnBaseQuantities::Depth', 'RUS_Height', 'QTO_Qto_ColumnBaseQuantities_Длина_Depth_мм', 'Глубина_сечения_мм'))
+        second, ss = _first(row, ('QTO::Qto_ColumnBaseQuantities::Depth', 'RUS_Length', 'QTO_Qto_ColumnBaseQuantities_Длина_Depth_мм', 'Глубина_сечения_мм'))
+        third, ts = _first(row, ('QTO::Qto_ColumnBaseQuantities::Height', 'RUS_Height', 'QTO_Qto_ColumnBaseQuantities_Длина_Height_мм', 'Высота, мм', 'QTO::Qto_ColumnBaseQuantities::Length'))
+        dims = [item for item in ((first, fs), (second, ss), (third, ts)) if item[0] is not None]
+        if len(dims) >= 3:
+            # Сечение — два меньших габарита, высота элемента — наибольший:
+            # в разных выгрузках RUS_Length и RUS_Height означают разные оси.
+            # shortcut: при двух габаритах оба считаются сечением; колонна
+            # ниже своего сечения не распознаётся.
+            dims.sort(key=lambda item: item[0])
+            (first, fs), (second, ss), (column_height, chs) = dims
+        elif len(dims) == 2:
+            (first, fs), (second, ss) = dims
+        elif len(dims) == 1:
+            first, fs = dims[0]
+            second, ss = None, ''
+        else:
+            first = second = None
     # Names supply a nominal section only if the numerical section is absent.
     if first is None or second is None:
         match = re.search(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xх×*]\s*(\d+(?:[.,]\d+)?)\s*мм\b', text, re.I)
@@ -95,9 +112,10 @@ def _assess_geometry(row, model_kind=None):
         height_m, hs = _first(row, ('Высота_этажа_в_свету_м', 'Свойство::Geometry::ClearStoreyHeight_m'))
         height = height_m * 1000 if height_m is not None else None
     if height is None:
-        keys = (('QTO::Qto_WallBaseQuantities::Height', 'RUS_Height', 'QTO_Qto_WallBaseQuantities_Длина_Height_мм', 'Высота, мм')
-                if 'Wall' in cls else ('QTO::Qto_ColumnBaseQuantities::Height', 'RUS_Length', 'QTO_Qto_ColumnBaseQuantities_Длина_Height_мм', 'Высота, мм'))
-        height, hs = _first(row, keys)
+        if 'Wall' in cls:
+            height, hs = _first(row, ('QTO::Qto_WallBaseQuantities::Height', 'RUS_Height', 'QTO_Qto_WallBaseQuantities_Длина_Height_мм', 'Высота, мм'))
+        else:
+            height, hs = column_height, chs
         if height is not None:
             notes.append('Высота этажа в свету не указана; использована высота элемента')
     result['clear_height_mm'] = height
@@ -131,10 +149,9 @@ def assess(row, model_kind=None):
     result = _assess_geometry(row, model_kind)
     if result is None:
         return None
-    from .check_model.requirements import element_mssk_code
-    from .check_model.grouping import _mssk_kinds
+    from .check_model.requirements import element_mssk_code, mssk_kinds
     code = element_mssk_code(row)
-    mssk_kind = _mssk_kinds().get(code) if code else None
+    mssk_kind = mssk_kinds().get(code) if code else None
     result.update(mssk_code=code, mssk_kind=mssk_kind)
     if result['status'] in ('confirmed', 'conflict'):
         result['effective_kind'] = 'column' if result['candidates'][0] == 'pylon' else result['candidates'][0]
@@ -178,5 +195,19 @@ def quantity_row(row, check):
             prepared.update(RUS_Thickness=check['a_mm'], RUS_Width=check['a_mm'],
                             RUS_Height=height, RUS_Length=check['b_mm'])
     return prepared
+
+
+if __name__ == "__main__":  # самопроверка: python -m src.services.structural_classification
+    _column = {'IfcClass': 'IfcColumn', 'Name': 'Колонна 700 x 400 мм',
+               'RUS_Width': 700, 'RUS_Length': 400, 'RUS_Height': 3650,
+               'RUS_LoadBearing': True, 'Высота_этажа_в_свету_мм': 3650}
+    _check = _assess_geometry(_column)
+    assert (_check['a_mm'], _check['b_mm']) == (400, 700), _check
+    assert _check['candidates'] == ['column'], _check
+    # Выгрузка, где RUS_Length — вертикальный размер, а RUS_Height — сторона сечения.
+    _check = _assess_geometry({**_column, 'RUS_Width': 400, 'RUS_Length': 3650, 'RUS_Height': 700})
+    assert (_check['a_mm'], _check['b_mm']) == (400, 700), _check
+    assert _check['candidates'] == ['column'], _check
+    print('structural_classification.py: ok')
 
 

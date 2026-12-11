@@ -666,35 +666,47 @@ class SessionManager:
     #  ПРОВЕРКА ЦИМ МОДЕЛИ
     # =====================================================================
 
-    def process_check_model(self, file, original_name: str) -> Dict[str, Any]:
-        """Принять IFC-файл и запустить проверку ЦИМ модели.
+    def process_check_model(self, files, original_names: List[str]) -> Dict[str, Any]:
+        """Принять один или несколько IFC-файлов и запустить проверку ЦИМ.
 
-        Пайплайн: выгрузка сырого дампа IFC тем же шагом, что и в режиме ЦС
-        (``IFC_исходные_параметры.json/.xlsx``), затем сопоставление требуемых
-        параметров из ``data/parametrs_name.json`` с параметрами модели через
-        LLM и формирование ``Проверка_ЦИМ_модели.json/.xlsx``.
+        Пайплайн: для каждого файла выгружается сырой дамп IFC тем же шагом,
+        что и в режиме ЦС (``IFC_исходные_параметры.json/.xlsx``), дампы
+        объединяются, затем элементы проверяются по требованиям
+        ``data/kr_cim_attributes_rev5.1.json`` и формируются
+        ``Проверка_ЦИМ_модели.json/.xlsx`` с выводами и рекомендациями.
         """
-        if not file or not original_name:
-            raise ValueError("Отсутствует файл или имя файла")
+        if not files or not original_names or len(files) != len(original_names):
+            raise ValueError("Отсутствуют файлы или имена файлов")
 
-        extension = os.path.splitext(original_name)[1].lower()
-        if extension != ".ifc":
-            raise ValueError("Для проверки ЦИМ модели поддерживается только IFC-файл (.ifc)")
+        ifc_items = []
+        for index, (file, original_name) in enumerate(
+            zip(files, original_names), start=1
+        ):
+            extension = os.path.splitext(original_name or "")[1].lower()
+            if extension != ".ifc":
+                raise ValueError(
+                    "Для проверки ЦИМ модели поддерживается только IFC-файл (.ifc)"
+                )
+            ifc_items.append({"file": file, "name": original_name, "index": index})
 
-        safe_name = secure_filename(original_name) or "uploaded_file.ifc"
         session_id = str(uuid.uuid4())
         session_dir = os.path.join(self.output_folder, session_id)
         os.makedirs(session_dir, exist_ok=True)
 
-        ifc_filename = f"original_{safe_name}"
-        ifc_path = os.path.join(session_dir, ifc_filename)
-        try:
-            file.save(ifc_path)
-            if not os.path.exists(ifc_path) or os.path.getsize(ifc_path) == 0:
-                raise ValueError("Ошибка сохранения файла")
-        except Exception:
-            logger.error("Ошибка сохранения IFC файла для проверки ЦИМ", exc_info=True)
-            raise
+        saved_items = []
+        for item in ifc_items:
+            safe_name = secure_filename(item["name"]) or f"model_{item['index']:02d}.ifc"
+            ifc_path = os.path.join(session_dir, f"{item['index']:02d}_{safe_name}")
+            try:
+                item["file"].save(ifc_path)
+                if not os.path.exists(ifc_path) or os.path.getsize(ifc_path) == 0:
+                    raise ValueError("Ошибка сохранения файла")
+            except Exception:
+                logger.error(
+                    "Ошибка сохранения IFC файла для проверки ЦИМ", exc_info=True
+                )
+                raise
+            saved_items.append({"path": ifc_path, "name": item["name"]})
 
         session = {
             "session_id": session_id,
@@ -703,8 +715,8 @@ class SessionManager:
             "source_type": "ifc",
             "status": "check_model_processing",
             "processing_type": "KR",
-            "ifc_file_name": original_name,
-            "ifc_file_path": ifc_path,
+            "ifc_file_name": ", ".join(item["name"] for item in saved_items),
+            "ifc_file_path": saved_items[0]["path"],
             "excel_file_name": None,
             "excel_file_path": None,
             "selected_rows": None,
@@ -727,7 +739,7 @@ class SessionManager:
 
         thread = threading.Thread(
             target=self._process_check_model_bg,
-            args=(session_id, ifc_path),
+            args=(session_id, saved_items),
             daemon=True,
             name=f"Check-Model-{session_id[:8]}",
         )
@@ -736,28 +748,19 @@ class SessionManager:
         return {
             "session_id": session_id,
             "status": "check_model_processing",
-            "message": "IFC файл принят, проверка ЦИМ модели запущена",
+            "message": (
+                f"Принято файлов: {len(saved_items)}. Проверка ЦИМ модели запущена"
+            ),
         }
 
-    def _process_check_model_bg(self, session_id: str, ifc_path: str) -> None:
+    def _process_check_model_bg(self, session_id: str, ifc_items: List[Dict[str, str]]) -> None:
         try:
-            if not os.path.exists(ifc_path):
-                raise FileNotFoundError(f"IFC файл не найден: {ifc_path}")
-
             session_dir = os.path.join(self.output_folder, session_id)
-            self._update_progress(session_id, 5, "Проверка IFC файла...")
+            self._update_progress(session_id, 5, "Проверка IFC файлов...")
 
             import ifcopenshell
-            ifc_model = ifcopenshell.open(ifc_path)
-            self._set_project_address(session_id, ifc_model)
-
-            self._update_progress(
-                session_id, 10,
-                "Выгрузка параметров элементов IFC (IFC_исходные_параметры)...",
-            )
             from src.services.ifc_raw_dump import (
                 dump_ifc_elements_raw,
-                RAW_DUMP_FILENAME,
                 RAW_DUMP_JSON_FILENAME,
             )
             from src.services.check_model.requirements import (
@@ -779,55 +782,86 @@ class SessionManager:
                 # коду МССК/наименованию (например, лестничный марш).
                 "IfcBuildingElementProxy",
             }
-            raw_path = dump_ifc_elements_raw(
-                ifc_path,
-                session_dir,
-                model=ifc_model,
-                # Для проверки ЦИМ нужны и проёмы (IfcOpeningElement).
-                exclude_classes=(),
-                compute_dimensions=True,
-                dimension_classes=dimension_classes,
-                # Площадь торцов проёмов стен — для опалубки по четырём
-                # боковым поверхностям (см. check_model/formwork.py).
-                opening_ends=True,
-            )
 
-            # Количество элементов каждого IFC-класса в самом файле — для
-            # отображения «проверено X из Y» в отчёте. by_type() учитывает
-            # и наследников (например, IfcWallStandardCase для IfcWall).
-            file_class_totals: dict = {}
-            try:
+            merged_rows: List[Dict[str, Any]] = []
+            source_files: Dict[str, int] = {}
+            file_class_totals: Dict[str, int] = {}
+
+            for index, item in enumerate(ifc_items, start=1):
+                ifc_path = item["path"]
+                original_name = item["name"]
+                if not os.path.exists(ifc_path):
+                    raise FileNotFoundError(f"IFC файл не найден: {ifc_path}")
+
+                self._update_progress(
+                    session_id,
+                    5 + int(25 * (index - 1) / len(ifc_items)),
+                    f"Выгрузка параметров элементов IFC: {original_name}...",
+                )
+                ifc_model = ifcopenshell.open(ifc_path)
+                if index == 1:
+                    self._set_project_address(session_id, ifc_model)
+
+                dump_dir = os.path.join(session_dir, f"ifc_{index:02d}")
+                raw_path = dump_ifc_elements_raw(
+                    ifc_path,
+                    dump_dir,
+                    model=ifc_model,
+                    exclude_classes=(),
+                    compute_dimensions=True,
+                    dimension_classes=dimension_classes,
+                )
+
+                # Количество элементов каждого IFC-класса в самом файле — для
+                # отображения «проверено X из Y» в отчёте. by_type() учитывает
+                # и наследников (например, IfcWallStandardCase для IfcWall).
                 for ifc_class in requirement_groups:
                     try:
-                        file_class_totals[ifc_class] = len(
-                            ifc_model.by_type(ifc_class)
-                        )
+                        file_class_totals[ifc_class] = file_class_totals.get(
+                            ifc_class, 0
+                        ) + len(ifc_model.by_type(ifc_class))
                     except Exception:
-                        # Класса нет в схеме IFC или ошибка обхода — для него
-                        # количество будет взято из сырого дампа.
                         logger.debug(
                             "Не удалось посчитать элементы класса %s",
                             ifc_class,
                             exc_info=True,
                         )
-            except Exception:
-                logger.warning(
-                    "Не удалось посчитать количество элементов по IFC-классам",
-                    exc_info=True,
-                )
-            del ifc_model
+                del ifc_model
 
-            if not raw_path or not os.path.exists(raw_path):
-                raise RuntimeError("Не удалось выгрузить параметры элементов IFC")
+                if not raw_path or not os.path.exists(raw_path):
+                    raise RuntimeError(
+                        f"Не удалось выгрузить параметры элементов IFC: {original_name}"
+                    )
 
-            self.register_file(session_id, raw_path, RAW_DUMP_FILENAME)
-            raw_json_path = os.path.join(session_dir, RAW_DUMP_JSON_FILENAME)
-            if os.path.isfile(raw_json_path):
-                self.register_file(session_id, raw_json_path, RAW_DUMP_JSON_FILENAME)
-            else:
-                raise RuntimeError(
-                    f"Не сформирован {RAW_DUMP_JSON_FILENAME} — проверка ЦИМ невозможна"
+                raw_json_path = os.path.join(dump_dir, RAW_DUMP_JSON_FILENAME)
+                if not os.path.isfile(raw_json_path):
+                    raise RuntimeError(
+                        f"Не сформирован {RAW_DUMP_JSON_FILENAME} для {original_name} — "
+                        "проверка ЦИМ невозможна"
+                    )
+                with open(raw_json_path, "r", encoding="utf-8") as stream:
+                    rows = json.load(stream)
+                for row in rows:
+                    row["Файл"] = original_name
+                merged_rows.extend(rows)
+                source_files[original_name] = source_files.get(original_name, 0) + len(rows)
+
+                # Дамп каждого файла доступен для скачивания под своим именем.
+                stem = os.path.splitext(original_name)[0] or f"model_{index:02d}"
+                self.register_file(
+                    session_id, raw_path, f"{stem}_IFC_исходные_параметры.xlsx"
                 )
+                self.register_file(
+                    session_id, raw_json_path, f"{stem}_IFC_исходные_параметры.json"
+                )
+
+            # Объединённый дамп всех файлов — вход пайплайна проверки.
+            merged_json_path = os.path.join(session_dir, RAW_DUMP_JSON_FILENAME)
+            with open(merged_json_path, "w", encoding="utf-8") as stream:
+                json.dump(merged_rows, stream, ensure_ascii=False)
+            self.register_file(
+                session_id, merged_json_path, RAW_DUMP_JSON_FILENAME
+            )
 
             self._update_progress(
                 session_id, 40,
@@ -835,7 +869,6 @@ class SessionManager:
             )
 
             from src.services.check_model.pipeline import (
-                CHECK_MODEL_MAPPING_JSON,
                 CHECK_MODEL_REPORT_JSON,
                 CHECK_MODEL_RESULT_JSON,
                 CHECK_MODEL_RESULT_XLSX,
@@ -847,13 +880,13 @@ class SessionManager:
                     session_id, percent, message
                 ),
                 class_totals=file_class_totals,
+                source_files=source_files,
             )
 
             for filename in (
                 CHECK_MODEL_RESULT_XLSX,
                 CHECK_MODEL_RESULT_JSON,
                 CHECK_MODEL_REPORT_JSON,
-                CHECK_MODEL_MAPPING_JSON,
             ):
                 path = os.path.join(session_dir, filename)
                 if os.path.isfile(path):

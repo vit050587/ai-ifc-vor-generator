@@ -736,14 +736,6 @@
         #previewModal tr.pv-part td { background: #cbd5e0 !important; font-weight: 700; }
         #previewModal tr.pv-group td { background: #edf2f7 !important; font-weight: 600; }
         #previewModal tr.pv-total td { font-weight: 700; border-top: 2px solid #a0aec0; }
-
-        /* ===== Превью групп проверки ЦИМ по типовому ВОР (встроенный блок) =====
-           Оформление групп повторяет блок «Выбор строк и параметров обработки»
-           режима ИИ: те же фоны и цвета уровней, отступы по 30px, стрелки
-           .group-arrow, бейджи и сводки Σ Объём / Σ Площадь. Различаются только
-           набор столбцов и тексты групп (разделы/подразделы типового ВОР). */
-        #checkModelGroupsCard .table-wrap { max-height: 70vh; overflow: auto; }
-        #checkModelGroupsCard tr.cm-group { cursor: pointer; }
     </style>
 <link rel="stylesheet" href="{{ url_for('main.static', filename='final_report.css') }}">
 </head>
@@ -996,16 +988,16 @@
                     Проверка ЦИМ модели
                 </div>
                 <p style="font-size:13px;color:#718096;margin-bottom:14px;">
-                    Загрузите IFC-модель. Сервис выгрузит параметры элементов
-                    (<code>IFC_исходные_параметры.json/.xlsx</code>), определит требования
-                    к каждому IFC-классу по справочнику <code>data/parametrs_name.json</code>
-                    и с помощью LLM заполнит требуемые параметры ЦИМ значениями из модели.
+                    Загрузите одну или несколько IFC-моделей (КР) и проверьте на
+                    соответствие требованиям проектирования.
+                    <a href="https://www.mos.ru/mke/documents/prikazy/view/324683220/"
+                       target="_blank" rel="noopener">Посмотреть требования</a>
                 </p>
                 <div class="upload-area" id="checkModelUploadArea">
-                    <input type="file" id="checkModelFileInput" accept=".ifc" hidden>
+                    <input type="file" id="checkModelFileInput" accept=".ifc" multiple hidden>
                     <div class="icon">📁</div>
-                    <div class="text">Нажмите или перетащите IFC-файл</div>
-                    <div class="hint">Поддерживается только формат .ifc</div>
+                    <div class="text">Нажмите или перетащите IFC-файлы</div>
+                    <div class="hint">Поддерживается только формат .ifc, один или несколько файлов</div>
                 </div>
                 <div id="checkModelFileInfo" style="display:none;" class="file-info">
                     <span>📄</span>
@@ -1021,11 +1013,7 @@
                     </button>
                 </div>
                 <div class="reference-status" id="checkModelStatusBox">
-                    <div class="reference-meta">
-                        <div>Сессия: <code id="checkModelSessionId">—</code></div>
-                        <div>Статус: <strong id="checkModelStatusText">Ожидание</strong></div>
-                    </div>
-                    <div class="progress-wrap" style="margin:8px 0;">
+                    <div class="progress-wrap" style="margin:0;">
                         <div class="progress-bar" id="checkModelProgressBar"></div>
                     </div>
                     <div class="progress-text" id="checkModelProgressText"></div>
@@ -1038,54 +1026,11 @@
                         Результат проверки ЦИМ модели
                     </div>
                     <div class="flex gap-8">
-                        <button class="btn btn-sm btn-secondary" id="checkModelGroupsToggleBtn" onclick="toggleCheckModelGroups()">🌳 Превью по типовому ВОР</button>
-                        <button class="btn btn-sm btn-success" onclick="downloadAllCheckModel()">📥 Скачать всё</button>
+                        <button class="btn btn-sm btn-success" onclick="downloadAllCheckModel()">📥 Скачать отчет</button>
                     </div>
                 </div>
-                <div class="reference-meta mt-12">
-                    <div>Элементов в модели: <strong id="checkModelElementsTotal">0</strong></div>
-                    <div>Проверено элементов: <strong id="checkModelElementsCount">0</strong></div>
-                    <div>Требуемых параметров: <strong id="checkModelParamsCount">0</strong></div>
-                    <div>Заполнено значений: <strong id="checkModelFilledCount">0</strong></div>
-                    <div>Пустых значений: <strong id="checkModelEmptyCount">0</strong></div>
-                    <div>Классов без требований: <strong id="checkModelSkippedCount">0</strong></div>
-                    <div>Сопоставление параметров: <strong id="checkModelLlmInfo">—</strong></div>
-                </div>
-                <div id="checkModelFiles" class="mt-12"></div>
-                <div id="checkModelClasses" class="mt-12"></div>
-            </div>
-            <!-- Превью по типовому ВОР: встроенный блок под результатом проверки
-                 (аналогично блоку выбора строк в режиме ИИ), без модального окна -->
-            <div class="card" id="checkModelGroupsCard" style="display:none;">
-                <div class="flex-between">
-                    <div class="step-title" style="margin-bottom:0;">
-                        <span class="step-number">🌳</span>
-                        Превью по типовому ВОР
-                    </div>
-                    <div class="flex gap-8">
-                        <button class="btn btn-sm btn-secondary" onclick="expandAllCheckModelGroups()">Развернуть всё</button>
-                        <button class="btn btn-sm btn-secondary" onclick="collapseAllCheckModelGroups()">Свернуть всё</button>
-                        <button class="btn btn-sm btn-secondary" onclick="reloadCheckModelGroups()">🔄 Обновить</button>
-                        <button class="btn btn-sm btn-danger" onclick="closeCheckModelGroups()">✕ Скрыть</button>
-                    </div>
-                </div>
-                <p id="checkModelGroupsInfo" style="margin:12px 0; color:#718096;"></p>
-                <div class="table-wrap" id="checkModelGroupsWrap">
-                    <table>
-                        <thead>
-                            <tr>
-                                <th style="width:40px;"></th>
-                                <th>Группа / элемент</th>
-                                <th>IFC-класс</th>
-                                <th>Этаж</th>
-                                <th>Код МССК</th>
-                                <th>Объём, м³</th>
-                                <th>Площадь опалубки, м²</th>
-                            </tr>
-                        </thead>
-                        <tbody id="checkModelGroupsBody"></tbody>
-                    </table>
-                </div>
+                <div id="checkModelVerdict" class="mt-12"></div>
+                <div id="checkModelRecommendations" class="mt-12"></div>
             </div>
         </div>
 
@@ -1926,8 +1871,9 @@ function showToast(message, type = 'info') {
 // ========== Проверка ЦИМ модели ==========
 const checkModelUploadArea = document.getElementById('checkModelUploadArea');
 const checkModelFileInput = document.getElementById('checkModelFileInput');
-let checkModelSelectedFile = null;
+let checkModelSelectedFiles = [];
 let checkModelSessionId = null;
+let checkModelResultFiles = [];
 let checkModelPollTimer = null;
 let checkModelPollGeneration = 0;
 
@@ -1940,10 +1886,10 @@ checkModelUploadArea.addEventListener('dragleave', () => checkModelUploadArea.cl
 checkModelUploadArea.addEventListener('drop', (event) => {
     event.preventDefault();
     checkModelUploadArea.classList.remove('dragover');
-    if (event.dataTransfer.files.length) selectCheckModelFile(event.dataTransfer.files[0]);
+    if (event.dataTransfer.files.length) selectCheckModelFiles(event.dataTransfer.files);
 });
 checkModelFileInput.addEventListener('change', (e) => {
-    if (e.target.files.length) selectCheckModelFile(e.target.files[0]);
+    if (e.target.files.length) selectCheckModelFiles(e.target.files);
 });
 
 function isSupportedCheckModelFile(file) {
@@ -1955,27 +1901,30 @@ function stopCheckModelPolling() {
     if (checkModelPollTimer) { clearTimeout(checkModelPollTimer); checkModelPollTimer = null; }
 }
 
-function selectCheckModelFile(file) {
-    if (!isSupportedCheckModelFile(file)) {
+function selectCheckModelFiles(files) {
+    const list = Array.from(files || []);
+    const bad = list.find((file) => !isSupportedCheckModelFile(file));
+    if (bad) {
         showToast('Для проверки ЦИМ модели поддерживается только .ifc', 'error');
         return;
     }
+    if (!list.length) return;
     stopCheckModelPolling();
-    checkModelSelectedFile = file;
+    checkModelSelectedFiles = list;
     checkModelSessionId = null;
-    document.getElementById('checkModelFileName').textContent = file.name;
+    document.getElementById('checkModelFileName').textContent =
+        list.length === 1 ? list[0].name : `${list.length} файлов: ${list.map((f) => f.name).join(', ')}`;
     document.getElementById('checkModelFileInfo').style.display = 'flex';
     document.getElementById('checkModelStartBtn').disabled = false;
     document.getElementById('checkModelStartBtn').innerHTML = '🚀 Проверить модель';
     document.getElementById('checkModelRefreshBtn').style.display = 'none';
     document.getElementById('checkModelStatusBox').style.display = 'none';
     document.getElementById('checkModelResultsCard').style.display = 'none';
-    resetCheckModelGroups();
 }
 
 function resetCheckModel() {
     stopCheckModelPolling();
-    checkModelSelectedFile = null;
+    checkModelSelectedFiles = [];
     checkModelSessionId = null;
     checkModelFileInput.value = '';
     document.getElementById('checkModelFileInfo').style.display = 'none';
@@ -1987,9 +1936,9 @@ function resetCheckModel() {
     document.getElementById('checkModelProgressBar').style.width = '0%';
     document.getElementById('checkModelProgressText').textContent = '';
     document.getElementById('checkModelResultsCard').style.display = 'none';
-    document.getElementById('checkModelFiles').innerHTML = '';
-    document.getElementById('checkModelClasses').innerHTML = '';
-    resetCheckModelGroups();
+    document.getElementById('checkModelVerdict').innerHTML = '';
+    document.getElementById('checkModelRecommendations').innerHTML = '';
+    checkModelResultFiles = [];
 }
 
 async function parseApiError(response, fallback) {
@@ -1998,7 +1947,7 @@ async function parseApiError(response, fallback) {
 }
 
 async function startCheckModel() {
-    if (!checkModelSelectedFile) return;
+    if (!checkModelSelectedFiles.length) return;
 
     stopCheckModelPolling();
     const generation = checkModelPollGeneration;
@@ -2006,10 +1955,9 @@ async function startCheckModel() {
     button.disabled = true;
     button.innerHTML = '<span class="spinner"></span> Загрузка...';
     document.getElementById('checkModelResultsCard').style.display = 'none';
-    resetCheckModelGroups();
 
     const formData = new FormData();
-    formData.append('file', checkModelSelectedFile);
+    checkModelSelectedFiles.forEach((file) => formData.append('files', file));
 
     try {
         const response = await fetch(`${API_BASE}/check_model`, {
@@ -2022,10 +1970,8 @@ async function startCheckModel() {
         if (generation !== checkModelPollGeneration) return;
         checkModelSessionId = data.sessionId;
         showProjectHeading(checkModelSessionId, 'checkProjectHeading');
-        document.getElementById('checkModelSessionId').textContent = checkModelSessionId;
         document.getElementById('checkModelStatusBox').style.display = 'block';
         document.getElementById('checkModelStatusBox').className = 'reference-status';
-        document.getElementById('checkModelStatusText').textContent = 'В обработке';
         document.getElementById('checkModelProgressText').textContent = data.message || 'Проверка запущена';
         document.getElementById('checkModelProgressBar').style.width = '5%';
         document.getElementById('checkModelRefreshBtn').style.display = 'inline-block';
@@ -2059,10 +2005,10 @@ async function pollCheckModelSession(generation = checkModelPollGeneration) {
 
         const progress = Number.isFinite(Number(status.progress)) ? Number(status.progress) : 0;
         document.getElementById('checkModelProgressBar').style.width = `${Math.max(0, Math.min(100, progress))}%`;
-        document.getElementById('checkModelProgressText').textContent = status.progressMessage || `Обработка: ${progress}%`;
+        document.getElementById('checkModelProgressText').textContent =
+            `${progress}%${status.progressMessage ? ' — ' + status.progressMessage : ''}`;
         if (status.status === 'error') { showCheckModelError(status.error || 'Неизвестная ошибка проверки'); return; }
         if (status.status === 'completed') { showProjectHeading(checkModelSessionId, 'checkProjectHeading'); await loadCheckModelResult(generation); return; }
-        document.getElementById('checkModelStatusText').textContent = 'В обработке';
         scheduleCheckModelPoll(generation);
     } catch (error) {
         if (generation !== checkModelPollGeneration) return;
@@ -2086,8 +2032,7 @@ async function loadCheckModelResult(generation = checkModelPollGeneration) {
     const data = await response.json();
     renderCheckModelResult(data);
     document.getElementById('checkModelProgressBar').style.width = '100%';
-    document.getElementById('checkModelProgressText').textContent = 'Проверка ЦИМ модели завершена';
-    document.getElementById('checkModelStatusText').textContent = 'Завершено';
+    document.getElementById('checkModelProgressText').textContent = '100% — проверка завершена';
     document.getElementById('checkModelStatusBox').className = 'reference-status completed';
     document.getElementById('checkModelResultsCard').style.display = 'block';
     document.getElementById('checkModelRefreshBtn').style.display = 'none';
@@ -2104,142 +2049,36 @@ function _cmEscape(value) {
 
 function renderCheckModelResult(data) {
     const report = data.report || {};
-    const total = Number(report.elements_total ?? report.elementsTotal ?? 0);
-    const checked = Number(report.elements_checked ?? report.elementsChecked ?? 0);
-    const params = Number(report.required_attributes ?? report.requiredAttributes ?? 0);
-    const filled = Number(report.filled_values ?? report.filledValues ?? 0);
-    const empty = Number(report.empty_values ?? report.emptyValues ?? 0);
-    const skippedClasses = report.skipped_classes || report.skippedClasses || {};
-    const skipped = Object.keys(skippedClasses).length;
-    const skippedElements = Object.values(skippedClasses)
-        .reduce((sum, value) => sum + Number(value || 0), 0);
+    checkModelResultFiles = data.files || [];
 
-    document.getElementById('checkModelElementsTotal').textContent = total;
-    document.getElementById('checkModelElementsCount').textContent =
-        total ? `${checked} из ${total}` : checked;
-    document.getElementById('checkModelParamsCount').textContent = params;
-    document.getElementById('checkModelFilledCount').textContent = filled;
-    document.getElementById('checkModelEmptyCount').textContent = empty;
-    document.getElementById('checkModelSkippedCount').textContent = skipped
-        ? `${skipped} (${skippedElements} эл.)`
-        : 0;
-
-    const llmEnabled = Boolean(report.llm_enabled ?? report.llmEnabled);
-    const llmModel = report.llm_model || report.llmModel || '';
-    const llmErrors = report.llm_errors || report.llmErrors || {};
-    const llmErrorsCount = Object.keys(llmErrors).length;
-    const llmInfo = document.getElementById('checkModelLlmInfo');
-    if (llmInfo) {
-        if (llmEnabled) {
-            llmInfo.textContent = llmErrorsCount
-                ? `LLM ${llmModel} (ошибок: ${llmErrorsCount})`
-                : `LLM ${llmModel}`;
-        } else {
-            llmInfo.textContent = 'детерминированные правила (LLM недоступна)';
-        }
-    }
-
-    const files = data.files || [];
-    const filesBox = document.getElementById('checkModelFiles');
-    if (!files.length) {
-        filesBox.innerHTML = '<p style="color:#718096;">Файлы результата ещё не сформированы.</p>';
-    } else {
-        filesBox.innerHTML = '<div style="font-weight:600;margin-bottom:8px;">Файлы результата</div>' +
-            '<div class="flex gap-8" style="flex-wrap:wrap;">' +
-            files.map((file) => {
-                const name = file.filename || '';
-                return `<button class="btn btn-sm btn-success" onclick="downloadCheckModelFile('${_cmEscape(name)}')">📥 ${_cmEscape(name)}</button>`;
-            }).join('') +
-            '</div>';
-    }
-
-    const classes = report.classes || {};
-    const rows = [];
-    Object.values(classes).forEach((cls) => {
-        const requirements = cls.requirements || {};
-        Object.values(requirements).forEach((req) => {
-            const attributes = req.attributes || [];
-            const filledMap = req.filled || {};
-            const elements = Number(req.elements || 0);
-            const elementsTotal = Number(req.elements_total ?? req.elementsTotal ?? cls.elements_total ?? cls.elementsTotal ?? 0);
-            const elementsLabel = elementsTotal > elements ? `${elements} из ${elementsTotal}` : String(elements);
-            const elementsTitle = elementsTotal > elements
-                ? `Проверено по этим требованиям: ${elements} из ${elementsTotal} элементов класса ${cls.ifc_class || ''} в файле IFC (остальные могут быть проверены по другим наборам требований)`
-                : `Все элементы класса ${cls.ifc_class || ''}, для которых определены требования: ${elements}`;
-
-            const emptyAttributes = [];
-            const summary = attributes.map((name) => {
-                const count = Number(filledMap[name] || 0);
-                const isEmpty = count < elements;
-                if (isEmpty) emptyAttributes.push(`${name} (${count}/${elements})`);
-                const itemTitle = isEmpty
-                    ? `Не заполнено: ${name} — ${count} из ${elements} (пусто ${elements - count})`
-                    : `Заполнено: ${name} — ${count} из ${elements}`;
-                const style = isEmpty
-                    ? 'color:#c53030;font-weight:600;'
-                    : 'color:#4a5568;';
-                return `<span style="${style}" title="${_cmEscape(itemTitle)}">${_cmEscape(name)}: ${count}/${elements}</span>`;
-            }).join('; ');
-            const cellTitle = emptyAttributes.length
-                ? `Не заполнены параметры (${emptyAttributes.length}): ${emptyAttributes.join(', ')}`
-                : 'Все требуемые параметры заполнены';
-
-            rows.push(
-                `<tr><td>${_cmEscape(cls.ifc_class || '')}</td>` +
-                `<td>${_cmEscape(req.code || '')}</td>` +
-                `<td>${_cmEscape(req.element || '')}</td>` +
-                `<td title="${_cmEscape(elementsTitle)}">${elementsLabel}</td>` +
-                `<td style="font-size:12px;" title="${_cmEscape(cellTitle)}">${summary}</td></tr>`
-            );
-        });
-    });
-
-    const classesBox = document.getElementById('checkModelClasses');
-    if (!rows.length) {
-        classesBox.innerHTML = '<p style="color:#718096;">Нет элементов, для которых определены требования ЦИМ.</p>';
-    } else {
-        const skippedNote = skipped
-            ? '<div style="margin-top:8px;font-size:12px;color:#975a16;background:#fffaf0;' +
-              'border:1px solid #f6e05e;border-radius:6px;padding:8px 10px;">' +
-              'Не проверены элементы классов, отсутствующих в справочнике требований ' +
-              '(<code>data/parametrs_name.json</code>): ' +
-              Object.entries(skippedClasses)
-                  .map(([name, count]) => `${_cmEscape(name)} — ${count} эл.`)
-                  .join(', ') +
-              ` Поэтому проверено ${checked} из ${total} элементов модели.</div>`
+    // Вывод проверки: соответствует ли модель требованиям КР ЦИМ.
+    const verdict = report.verdict || '';
+    const verdictText = report.verdict_text || report.verdictText || '';
+    const verdictBox = document.getElementById('checkModelVerdict');
+    if (verdictBox) {
+        const colors = {
+            compliant: ['#f0fff4', '#38a169', '#22543d'],
+            non_compliant: ['#fff5f5', '#e53e3e', '#742a2a'],
+        };
+        const [bg, border, color] = colors[verdict] || ['#ebf8ff', '#3182ce', '#2a4365'];
+        const title = verdict === 'compliant' ? '✅ Модель соответствует требованиям'
+            : verdict === 'non_compliant' ? '❌ Модель не соответствует требованиям'
+            : 'ℹ️ Проверка не выполнена';
+        verdictBox.innerHTML = verdictText
+            ? `<div style="padding:12px 14px;background:${bg};border:1px solid ${border};border-radius:8px;color:${color};">` +
+              `<div style="font-weight:700;margin-bottom:4px;">${_cmEscape(title)}</div>` +
+              `<div style="white-space:pre-line;">${_cmEscape(verdictText)}</div></div>`
             : '';
-        classesBox.innerHTML =
-            '<div style="font-weight:600;margin-bottom:8px;">Заполнение по классам и требованиям</div>' +
-            '<div class="table-wrap"><table><thead><tr>' +
-            '<th>IFC-класс</th><th>Требования</th><th>Элемент ЦИМ</th>' +
-            '<th title="Проверено из общего числа элементов этого IFC-класса в файле">Элементов</th>' +
-            '<th title="Красным выделены параметры, не заполненные хотя бы у части элементов; наведите курсор на параметр для подробностей">Заполнено</th>' +
-            '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>' + skippedNote;
     }
-    if (report.nonstandard_fields?.length) {
-        const statuses = {unknown:'Не установлен',ambiguous:'Неоднозначно',small_sample:'Мало данных',
-            inconsistent:'Неоднородные данные',probable:'Вероятно',by_name:'По имени поля',verified:'Подтверждено численно'};
-        const meanings = report.nonstandard_fields.map(item => {
-            const best = (item.candidates || [])[0];
-            const comparison = item.comparison || (best ? `${Number(best.matched)} из ${Number(item.numeric)}: ${best.meaning}` : 'Нет независимых данных');
-            const detail = [item.reason, ...(item.candidates || []).filter(c => c.matched).map(c =>
-                `${c.meaning}: ${c.matched} из ${c.checked}; единица поля: ${c.unit}. ` +
-                (c.examples || []).map(e => `GUID ${e.guid}: ${e.formula}; расчёт ${e.calculated}, значение ${e.normalized_value}, отклонение ${e.error_percent}%`).join(' '))].join('\n');
-            return `<tr><td title="${_cmEscape(item.field)}">${_cmEscape(item.field)}</td><td>${_cmEscape(item.ifc_class)}</td>` +
-                `<td title="${_cmEscape(detail)}">${_cmEscape(item.meaning)}</td>` +
-                `<td>${_cmEscape(statuses[item.status] || item.status)}</td><td>${_cmEscape(comparison)}</td></tr>`;
-        }).join('');
-        classesBox.innerHTML += '<details style="margin-top:12px"><summary>Смысл нестандартных полей</summary>' +
-            '<p>Гипотезы проверены по исходным полям того же элемента с допуском 1%, без bbox. Статус «По имени поля» означает, что смысл определён по названию; числовая проверка показана отдельно. Наведите на смысл поля для формул и примеров. Это не подтверждённая формула автора модели.</p>' +
-            '<div class="table-wrap"><table><thead><tr><th>Поле</th><th>IFC-класс</th>' +
-            '<th>Вероятный смысл</th><th>Статус</th><th>Числовая проверка</th></tr></thead><tbody>' + meanings + '</tbody></table></div></details>';
-    }
-    if (report.field_audit) {
-        const audit = report.field_audit;
-        classesBox.innerHTML += `<div style="margin-top:12px;padding:10px;background:#fffaf0;border:1px solid #ecc94b;border-radius:6px;">` +
-            `Поля ЦИМ: стандартных значений — ${Number(audit.standard || 0)}, альтернативных источников — ${Number(audit.alternative || 0)}, ` +
-            `противоречий — ${Number(audit.conflict || 0)}, без значения — ${Number(audit.missing || 0)}. ` +
-            `В Excel источники и причины выбора указаны в комментариях к ячейкам; поля вне справочника собраны на листе «Нестандартные поля».</div>`;
+
+    // Заключение и рекомендации формирует LLM по данным отчёта проверки.
+    const recBox = document.getElementById('checkModelRecommendations');
+    const summary = report.llm_summary || report.llmSummary || '';
+    if (recBox) {
+        recBox.innerHTML = summary
+            ? '<div style="font-weight:600;margin-bottom:8px;">Рекомендации по исправлению модели</div>' +
+              `<div style="white-space:pre-line;line-height:1.5;">${_cmEscape(summary)}</div>`
+            : '';
     }
 }
 
@@ -2247,12 +2086,11 @@ function showCheckModelError(message) {
     stopCheckModelPolling();
     document.getElementById('checkModelStatusBox').style.display = 'block';
     document.getElementById('checkModelStatusBox').className = 'reference-status error';
-    document.getElementById('checkModelStatusText').textContent = 'Ошибка';
     document.getElementById('checkModelProgressText').textContent = message;
     document.getElementById('checkModelRefreshBtn').style.display = 'none';
     const button = document.getElementById('checkModelStartBtn');
-    button.disabled = !checkModelSelectedFile;
-    button.innerHTML = checkModelSelectedFile ? '🔄 Запустить повторно' : '❌ Ошибка сессии';
+    button.disabled = !checkModelSelectedFiles.length;
+    button.innerHTML = checkModelSelectedFiles.length ? '🔄 Запустить повторно' : '❌ Ошибка сессии';
     showToast(message, 'error');
 }
 
@@ -2265,17 +2103,14 @@ function refreshCheckModelResult() {
 
 function openCheckModelSession(sessionId) {
     stopCheckModelPolling();
-    checkModelSelectedFile = null;
+    checkModelSelectedFiles = [];
     checkModelSessionId = sessionId;
     showProjectHeading(sessionId, 'checkProjectHeading');
     switchTab('checkmodel');
     document.getElementById('checkModelFileInfo').style.display = 'none';
     document.getElementById('checkModelResultsCard').style.display = 'none';
-    resetCheckModelGroups();
     document.getElementById('checkModelStatusBox').style.display = 'block';
     document.getElementById('checkModelStatusBox').className = 'reference-status';
-    document.getElementById('checkModelSessionId').textContent = sessionId;
-    document.getElementById('checkModelStatusText').textContent = 'Проверка статуса';
     document.getElementById('checkModelProgressText').textContent = 'Загрузка данных сессии...';
     document.getElementById('checkModelRefreshBtn').style.display = 'inline-block';
     document.getElementById('checkModelStartBtn').disabled = true;
@@ -2289,259 +2124,9 @@ function downloadCheckModelFile(filename) {
 }
 
 function downloadAllCheckModel() {
-    if (!checkModelSessionId) return;
-    window.location.href = `${API_BASE}/session/${checkModelSessionId}/download_all`;
-}
-
-// ========== Превью сгруппированных элементов проверки ЦИМ (типовой ВОР) ==========
-// Дерево: часть здания → раздел → подраздел (→ блок) → наименование элемента →
-// строки элементов. Строки элементов создаются лениво при раскрытии группы
-// наименования, чтобы не строить DOM для десятков тысяч элементов сразу.
-let checkModelGroupsData = null;
-const checkModelGroupNodes = new Map();
-let checkModelGroupsCounter = 0;
-
-function _cmFmtNumber(value) {
-    if (value === null || value === undefined || value === '') return '—';
-    const number = Number(value);
-    if (!Number.isFinite(number)) return '—';
-    return number.toLocaleString('ru-RU', { maximumFractionDigits: 3 });
-}
-
-async function openCheckModelGroups() {
-    if (!checkModelSessionId) return;
-    const card = document.getElementById('checkModelGroupsCard');
-    card.style.display = 'block';
-    _cmUpdateGroupsToggleBtn();
-    if (checkModelGroupsData) {
-        // Данные уже загружены — показываем без повторного запроса
-        if (!document.getElementById('checkModelGroupsBody').children.length) {
-            renderCheckModelGroups(checkModelGroupsData);
-        }
-        return;
-    }
-    await loadCheckModelGroups(false);
-}
-
-async function loadCheckModelGroups(refresh = false) {
-    if (!checkModelSessionId) return;
-    const info = document.getElementById('checkModelGroupsInfo');
-    const body = document.getElementById('checkModelGroupsBody');
-    info.style.color = '#718096';
-    info.textContent = 'Загрузка групп...';
-    body.innerHTML = '';
-    checkModelGroupNodes.clear();
-    const query = refresh ? '?refresh=1' : '';
-
-    try {
-        const response = await fetch(`${API_BASE}/check_model/${checkModelSessionId}/groups${query}`);
-        if (!response.ok) throw new Error(await parseApiError(response, 'Ошибка загрузки групп'));
-        const data = await response.json();
-        checkModelGroupsData = data;
-        renderCheckModelGroups(data);
-    } catch (error) {
-        info.style.color = '#c53030';
-        info.textContent = `Ошибка: ${error.message}`;
-    }
-}
-
-async function reloadCheckModelGroups() {
-    if (!checkModelSessionId) return;
-    checkModelGroupsData = null;
-    document.getElementById('checkModelGroupsCard').style.display = 'block';
-    _cmUpdateGroupsToggleBtn();
-    await loadCheckModelGroups(true);
-}
-
-function closeCheckModelGroups() {
-    document.getElementById('checkModelGroupsCard').style.display = 'none';
-    _cmUpdateGroupsToggleBtn();
-}
-
-function toggleCheckModelGroups() {
-    const card = document.getElementById('checkModelGroupsCard');
-    if (card.style.display === 'none' || !card.style.display) openCheckModelGroups();
-    else closeCheckModelGroups();
-}
-
-function _cmUpdateGroupsToggleBtn() {
-    const button = document.getElementById('checkModelGroupsToggleBtn');
-    if (!button) return;
-    const opened = document.getElementById('checkModelGroupsCard').style.display !== 'none';
-    button.textContent = opened ? '🌳 Скрыть превью по типовому ВОР' : '🌳 Превью по типовому ВОР';
-}
-
-function resetCheckModelGroups() {
-    checkModelGroupsData = null;
-    checkModelGroupNodes.clear();
-    document.getElementById('checkModelGroupsBody').innerHTML = '';
-    document.getElementById('checkModelGroupsInfo').textContent = '';
-    closeCheckModelGroups();
-}
-
-// Оформление уровней превью повторяет группы блока «Выбор строк и параметров
-// обработки» режима ИИ: те же цвета фона/текста, насыщенность и размер шрифта,
-// иконки, отступ 30px на уровень, бейдж количества и сводка Σ Объём/Σ Площадь.
-// Отличаются только набор столбцов и тексты групп (разделы/подразделы ВОР).
-const CM_LEVEL_STYLES = {
-    part:       { bg: '#e2e8f0', color: '#2d3748', weight: 700, size: '15px', icon: '🏗️', summaryColor: '#4a5568' },
-    section:    { bg: '#edf2f7', color: '#2d3748', weight: 600, size: '',     icon: '📋', summaryColor: '#4a5568' },
-    block:      { bg: '#f0fff4', color: '#276749', weight: 600, size: '',     icon: '📦', summaryColor: '#718096' },
-    subsection: { bg: '#f7fafc', color: '#4a5568', weight: 500, size: '',     icon: '📏', summaryColor: '#718096' },
-    name:       { bg: '#ffffff', color: '#2b6cb0', weight: 500, size: '',     icon: '',   summaryColor: '#718096' },
-};
-const CM_GROUP_INDENT = 30; // шаг отступа вложенности (как в блоке выбора строк ИИ)
-const CM_TABLE_COLS = 7;    // стрелка + 6 колонок данных
-
-function _cmAreaSummary(area) {
-    return area > 0 ? ` · Σ Площадь опалубки: ${area.toFixed(2)} м²` : '';
-}
-
-function _cmElementRow(element, parentId, depth) {
-    const row = document.createElement('tr');
-    row.className = 'group-row hidden-row';
-    row.dataset.parent = parentId;
-    row.dataset.level = 'element';
-    // Площадь опалубки есть только у монолитных ж/б элементов; для сборных и
-    // неконструктивных элементов подсказываем, что она не требуется.
-    const areaTitle = element.areaBasis
-        ? ` title="${_cmEscape(element.areaBasis)}"`
-        : (element.area === null || element.area === undefined ? ' title="Площадь опалубки не требуется (сборный ж/б или неконструктивный элемент)"' : '');
-    row.innerHTML =
-        '<td></td>' +
-        `<td style="padding-left:${(depth + 1) * CM_GROUP_INDENT}px;">${_cmEscape(element.name || '—')}</td>` +
-        `<td>${_cmEscape(element.ifcClass || '—')}</td>` +
-        `<td>${_cmEscape(element.storey || '—')}</td>` +
-        `<td>${_cmEscape(element.mssk || '—')}</td>` +
-        `<td>${_cmFmtNumber(element.volume)}</td>` +
-        `<td${areaTitle}>${_cmFmtNumber(element.area)}</td>`;
-    return row;
-}
-
-function renderCheckModelGroups(data) {
-    const body = document.getElementById('checkModelGroupsBody');
-    const info = document.getElementById('checkModelGroupsInfo');
-    body.innerHTML = '';
-    checkModelGroupNodes.clear();
-    checkModelGroupsCounter = 0;
-
-    const addNode = (node, parentId, depth) => {
-        const id = `cm${checkModelGroupsCounter++}`;
-        const children = node.children || [];
-        const elements = node.elements || [];
-        const hasChildren = children.length > 0;
-        const hasElements = elements.length > 0;
-        checkModelGroupNodes.set(id, { node, parentId, hasChildren, hasElements, loaded: false, depth });
-
-        const style = CM_LEVEL_STYLES[node.level] || CM_LEVEL_STYLES.section;
-        const isRoot = !parentId;
-
-        const row = document.createElement('tr');
-        row.dataset.id = id;
-        row.dataset.parent = parentId || '';
-        row.dataset.level = node.level;
-        row.dataset.hasChildren = hasChildren ? '1' : '0';
-        // Корневой уровень (часть здания) — sticky-заголовок, как L1 в режиме ИИ
-        row.className = isRoot ? 'group-header cm-group' : 'group-row cm-group hidden-row';
-        row.style.cssText = `background:${style.bg} !important; cursor:pointer;`;
-
-        const title = _cmEscape(node.title || '');
-        const count = Number(node.count || 0);
-        const volume = Number(node.volume || 0);
-        const area = Number(node.area || 0);
-        row.innerHTML =
-            `<td style="text-align:center; padding-left:${depth * CM_GROUP_INDENT}px;">` +
-                `<span class="group-arrow" id="${id}_arrow">▶</span>` +
-            '</td>' +
-            `<td colspan="${CM_TABLE_COLS - 1}" style="font-weight:${style.weight};` +
-                `${style.size ? ` font-size:${style.size};` : ''} color:${style.color}; white-space:nowrap;">` +
-                `${style.icon ? style.icon + ' ' : ''}${title}` +
-                `<span class="group-badge">×${count}</span>` +
-                `<span style="font-size:11px; color:${style.summaryColor}; margin-left:12px;">` +
-                    `Σ Объём: ${volume.toFixed(2)} м³${_cmAreaSummary(area)}` +
-                '</span>' +
-            '</td>';
-
-        row.addEventListener('click', () => toggleCheckModelGroup(id));
-        body.appendChild(row);
-
-        if (hasChildren) children.forEach((child) => addNode(child, id, depth + 1));
-    };
-
-    (data.groups || []).forEach((group) => addNode(group, '', 0));
-
-    const total = Number(data.totalElements || 0);
-    const grouped = Number(data.groupedElements || 0);
-    const ungrouped = Number(data.ungroupedElements || 0);
-    info.textContent = `Всего элементов: ${total}. Распределено по разделам типового ВОР: ${grouped}.` +
-        (ungrouped ? ` Вне разделов (проёмы и неконструктивные элементы): ${ungrouped}.` : '');
-}
-
-function _cmGroupRow(id) {
-    return document.querySelector(`#checkModelGroupsBody tr[data-id="${id}"]`);
-}
-
-function _cmDescendants(id) {
-    const result = [];
-    const walk = (parentId) => {
-        document.querySelectorAll(`#checkModelGroupsBody tr[data-parent="${parentId}"]`).forEach((row) => {
-            result.push(row);
-            if (row.dataset.hasChildren === '1') walk(row.dataset.id);
-        });
-    };
-    walk(id);
-    return result;
-}
-
-function expandCheckModelGroup(id) {
-    const info = checkModelGroupNodes.get(id);
-    const row = _cmGroupRow(id);
-    if (!info || !row) return;
-    row.classList.add('cm-expanded');
-    const arrow = row.querySelector('.group-arrow');
-    if (arrow) { arrow.classList.add('expanded'); arrow.textContent = '▼'; }
-
-    if (info.hasElements && !info.loaded) {
-        const fragment = document.createDocumentFragment();
-        info.node.elements.forEach((element) => {
-            fragment.appendChild(_cmElementRow(element, id, info.depth));
-        });
-        row.after(fragment);
-        info.loaded = true;
-    }
-
-    document.querySelectorAll(`#checkModelGroupsBody tr[data-parent="${id}"]`).forEach((child) => {
-        child.classList.remove('hidden-row');
-    });
-}
-
-function collapseCheckModelGroup(id) {
-    const row = _cmGroupRow(id);
-    if (!row) return;
-    row.classList.remove('cm-expanded');
-    const arrow = row.querySelector('.group-arrow');
-    if (arrow) { arrow.classList.remove('expanded'); arrow.textContent = '▶'; }
-    _cmDescendants(id).forEach((child) => {
-        child.classList.add('hidden-row');
-        child.classList.remove('cm-expanded');
-        const childArrow = child.querySelector('.group-arrow');
-        if (childArrow) { childArrow.classList.remove('expanded'); childArrow.textContent = '▶'; }
-    });
-}
-
-function toggleCheckModelGroup(id) {
-    const row = _cmGroupRow(id);
-    if (!row) return;
-    if (row.classList.contains('cm-expanded')) collapseCheckModelGroup(id);
-    else expandCheckModelGroup(id);
-}
-
-function expandAllCheckModelGroups() {
-    checkModelGroupNodes.forEach((_info, id) => expandCheckModelGroup(id));
-}
-
-function collapseAllCheckModelGroups() {
-    checkModelGroupNodes.forEach((_info, id) => collapseCheckModelGroup(id));
+    const report = checkModelResultFiles.find((file) => (file.filename || '') === 'Проверка_ЦИМ_модели.xlsx')
+        || checkModelResultFiles.find((file) => /\.xlsx$/i.test(file.filename || ''));
+    if (report) downloadCheckModelFile(report.filename);
 }
 
 // ========== Загрузка файла ==========
