@@ -25,7 +25,6 @@ from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 
 from src.core.logger import setup_logger
-from src.services.structural_classification import LABELS, assess
 
 from .mapping import (
     MappingEntry,
@@ -48,6 +47,7 @@ from .requirements import (
 )
 from .values import value_issue
 from .summary import build_summary
+from .section import LABELS, check as check_section
 
 logger = setup_logger(__name__)
 
@@ -85,10 +85,81 @@ _KIND_TARGET = {
     "pylon": ("IfcColumn", "ЭЛ 30 16 50"),
 }
 
+# Видовые слова в наименованиях: пилон проверяется раньше колонны, потому что
+# «пилон» не содержит «колонн», но порядок всё равно фиксирован.
+_KIND_WORDS = (
+    ("pylon", ("пилон", "пилястр")),
+    ("column", ("колонн", "капител")),
+    ("wall", ("стена", "стенк", "перегородк")),
+)
+_KIND_PLURAL = {"wall": "стены", "column": "колонны", "pylon": "пилоны"}
+
+
+def _mssk_kind(code: str) -> Optional[str]:
+    """Вид конструкции по коду МССК (пилон отличается от колонны)."""
+    text = mssk_code_hint(code).lower()
+    for kind, words in _KIND_WORDS:
+        if any(word in text for word in words):
+            return kind
+    return None
+
+
+def _text_kind(text: str) -> Optional[str]:
+    """Вид конструкции по наименованию элемента (``None`` — не определить)."""
+    lowered = str(text or "").lower()
+    for kind, words in _KIND_WORDS:
+        if any(word in lowered for word in words):
+            return kind
+    return None
+
+
+def _section_attribute_issues(
+    row: Dict[str, Any], values: Dict[str, Any], kind: str
+) -> Dict[str, str]:
+    """Атрибуты элемента, которые расходятся с видом по геометрии сечения.
+
+    Returns:
+        Карта «атрибут → что сделать»: ``IfcClass`` (класс IFC не тот),
+        ``RUS_MSSK_Element_Code`` и ``RUS_MSSK_Element_Name`` (код/наименование
+        элемента МССК другого вида или не заполнены), ``RUS_Name``
+        (наименование прямо называет другой вид конструкции).
+    """
+    expected_class, expected_code = _KIND_TARGET[kind]
+    expected_name = LABELS[kind]
+    issues = {
+        "IfcClass": f"{row.get('IfcClass') or '—'} → {expected_class}",
+    }
+    code = str(values.get("RUS_MSSK_Element_Code") or "").strip()
+    if not code:
+        issues["RUS_MSSK_Element_Code"] = f"заполнить {expected_code}"
+    elif _mssk_kind(code) != kind:
+        issues["RUS_MSSK_Element_Code"] = (
+            f"{code} ({mssk_code_hint(code)}) → {expected_code}"
+        )
+    mssk_name = str(values.get("RUS_MSSK_Element_Name") or "").strip()
+    if not mssk_name:
+        issues["RUS_MSSK_Element_Name"] = f"заполнить «{expected_name}»"
+    elif _text_kind(mssk_name) != kind:
+        issues["RUS_MSSK_Element_Name"] = f"«{mssk_name}» → «{expected_name}»"
+    name = str(values.get("RUS_Name") or "").strip()
+    if name and _text_kind(name) not in (None, kind):
+        issues["RUS_Name"] = f"«{name}» → содержит «{expected_name}»"
+    return issues
+
 ProgressCallback = Callable[[int, str], None]
 
 
-def _geometry_kind(row: Dict[str, Any], values: Dict[str, Any]) -> Optional[str]:
+def _bbox_row(
+    row: Dict[str, Any], bbox_by_element: Dict[Any, Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Строка элемента вместе с габаритами bbox (в отчётных колонках их нет)."""
+    bbox = bbox_by_element.get((row.get("Файл"), row.get("GlobalId"))) or {}
+    return {**row, **bbox}
+
+
+def _geometry_kind(
+    values: Dict[str, Any], check: Optional[Dict[str, Any]]
+) -> Optional[str]:
     """Вид железобетонного элемента по геометрии сечения (``None`` — не определить).
 
     Расхождение IFC-класса с геометрией разбирает проверка 5.3, поэтому в
@@ -97,7 +168,6 @@ def _geometry_kind(row: Dict[str, Any], values: Dict[str, Any]) -> Optional[str]
     material = str(values.get("RUS_MSSK_Material_Code") or "")
     if not material.replace(" ", "").upper().startswith("СТ0015"):
         return None
-    check = assess({**row, **values})
     if not check or check.get("status") != "conflict":
         return None
     return "column" if check["candidates"][0] in ("column", "pylon") else "wall"
@@ -267,7 +337,7 @@ def _write_summary_sheets(book, report: Dict[str, Any]) -> None:
         ])
     for key, width in (
         ("A", 20), ("B", 22), ("C", 12), ("D", 24), ("E", 32), ("F", 32),
-        ("G", 10), ("H", 14), ("I", 12), ("J", 46), ("K", 90),
+        ("G", 10), ("H", 14), ("I", 12), ("J", 60), ("K", 90),
     ):
         rec.column_dimensions[key].width = width
     rec.freeze_panes = "A2"
@@ -334,11 +404,19 @@ def run_check_model(
                 logger.debug("Ошибка callback прогресса", exc_info=True)
 
     report_progress(45, "Чтение параметров элементов IFC...")
-    # Габариты bbox — служебные колонки дампа, в отчёт они не нужны.
+    # Габариты bbox — служебные колонки дампа, в отчёт они не нужны, но
+    # проверке сечения (5.3) нужен запасной источник размеров.
+    dump_rows = _read_raw_dump(session_path)
     raw_rows = [
         {key: value for key, value in row.items() if "bbox" not in str(key).casefold()}
-        for row in _read_raw_dump(session_path)
+        for row in dump_rows
     ]
+    bbox_by_element = {
+        (row.get("Файл"), row.get("GlobalId")): {
+            key: value for key, value in row.items() if "bbox" in str(key).casefold()
+        }
+        for row in dump_rows
+    }
 
     requirements = load_requirements()
     grouped = group_by_ifc_class(requirements)
@@ -600,15 +678,26 @@ def run_check_model(
             })
         stats["sets"] = set_stats
 
+        # Геометрия сечения стен и колонн: считается один раз на элемент и
+        # используется проверками 5.2 и 5.3.
+        section_checks = (
+            [
+                check_section(_bbox_row(row, bbox_by_element), values)
+                for row, values in zip(rows, values_by_row)
+            ]
+            if requirement.ifc_class in ("IfcWall", "IfcColumn")
+            else [None] * len(rows)
+        )
+
         # 5.2. Код МССК элемента должен соответствовать IFC-классу элемента.
         without_code = sum(1 for row in rows if not element_mssk_code(row))
         expected_kind = "column" if requirement.ifc_class == "IfcColumn" else "wall"
         invalid_rows = [
             (row, element_mssk_code(row))
-            for row, values in zip(rows, values_by_row)
+            for row, values, check in zip(rows, values_by_row, section_checks)
             if element_mssk_code(row)
             and not mssk_code_valid(element_mssk_code(row), requirement)
-            and _geometry_kind(row, values) in (None, expected_kind)
+            and _geometry_kind(values, check) in (None, expected_kind)
         ]
         stats["mssk"] = {
             "without_code": without_code,
@@ -674,19 +763,19 @@ def run_check_model(
             recommendations.append(issue)
 
         # 5.3. Геометрия железобетонных стен и колонн: класс IFC должен
-        # соответствовать сечению. Колонна — b/a <= 2,5 или hэт/b > 3,
-        # пилон — b/a <= 4, остальное — стена. IfcWall — только стены,
-        # IfcColumn — колонны и пилоны (различаются кодом МССК:
-        # ЭЛ 30 16 40 — колонна, ЭЛ 30 16 50 — пилон).
+        # соответствовать сечению. Колонна — b/a <= 2,5 или h/b > 3 (h —
+        # высота элемента), пилон — b/a <= 4, остальное — стена. Элементы
+        # без прямоугольного следа (изогнутые стены) не классифицируются.
+        # IfcWall — только стены, IfcColumn — колонны и пилоны (различаются
+        # кодом МССК: ЭЛ 30 16 40 — колонна, ЭЛ 30 16 50 — пилон).
         if requirement.ifc_class in ("IfcWall", "IfcColumn"):
             class_rows = []
             rc_rows = 0
-            for row, values in zip(rows, values_by_row):
+            for row, values, check in zip(rows, values_by_row, section_checks):
                 material = str(values.get("RUS_MSSK_Material_Code") or "")
                 if not material.replace(" ", "").upper().startswith("СТ0015"):
                     continue
                 rc_rows += 1
-                check = assess({**row, **values})
                 if not check or check.get("status") != "conflict":
                     continue
                 expected = (
@@ -697,19 +786,39 @@ def run_check_model(
                 # Класс IFC разошёлся с геометрией — этот случай ведёт эта
                 # проверка, в 5.2 такие элементы не попадают.
                 if check.get("model_kind") != expected:
-                    class_rows.append((row, check))
+                    class_rows.append(
+                        (
+                            row,
+                            check,
+                            _section_attribute_issues(
+                                row, values, check["candidates"][0]
+                            ),
+                        )
+                    )
             if class_rows:
+                # Разбивка «к какому виду относится по геометрии» и «какие
+                # атрибуты исправить» — по всем найденным элементам.
                 kind_counts = Counter(
-                    check["candidates"][0] for _, check in class_rows
+                    check["candidates"][0] for _, check, _ in class_rows
                 )
+                attribute_counts: Counter = Counter()
+                for _, _, attribute_issues in class_rows:
+                    attribute_counts.update(attribute_issues.keys())
                 parts = []
                 for kind, count in kind_counts.items():
                     ifc, mssk = _KIND_TARGET[kind]
                     parts.append(
-                        f"{LABELS[kind].lower()} — {count} (класс {ifc}"
+                        f"{_KIND_PLURAL[kind]} — {count} (класс {ifc}"
                         + (f", код МССК {mssk}" if mssk else "")
                         + ")"
                     )
+                # IfcClass уже назван в первой части — в перечне атрибутов он
+                # не повторяется.
+                attributes_text = "; ".join(
+                    f"{name} — {count} шт."
+                    for name, count in attribute_counts.most_common()
+                    if name != "IfcClass"
+                )
                 issue = {
                     "check": "Класс IFC по геометрии",
                     "code": code,
@@ -720,24 +829,43 @@ def run_check_model(
                     "unit": None,
                     "missing": len(class_rows),
                     "applicable": rc_rows,
+                    "kinds": dict(kind_counts),
+                    "attributes": dict(attribute_counts.most_common()),
                     "examples": [
                         {
                             "guid": row.get("GlobalId", ""),
                             "name": row.get("Name", ""),
                             "file": row.get("Файл", ""),
+                            "kind": check["candidates"][0],
+                            "attributes": attribute_issues,
                             "value": (
-                                f"b/a = {check['section_ratio']:g}; требуется "
-                                + _KIND_TARGET[check["candidates"][0]][0]
+                                f"b/a = {check['section_ratio']:g}; по геометрии — "
+                                f"{LABELS[check['candidates'][0]].lower()}"
+                                + (
+                                    "; исправить: "
+                                    + ", ".join(
+                                        f"{name} ({action})"
+                                        for name, action in attribute_issues.items()
+                                    )
+                                    if attribute_issues
+                                    else ""
+                                )
                             ),
                         }
-                        for row, check in class_rows[:5]
+                        for row, check, attribute_issues in class_rows
                     ],
                     "recommendation": (
                         f"Исправить класс IFC у {len(class_rows)} элементов "
                         f"«{requirement.element}» ({requirement.ifc_class}): "
                         f"по геометрии сечения — " + "; ".join(parts)
-                        + ". IfcWall применяется только для стен, IfcColumn — "
-                        "для колонн и пилонов."
+                        + (
+                            f". Кроме IfcClass исправить атрибуты: {attributes_text}"
+                            if attributes_text
+                            else ""
+                        )
+                        + ". IfcWall применяется только для стен, IfcColumn — для "
+                        "колонн и пилонов (ЭЛ 30 16 40 — колонна, "
+                        "ЭЛ 30 16 50 — пилон)."
                     ),
                 }
                 class_issues.append(issue)
@@ -942,3 +1070,41 @@ def run_check_model(
     _write_json(report_path, report)
     report_progress(100, "Проверка ЦИМ модели завершена")
     return report
+
+
+if __name__ == "__main__":  # самопроверка: python -m src.services.check_model.pipeline
+    # Стена, которую по сечению надо сделать пилоном: атрибуты МССК
+    # перечисляются с текущим значением и требуемым.
+    _issues = _section_attribute_issues(
+        {"IfcClass": "IfcWall"},
+        {
+            "RUS_MSSK_Element_Code": "ЭЛ 30 16 40",
+            "RUS_MSSK_Element_Name": "Колонна",
+            "RUS_Name": "Колонна 400х1600",
+        },
+        "pylon",
+    )
+    assert list(_issues) == [
+        "IfcClass",
+        "RUS_MSSK_Element_Code",
+        "RUS_MSSK_Element_Name",
+        "RUS_Name",
+    ], _issues
+    assert _issues["RUS_MSSK_Element_Code"].endswith("→ ЭЛ 30 16 50"), _issues
+    # Колонна, у которой атрибуты уже верные, — только класс IFC.
+    assert list(
+        _section_attribute_issues(
+            {"IfcClass": "IfcWall"},
+            {
+                "RUS_MSSK_Element_Code": "ЭЛ 30 16 40",
+                "RUS_MSSK_Element_Name": "Колонна",
+                "RUS_Name": "Колонна 500х500",
+            },
+            "column",
+        )
+    ) == ["IfcClass"]
+    assert _mssk_kind("ЭЛ 30 16 50") == "pylon"
+    assert _mssk_kind("ЭЛ 30 16 40") == "column"
+    assert _mssk_kind("ЭЛ 30 10 15") == "wall"
+    assert _text_kind("Опора колонны") == "column"
+    print("pipeline.py: ok")

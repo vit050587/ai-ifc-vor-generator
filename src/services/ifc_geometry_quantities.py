@@ -76,7 +76,8 @@ def reuse_mesh(element, vertices, faces):
     if key in cache:
         return
     required = ('volume', 'area') if _is_slab(element) else ('volume', 'area', 'length', 'width', 'height')
-    if all(_available({}, element, metric) for metric in required):
+    # Стенам и колоннам габариты нужны всегда: проверка сечения берёт их из меша.
+    if not _is_section(element) and all(_available({}, element, metric) for metric in required):
         return
     cache[key] = mesh_quantities(vertices, faces, element.is_a())
 
@@ -119,6 +120,11 @@ _DIMENSION_METRICS = frozenset(('length', 'width', 'height'))
 # есть только толщина, периметр, площадь и объём, а они берутся из
 # Qto_SlabBaseQuantities (Depth, Perimeter, Net/GrossArea, Net/GrossVolume).
 _SLAB_CLASSES = ('IfcSlab', 'IfcSlabStandardCase', 'IfcSlabElementedCase')
+
+# Стены и колонны: размеры их сечения проверка ЦИМ берёт только из габаритов
+# меша, поэтому QTO и атрибуты элемента для этих габаритов не используются.
+_SECTION_CLASSES = ('IfcWall', 'IfcWallStandardCase', 'IfcWallElementedCase',
+                    'IfcColumn', 'IfcColumnStandardCase')
 
 
 def _available(row, element, metric):
@@ -172,16 +178,30 @@ def _is_slab(element) -> bool:
         return False
 
 
+def _is_section(element) -> bool:
+    """True для стен и колонн: их сечение проверяется только по мешу."""
+    try:
+        return any(element.is_a(name) for name in _SECTION_CLASSES)
+    except Exception:
+        return False
+
+
 def fill_missing(row, element, compute_fn=None, required=('volume', 'area')):
     """QTO first; calculate and publish only requested missing measures.
 
     Dimensions are also available when volume itself needs geometry. A missing
     diagnostic bounding-box column is never a reason to recalculate valid QTO.
+    Wall and column dimensions are always taken from the mesh: they are
+    recalculated even when QTO or attributes already have such values.
     Slab dimensions are never calculated when QTO already has volume and area:
     the ЦИМ requirements for ``IfcSlab`` do not contain length/width/height.
     """
     from .ifc_quantities import number
     missing = {metric for metric in required if not _available(row, element, metric)}
+    if _is_section(element):
+        # Сечение стен и колонн проверяется только по габаритам меша, поэтому
+        # размеры пересчитываются, даже если они есть в QTO или атрибутах.
+        missing.update(_DIMENSION_METRICS.intersection(required))
     if not missing:
         return row
     if 'volume' in missing:

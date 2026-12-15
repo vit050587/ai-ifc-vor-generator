@@ -1,0 +1,285 @@
+"""Классификация железобетонных стен и колонн по сечению — только проверка ЦИМ.
+
+Размеры берутся только из габаритов меша (``QTO_bbox::*_мм``); значения
+атрибутов элемента (``RUS_Thickness``, ``RUS_Width``, ``RUS_Length``,
+``RUS_Height``) не используются.
+
+Роли габаритов меша:
+
+* **толщина (ширина)** — меньшее сечение по горизонтали (``Ширина_мм``);
+* **длина** — большее сечение по горизонтали (``Длина_мм``);
+* **высота** — сечение по вертикали (``Высота_мм``); критерий ``h/b`` берёт
+  высоту самого элемента: колонна проходит на всю высоту этажа, а подоконная
+  часть стены — нет, и высота этажа вместо её собственной дала бы колонну.
+
+Габариты меша — это сечение только у элемента с прямоугольным следом. У
+изогнутой стены они описывают габарит дуги (в обследованной модели —
+7,2 × 23,4 м при толщине 200 мм), поэтому такие элементы не классифицируются.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any, Dict, Mapping, Optional
+
+LABELS = {"wall": "Стена", "column": "Колонна", "pylon": "Пилон"}
+
+BBOX_LENGTH = "QTO_bbox::Длина_мм"    # больший горизонтальный габарит меша
+BBOX_WIDTH = "QTO_bbox::Ширина_мм"    # меньший горизонтальный габарит меша
+BBOX_HEIGHT = "QTO_bbox::Высота_мм"
+MESH_VOLUME = ("QTO_geom::Объём_м3", "QTO_bbox::Объём_м3")  # объём меша, не габарита
+
+WALL_CLASSES = frozenset({"IfcWall", "IfcWallStandardCase", "IfcWallElementedCase"})
+COLUMN_CLASSES = frozenset({"IfcColumn", "IfcColumnStandardCase"})
+
+# Критерий рабочей группы: колонна — b/a <= 2,5 или h/b > 3,
+# пилон — b/a <= 4, остальное — стена.
+COLUMN_RATIO = 2.5
+PYLON_RATIO = 4.0
+COLUMN_HEIGHT_RATIO = 3.0
+
+# Доля габаритного прямоугольника, которую должен занимать след элемента.
+# Изогнутая стена занимает единицы процентов (2,9 % и 1,5 % в обследованной
+# модели), прямоугольная стена с проёмами — не меньше 40 %.
+FOOTPRINT_SHARE = 0.25
+# Меньший габарит тоньше 100 мм — обрезок геометрии, а не сечение (в модели
+# есть стена 200 × 50 мм).
+MIN_SECTION_MM = 100
+
+
+def _number(value: Any) -> Optional[float]:
+    """Число из значения дампа (в дампе числа бывают строками с запятой)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(str(value).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _size(row: Mapping[str, Any], bbox: str) -> Optional[float]:
+    """Габарит меша (мм); ``None`` — колонка пуста."""
+    value = _number(row.get(bbox))
+    return value if value is not None and value > 0 else None
+
+
+def _footprint_mm2(row: Mapping[str, Any], height_mm: Optional[float]) -> Optional[float]:
+    """Площадь следа элемента в плане (мм²): объём меша / высота.
+
+    Объём берётся по замкнутой геометрии IFC, а не габаритный: габаритный
+    объём изогнутой стены равен произведению габаритов и следа не даёт.
+    shortcut: без объёма (незамкнутая геометрия) изогнутая стена не
+    распознаётся — тогда нужна ось из IFC, когда такой случай появится.
+    """
+    volume = next(
+        (value for value in (_number(row.get(key)) for key in MESH_VOLUME)
+         if value is not None),
+        None,
+    )
+    if volume is None or not height_mm:
+        return None
+    return volume * 1_000_000_000.0 / height_mm
+
+
+def _load_bearing(row: Mapping[str, Any]) -> Optional[bool]:
+    """Несущая роль элемента: ``None`` — не подтверждена или противоречива."""
+    found = set()
+    for key, value in row.items():
+        if not re.search(
+            r"(?:^|::|_)(?:LoadBearing|Несущая|Несущий|Несущая конструкция)$",
+            str(key),
+            re.I,
+        ):
+            continue
+        text = str(value).strip().lower()
+        if text in ("true", "1", "да", "yes"):
+            found.add(True)
+        elif text in ("false", "0", "нет", "no"):
+            found.add(False)
+    return found.pop() if len(found) == 1 else None
+
+
+def check(
+    row: Mapping[str, Any],
+    values: Optional[Mapping[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Классифицировать стену или колонну по сечению.
+
+    Args:
+        row: строка сырого дампа (должна быть дополнена габаритами меша).
+        values: значения требуемых атрибутов элемента (наименование, несущая
+            роль); размеры сечения из них не берутся.
+
+    Returns:
+        Результат проверки (``candidates``, ``status``, ``section_ratio``, ...)
+        или ``None``, если элемент вне проверки.
+    """
+    cls = str(row.get("IfcClass") or row.get("Тип элемента") or "")
+    if cls in WALL_CLASSES:
+        kind = "wall"
+    elif cls in COLUMN_CLASSES:
+        kind = "column"
+    else:
+        return None
+    data = {
+        **row,
+        **{
+            key: value
+            for key, value in (values or {}).items()
+            if value not in (None, "")
+        },
+    }
+    text = " ".join(
+        str(data.get(key) or "")
+        for key in ("Name", "Имя", "ObjectType", "Элемент_ЦИМ", "RUS_MSSK_Element_Name")
+    )
+    if re.search(r"парапет|приям|фундамент", text, re.I):
+        return None
+
+    result: Dict[str, Any] = {
+        "model_kind": kind,
+        "candidates": [],
+        "status": "unverified",
+        "a_mm": None,
+        "b_mm": None,
+        "section_ratio": None,
+        "height_mm": None,
+        "height_ratio": None,
+        "sources": [],
+        "message": "",
+    }
+    bearing = _load_bearing(data)
+    if bearing is False:
+        result.update(
+            status="not_applicable",
+            message="Элемент ненесущий; критерий несущих стен, колонн и пилонов не применяется.",
+        )
+        return result
+    if re.search(r"кругл|кругов|оваль|тавров|двутавр|[Ø⌀]", text, re.I):
+        result["message"] = (
+            "Прямоугольное сечение не подтверждено; проверка по двум размерам неприменима."
+        )
+        return result
+
+    low = _size(data, BBOX_WIDTH)
+    high = _size(data, BBOX_LENGTH)
+    height = _size(data, BBOX_HEIGHT)
+    if low is None or high is None:
+        result["message"] = (
+            f"Нет габаритов меша: пусты {BBOX_WIDTH} и {BBOX_LENGTH}."
+        )
+        return result
+    a, b = sorted((low, high))
+    if a < MIN_SECTION_MM:
+        result["message"] = (
+            f"Меньший габарит {a:g} мм — обрезок геометрии, сечение не классифицируется."
+        )
+        return result
+    footprint = _footprint_mm2(data, height)
+    if footprint is not None and footprint < FOOTPRINT_SHARE * low * high:
+        result["message"] = (
+            "След элемента меньше четверти габаритного прямоугольника: стена "
+            "изогнута или контур не прямоугольный, проверка по двум размерам неприменима."
+        )
+        return result
+    ratio = b / a
+    result.update(
+        a_mm=a,
+        b_mm=b,
+        section_ratio=ratio,
+        height_mm=height,
+        height_ratio=height / b if height else None,
+        sources=[BBOX_WIDTH, BBOX_LENGTH] + ([BBOX_HEIGHT] if height else []),
+    )
+    notes = [f"b/a = {ratio:g}" + (f"; h/b = {height / b:g}" if height else "")]
+    if ratio <= COLUMN_RATIO or (height is not None and height / b > COLUMN_HEIGHT_RATIO):
+        result["candidates"] = ["column"]
+    elif ratio <= PYLON_RATIO:
+        result["candidates"] = ["pylon"]
+    else:
+        result["candidates"] = ["wall"]
+    expected = "column" if result["candidates"][0] in ("column", "pylon") else "wall"
+    # Без высоты элемента критерий h/b > 3 не проверен: вывод делается только
+    # там, где он не может изменить результат (b/a <= 2,5 — колонна).
+    if height is None:
+        notes.append("Высота элемента неизвестна; условие h/b > 3 не проверено")
+    if bearing is True and (height is not None or ratio <= COLUMN_RATIO):
+        result["status"] = "confirmed" if kind == expected else "conflict"
+        if kind != expected:
+            notes.append("Класс IFC расходится с геометрией сечения")
+    result["message"] = ". ".join(notes)
+    return result
+
+
+if __name__ == "__main__":  # самопроверка: python -m src.services.check_model.section
+    _bearing = {"Свойство::RusSet_Identification::RUS_LoadBearing": True}
+
+    def _bbox(short, long, height):
+        return {
+            "QTO_bbox::Ширина_мм": short,
+            "QTO_bbox::Длина_мм": long,
+            "QTO_bbox::Высота_мм": height,
+        }
+
+    def _mesh(height, volume_m3):
+        return {"QTO_bbox::Высота_мм": height, "QTO_geom::Объём_м3": volume_m3}
+
+    # Колонна 500x500x4000 по мешу; атрибуты RUS_* с другими размерами не влияют.
+    _column = check(
+        {"IfcClass": "IfcColumn", **_bearing, **_bbox(500, 500, 4000), **_mesh(4000, 1.0)},
+        {"RUS_Width": 200, "RUS_Height": 2000, "RUS_Length": 8340},
+    )
+    assert (_column["a_mm"], _column["b_mm"]) == (500, 500), _column
+    assert _column["candidates"] == ["column"] and _column["status"] == "confirmed", _column
+    assert _column["sources"] == [
+        "QTO_bbox::Ширина_мм",
+        "QTO_bbox::Длина_мм",
+        "QTO_bbox::Высота_мм",
+    ], _column
+    # 400x1600 по мешу — пилон, хотя RUS_Width = 500.
+    _pylon = check(
+        {"IfcClass": "IfcColumn", **_bearing, **_bbox(400, 1600, 3000), **_mesh(3000, 1.92)},
+        {"RUS_Width": 500, "RUS_Height": 500},
+    )
+    assert (_pylon["a_mm"], _pylon["b_mm"]) == (400, 1600), _pylon
+    assert _pylon["candidates"] == ["pylon"], _pylon
+    # Стена 300x63270 по мешу — стена, хотя RUS_Thickness = 200.
+    _wall = check(
+        {"IfcClass": "IfcWall", **_bearing, **_bbox(300, 63270, 3000), **_mesh(3000, 56.9)},
+        {"RUS_Thickness": 200},
+    )
+    assert _wall["candidates"] == ["wall"] and _wall["status"] == "confirmed", _wall
+    # Короткая стена 300x730 при высоте 4800: h/b = 6,6 > 3 — колонна.
+    _short = check(
+        {"IfcClass": "IfcWall", **_bearing, **_bbox(300, 730, 4800), **_mesh(4800, 1.05)}, {}
+    )
+    assert _short["candidates"] == ["column"] and _short["status"] == "conflict", _short
+    # Подоконная часть 160x1320 высотой 860 при этаже 4050: высота элемента
+    # даёт h/b = 0,65 — это стена, а не колонна.
+    _sill = check(
+        {"IfcClass": "IfcWall", **_bearing, **_bbox(160, 1320, 860), **_mesh(860, 0.1816)}, {}
+    )
+    assert _sill["candidates"] == ["wall"] and _sill["status"] == "confirmed", _sill
+    # Изогнутая стена: габариты 7253 x 23433 — это габарит дуги, а не сечение
+    # (след 4,96 м² = 2,9 % габаритного прямоугольника), b/a = 3,2 не считается.
+    _curved = check(
+        {"IfcClass": "IfcWall", **_bearing, **_bbox(7252.6, 23432.8, 2110), **_mesh(2110, 10.47)},
+        {},
+    )
+    assert _curved["candidates"] == [] and _curved["status"] == "unverified", _curved
+    # Стена-обрезок 200 x 50 мм — не сечение.
+    _sliver = check(
+        {"IfcClass": "IfcWall", **_bearing, **_bbox(50, 200, 4230), **_mesh(4230, 0.0414)}, {}
+    )
+    assert _sliver["candidates"] == [] and _sliver["status"] == "unverified", _sliver
+    # Без высоты элемента b/a = 1,3 решает без неё, b/a = 6,6 — нет.
+    assert check({"IfcClass": "IfcWall", **_bearing, **_bbox(300, 400, None)})["status"] == "conflict"
+    assert check({"IfcClass": "IfcWall", **_bearing, **_bbox(200, 1320, None)})["status"] == "unverified"
+    # Без габаритов меша элемент не классифицируется, даже если атрибуты заполнены.
+    _empty = check(
+        {"IfcClass": "IfcColumn", **_bearing}, {"RUS_Width": 500, "RUS_Height": 500}
+    )
+    assert _empty["candidates"] == [] and _empty["status"] == "unverified", _empty
+    print("section.py: ok")

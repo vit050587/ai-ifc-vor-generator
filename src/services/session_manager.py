@@ -818,6 +818,8 @@ class SessionManager:
                     exclude_classes=(),
                     compute_dimensions=True,
                     dimension_classes=dimension_classes,
+                    # Проверке ЦИМ опалубка не нужна — только bbox-габариты.
+                    formwork=False,
                 )
 
                 # Количество элементов каждого IFC-класса в самом файле — для

@@ -1358,16 +1358,21 @@ def _surface_formwork_from_mesh(verts, faces, kind):
     return result
 
 
-def warm_formwork_surface_cache(model, elements=None):
-    """Batch IFC geometry on the engine's workers; reuse it in both exports."""
+def warm_formwork_surface_cache(model, elements=None, formwork=True):
+    """Batch IFC geometry on the engine's workers; reuse it in both exports.
+
+    ``formwork=False`` — только построить меши, по которым считаются
+    недостающие bbox-габариты (проверка ЦИМ): площади опалубки не считаются.
+    """
     if not isinstance(model, ifcopenshell.file):
         return
     cache = _FORMWORK_SURFACE_CACHE.setdefault(model, {})
     selected = [e for e in (elements if elements is not None else model.by_type('IfcElement'))
-                if e.id() not in cache and _surface_formwork_kind(e.is_a(), getattr(e, 'Name', ''), getattr(e, 'ObjectType', ''))]
+                if e.id() not in cache and (not formwork or _surface_formwork_kind(e.is_a(), getattr(e, 'Name', ''), getattr(e, 'ObjectType', '')))]
     if not selected:
         return
-    kinds = {e.id(): _surface_formwork_kind(e.is_a(), e.Name, e.ObjectType) for e in selected}
+    kinds = ({e.id(): _surface_formwork_kind(e.is_a(), e.Name, e.ObjectType) for e in selected}
+             if formwork else {})
     settings = ifcopenshell.geom.settings()
     # One local SI mesh serves volume/dimensions and world-space formwork.
     # Keeping the original local axes matters for rotated columns and beams.
@@ -1380,7 +1385,7 @@ def warm_formwork_surface_cache(model, elements=None):
     unit_scale = calculate_unit_scale(model)
     workers = min(8, os.cpu_count() or 1)
     started = time.perf_counter()
-    logger.info('Геометрия опалубки: %d элементов, потоков: %d', len(selected), workers)
+    logger.info('Геометрия элементов: %d элементов, потоков: %d', len(selected), workers)
     try:
         iterator = ifcopenshell.geom.iterator(settings, model, workers, include=selected)
         if not iterator.initialize():
@@ -1390,25 +1395,26 @@ def warm_formwork_surface_cache(model, elements=None):
         while True:
             shape = iterator.get()
             local_vertices = np.asarray(shape.geometry.verts).reshape(-1, 3)
-            matrix = get_shape_matrix(shape)
-            world_vertices = local_vertices @ matrix[:3, :3].T + matrix[:3, 3]
-            result = _surface_formwork_from_mesh(world_vertices, shape.geometry.faces, kinds[shape.id])
-            if result:
-                # Same world bounds as CONVERT_BACK_UNITS=True, without a
-                # second engine call when the perimeter/depth QTO is absent.
-                result['_bbox_native'] = tuple(np.ptp(world_vertices, axis=0) / unit_scale)
-                cache[shape.id] = result
+            if formwork:
+                matrix = get_shape_matrix(shape)
+                world_vertices = local_vertices @ matrix[:3, :3].T + matrix[:3, 3]
+                result = _surface_formwork_from_mesh(world_vertices, shape.geometry.faces, kinds[shape.id])
+                if result:
+                    # Same world bounds as CONVERT_BACK_UNITS=True, without a
+                    # second engine call when the perimeter/depth QTO is absent.
+                    result['_bbox_native'] = tuple(np.ptp(world_vertices, axis=0) / unit_scale)
+                    cache[shape.id] = result
             reuse_mesh(by_id[shape.id], local_vertices, shape.geometry.faces)
             count += 1
             now = time.perf_counter()
-            if count % 100 == 0 or now - last_progress >= 10:
-                logger.info('Геометрия опалубки: %d из %d элементов, %.1f с', count, len(selected), now - started)
+            if now - last_progress >= 10:
+                logger.info('Геометрия элементов: %d из %d элементов, %.1f с', count, len(selected), now - started)
                 last_progress = now
             if not iterator.next():
                 break
-        logger.info('Геометрия опалубки: готово %d элементов за %.1f с', count, time.perf_counter() - started)
+        logger.info('Геометрия элементов: готово %d элементов за %.1f с', count, time.perf_counter() - started)
     except Exception as exc:
-        logger.debug('Пакетная геометрия опалубки: %s; оставшиеся элементы вычисляются отдельно', exc)
+        logger.debug('Пакетная геометрия элементов: %s; оставшиеся элементы вычисляются отдельно', exc)
 
 
 def _compute_surface_formwork_quantities(element):
@@ -1473,17 +1479,23 @@ def _compute_formwork_contour_quantities(element):
         return {}
 
 
-def _compute_formwork_quantities(element):
-    if (getattr(element, 'is_a', lambda: '')() == 'IfcSlab'
+def _compute_formwork_quantities(element, contour=True):
+    if (contour
+            and getattr(element, 'is_a', lambda: '')() == 'IfcSlab'
             and _is_foundation_plate(getattr(element, 'Name', ''), getattr(element, 'ObjectType', ''))):
-        contour = _compute_formwork_contour_quantities(element)
-        if contour:
-            return contour
+        values = _compute_formwork_contour_quantities(element)
+        if values:
+            return values
     return _compute_formwork_bbox_quantities(element)
 
 
-def enrich_formwork_quantities(row, element):
-    """Use the same per-element perimeter/depth fallback as zero_step."""
+def enrich_formwork_quantities(row, element, formwork=True):
+    """Use the same per-element perimeter/depth fallback as zero_step.
+
+    ``formwork=False`` — проверка ЦИМ: площади опалубки по мешу не считаются,
+    остаётся только bbox-периметр/толщина плит и маршей (их использует
+    ``check_model/geometry.py`` для габаритов).
+    """
     if row.get("IfcClass") not in ("IfcSlab", "IfcStairFlight", "IfcWall", "IfcWallStandardCase", "IfcBeam", "IfcColumn", "IfcFooting"):
         return row
     if (row.get('IfcClass') in ('IfcWall', 'IfcWallStandardCase')
@@ -1491,7 +1503,8 @@ def enrich_formwork_quantities(row, element):
         for key in ('QTO_geom::Площадь_опалубки_м2', 'QTO_geom::Площадь_низа_м2', 'QTO_geom::Площадь_торцов_м2'):
             row.pop(key, None)
         return row
-    if (_surface_formwork_kind(row.get('IfcClass'), row.get('Name'), row.get('ObjectType'))
+    if (formwork
+            and _surface_formwork_kind(row.get('IfcClass'), row.get('Name'), row.get('ObjectType'))
             and (not row.get('QTO_geom::Площадь_опалубки_м2')
                  or (_surface_formwork_kind(row.get('IfcClass'), row.get('Name'), row.get('ObjectType')) in ('slab', 'landing', 'flight')
                      and 'QTO_geom::Горизонтальная_проекция_м2' not in row))):
@@ -1514,7 +1527,7 @@ def enrich_formwork_quantities(row, element):
     perimeter = positive("QTO::Qto_SlabBaseQuantities::Perimeter") or positive('QTO_geom::Внешний_периметр_мм') or (not foundation and positive("QTO_bbox::Периметр_мм"))
     depth = positive("QTO::Qto_SlabBaseQuantities::Depth") or positive("QTO_bbox::Толщина_мм")
     if not perimeter or not depth:
-        values = _compute_formwork_quantities(element)
+        values = _compute_formwork_quantities(element, contour=formwork)
         if not perimeter and values.get("perimeter_mm"):
             key = 'QTO_geom::Внешний_периметр_мм' if values.get('method') == 'outer_contour' else 'QTO_bbox::Периметр_мм'
             row[key] = values["perimeter_mm"]
@@ -1703,7 +1716,7 @@ def enrich_work_height(row, element):
 
 
 def _collect_element_data(element, compute_bbox_qto=True, compute_dimensions=False,
-                          opening_ends=False):
+                          opening_ends=False, formwork=True):
     """Собирает все параметры одного элемента в словарь (колонка -> значение).
 
     Args:
@@ -1719,6 +1732,8 @@ def _collect_element_data(element, compute_bbox_qto=True, compute_dimensions=Fal
             проверке ЦИМ для расчёта опалубки по всем четырём боковым
             поверхностям; по умолчанию выключено, поэтому поведение режимов
             ЦС/ИИ не меняется.
+        formwork: считать площади опалубки по мешу. Проверка ЦИМ передаёт
+            ``False`` — ей нужны только bbox-габариты.
     """
     row = {}
 
@@ -1763,7 +1778,7 @@ def _collect_element_data(element, compute_bbox_qto=True, compute_dimensions=Fal
     from .ifc_quantities import stamp_ifc_volume
     stamp_ifc_volume(row, element)
     enrich_work_height(row, element)
-    row = enrich_formwork_quantities(row, element)
+    row = enrich_formwork_quantities(row, element, formwork=formwork)
     if opening_ends and element.is_a() in _WALL_OPENING_CLASSES:
         ends = wall_ends_area_m2(row, element)
         if ends:
@@ -1786,6 +1801,7 @@ def dump_ifc_elements_raw(
     compute_dimensions: bool = False,
     dimension_classes=None,
     opening_ends: bool = False,
+    formwork: bool = True,
 ) -> str:
     """Сохраняет XLSX со всеми элементами IFC и их сырыми параметрами.
 
@@ -1810,6 +1826,10 @@ def dump_ifc_elements_raw(
             проверкой ЦИМ для расчёта опалубки стен по всем четырём боковым
             поверхностям; по умолчанию выключено, поэтому состав колонок
             дампа режимов ЦС/ИИ не меняется.
+        formwork: считать площади опалубки по мешу (пакетная геометрия).
+            Проверка ЦИМ передаёт ``False``: ей опалубка не нужна, а пакетная
+            триангуляция всех конструктивных элементов — самая долгая часть
+            выгрузки дампа.
 
     Returns:
         Путь к созданному XLSX-файлу или пустая строка, если элементов нет.
@@ -1834,7 +1854,7 @@ def dump_ifc_elements_raw(
         logger.warning("В IFC-файле не найдено ни одного элемента IfcElement")
         return ""
 
-    warm_formwork_surface_cache(model, elements)
+    warm_formwork_surface_cache(model, elements, formwork=formwork)
 
     # В режимах ЦС/ИИ вырезы (IfcOpeningElement) и прокси-элементы
     # (IfcBuildingElementProxy) не нужны в сыром дампе.
@@ -1868,6 +1888,7 @@ def dump_ifc_elements_raw(
             compute_bbox_qto=compute_bbox_qto,
             compute_dimensions=needs_dimensions,
             opening_ends=opening_ends,
+            formwork=formwork,
         )
         rows.append(row)
         # Накапливаем колонки в порядке первого появления.
