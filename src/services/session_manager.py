@@ -818,7 +818,6 @@ class SessionManager:
                     exclude_classes=(),
                     compute_dimensions=True,
                     dimension_classes=dimension_classes,
-                    # Проверке ЦИМ опалубка не нужна — только bbox-габариты.
                     formwork=False,
                 )
 
@@ -1793,7 +1792,8 @@ class SessionManager:
                 processing_type: str = "KR",
                 global_constants: Dict[str, str] = None,
                 floor_height: float = None,
-                material_code_overrides: Dict[int, str] = None) -> Dict[str, Any]:
+                material_code_overrides: Dict[int, str] = None,
+                project_conditions: Dict[str, Any] = None) -> Dict[str, Any]:
         
         s = self.get(session_id)
         if not s:
@@ -1830,6 +1830,9 @@ class SessionManager:
         session_dir = os.path.join(self.output_folder, session_id)
         run_dir = os.path.join(session_dir, f'run_{run_number:03d}')
         os.makedirs(run_dir, exist_ok=True)
+        if project_conditions is not None:
+            with open(os.path.join(run_dir, "Параметры_проекта_ВОР.json"), "w", encoding="utf-8") as stream:
+                json.dump(project_conditions, stream, ensure_ascii=False)
         
         run_excel_name = os.path.basename(excel_path)
         run_excel_path = os.path.join(run_dir, run_excel_name)
@@ -1966,7 +1969,8 @@ class SessionManager:
                     processing_type: str = "KR",
                     global_constants: Dict[str, str] = None,
                     floor_height: float = None,
-                    material_code_overrides: Dict[int, str] = None) -> Dict[str, Any]:
+                    material_code_overrides: Dict[int, str] = None,
+                project_conditions: Dict[str, Any] = None) -> Dict[str, Any]:
         s = self.get(session_id)
         if not s:
             raise KeyError("Сессия не найдена")
@@ -2001,7 +2005,7 @@ class SessionManager:
             row_types or {}, row_materials or {},
             building_height, grouped_data or {},
             processing_type, global_constants or {},
-            floor_height, material_code_overrides or {}
+            floor_height, material_code_overrides or {}, project_conditions
         )
     
     def _run_processing_pipeline_in_run(self, session_id: str, run_id: str, 
@@ -2552,7 +2556,14 @@ class SessionManager:
             try:
                 from src.services.estimate_export import build as build_estimate
                 self._update_progress(session_id, 98, f"Запуск {run_number}: Сметная форма и проверка коэффициентов...")
-                estimate = build_estimate(run_dir, project_name=ifc_file_name)
+                import time
+                last_progress = [0.0]
+                def estimate_progress(index, total, code):
+                    now = time.monotonic()
+                    if now - last_progress[0] >= 15:
+                        last_progress[0] = now
+                        self._update_progress(session_id, 98, f"Запуск {run_number}: Сметная форма и проверка коэффициентов: строка {index + 1} из {total}, {code}")
+                estimate = build_estimate(run_dir, project_name=ifc_file_name, project_address=(self.get(session_id) or {}).get('project_address') or '', progress=estimate_progress)
                 self.register_file(session_id, os.path.join(run_dir, 'Смета_по_сформированному_перечню.xlsx'))
                 if estimate['warnings']:
                     logger.warning("Сметная форма: %s предупреждений", len(estimate['warnings']))

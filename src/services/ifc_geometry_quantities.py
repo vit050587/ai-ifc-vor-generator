@@ -36,6 +36,22 @@ def mesh_quantities(vertices, faces, ifc_class):
     triangles = vertices[faces]
     crosses = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     result[BBOX_FIELDS[3]] = float(np.linalg.norm(crosses, axis=1).sum() / 2)
+    if ifc_class in ('IfcCovering', 'IfcWall', 'IfcWallStandardCase') and sorted(dims)[1] > 0 and min(dims) <= sorted(dims)[1] * .25:
+        # A thin covering is measured on its face, not on both faces and its edges.
+        from shapely import polygons, union_all
+        from shapely.errors import GEOSException
+        axes = [axis for axis in range(3) if axis != int(np.argmin(dims))]
+        projected = triangles[:, :, axes]
+        first, second = projected[:, 1] - projected[:, 0], projected[:, 2] - projected[:, 0]
+        valid_projection = np.abs(first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]) > 1e-12
+        if valid_projection.any():
+            try:
+                area = float(union_all(polygons(projected[valid_projection])).area)
+            except GEOSException:
+                area = 0
+            if area > 0 and np.isfinite(area):
+                field = 'QTO_geom::Площадь_облицовки_м2' if ifc_class == 'IfcCovering' else 'QTO_geom::Площадь_стены_м2'
+                result[field] = area
     edges = Counter(tuple(sorted((int(a), int(b)))) for face in welded
                     for a, b in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])))
     oriented = Counter((int(a), int(b)) for face in welded
@@ -106,7 +122,7 @@ def compute(element):
 
 _FIELDS = {
     'volume': ('QTO_geom::Объём_м3', 'QTO_bbox::Объём_м3'),
-    'area': ('QTO_bbox::Площадь_поверхности_м2',),
+    'area': ('QTO_bbox::Площадь_поверхности_м2', 'QTO_geom::Площадь_облицовки_м2', 'QTO_geom::Площадь_стены_м2'),
     'length': ('QTO_bbox::Длина_мм',),
     'width': ('QTO_bbox::Ширина_мм',),
     'height': ('QTO_bbox::Высота_мм',),

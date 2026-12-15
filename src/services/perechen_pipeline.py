@@ -359,6 +359,8 @@ def finalize_rows(el: Dict[str, Any], q: Dict[str, float], works, subs) -> List[
         b_exp = 7.5
     for w in works:
         for r in w["rates"]:
+            if r["pressmark"].startswith("3.6-61-"):
+                continue
             if (r["pressmark"].startswith("1.3-1-") and b_exp is not None
                     and _bwf(r["title"])[0] not in (None, b_exp)):
                 continue   # бетонная смесь не того класса — неверный материал хуже отсутствующего

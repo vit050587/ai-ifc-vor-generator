@@ -84,6 +84,8 @@ def compact_quantity_comment(cell, row, side, source_file, details, detail_rows)
     elif row.get(side + 'SourceRows'):
         lines.append(f"Источник: {Path(source_file).name}; объединено строк: {len(row[side + 'SourceRows'])}.")
     reason = row.get(side + 'VolumeSource') or (row.get('modelReason') if side == 'generated' else '') or ''
+    if reason:
+        lines.append('Данные: ' + reason)
     mixes = list(dict.fromkeys(re.findall(r'объём бетонирования[^;\n]*×[^;\n]*', reason)))
     calculation = re.sub(r'\s+', ' ', re.sub(r'\[[^\]]*\]', '', row.get(side + 'Calculation') or '')).strip()
     if len(mixes) == 1:
@@ -171,7 +173,7 @@ def typical_views(typical):
         raise ValueError('Для оформления сравнения нужны исходные файлы типового ВОР')
     book = load_workbook(Path(sources[0]))
     customer = load_workbook(Path(sources[1]))
-    sheet = book['ВОР КР_ЖС']
+    sheet = book['ВОР АР'] if 'ВОР АР' in book.sheetnames else book['ВОР КР_ЖС']
     for other in list(book):
         if other != sheet:
             book.remove(other)
@@ -198,7 +200,7 @@ def typical_views(typical):
     generated_rows = [(i, row) for i, row in enumerate(rows) if row.get('generatedSourceRow') is not None]
     insertions = {}
     contexts = {}
-    customer_sheet = customer['ВОР КР_ЖС']
+    customer_sheet = customer['ВОР АР'] if 'ВОР АР' in customer.sheetnames else customer['ВОР КР_ЖС']
     customer_headings = {}
     active_headings = {}
     for number in range(4, customer_sheet.max_row + 1):

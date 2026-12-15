@@ -978,6 +978,8 @@ def build_final_works_from_api(
             pos_label = position.get("fullName") or position.get("name", "")
 
             for work in _iter_works({"data": [position]}):
+                if str(work.get("code") or "").startswith("3.6-61-"):
+                    continue
                 volume = _calculate_work_volume(
                     work, total_measure, total_areas,
                     formwork_area=formwork_area,
@@ -1026,7 +1028,8 @@ def build_final_works_from_api(
         # монолитной конструкции и не зависит от лишних характеристик
         # позиции, в которой пришёл. Дедупликация — по id работы.
         for work in _iter_all_works(response):
-            if not _is_curing_work(work) or work.get("id") in element_work_ids:
+            if (str(work.get("code") or "").startswith("3.6-61-")
+                    or not _is_curing_work(work) or work.get("id") in element_work_ids):
                 continue
             volume = _calculate_work_volume(
                 work, total_measure, total_areas,

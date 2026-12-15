@@ -1,11 +1,12 @@
 """Session-scoped expert decisions, independent of generated calculation caches."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from .vor_generation import formation_cache
 
-REASONS = {'none': 'Нет ошибки', 'model': 'Ошибка в модели', 'customer': 'Ошибка заказчика',
+REASONS = {'none': 'Нет ошибки', 'model': 'Ошибка в модели', 'customer': 'Ошибка застройщика',
            'method': 'Различие методики расчёта', 'missing': 'Неполные исходные данные',
            'other': 'Другая причина'}
 DECISIONS = {'passed': 'Пройдено', 'correction': 'Требует корректировки'}
@@ -50,14 +51,61 @@ def save(folder, row_id, reason, decision, comment=None):
 
 
 STATUS = {'matched':'Совпало', 'tolerance':'В допуске', 'different':'Отклонение',
-          'expert':'Только у экспертизы', 'customer':'Только у заказчика', 'empty':'Нет данных',
+          'expert':'Только у экспертизы', 'customer':'Только в ВОР проекта', 'empty':'Нет данных',
           'unassigned':'Без разбивки'}
 DEFAULT_TOLERANCES = {'concrete':3, 'formwork':3, 'rebar':3, 'pieces':0, 'other':3}
+
+
+def has_volume(row):
+    return any(row.get(key) not in (None, 0) for key in ('generatedQuantity', 'customerQuantity'))
+
+
+def report_rows(rows):
+    parents = {row.get('parentReviewId') for row in rows if has_volume(row) and row.get('parentReviewId')}
+    return [row for row in rows if has_volume(row) or (
+        (row.get('reviewId') in parents or has_volume(row.get('inlineResource') or {}))
+        and row.get('generatedQuantity') is None and row.get('customerQuantity') is None)]
+
+
+def inline_single_resources(rows):
+    children = {}
+    for row in rows:
+        if row.get('kind') == 'resource' and row.get('parentReviewId'):
+            children.setdefault(row['parentReviewId'], []).append(row)
+    removed = set()
+    result = []
+    for row in rows:
+        resources = children.get(row.get('reviewId'), []) if row.get('kind') == 'work' else []
+        if len(resources) == 1:
+            child = resources[0]
+            row = dict(row)
+            if not row.get('unit') or row.get('unit') == child.get('unit'):
+                for side in ('customer', 'generated'):
+                    if row.get(side + 'Quantity') is None and child.get(side + 'Quantity') is not None:
+                        row[side + 'Quantity'] = child[side + 'Quantity']
+                        row[side + 'Calculation'] = child.get(side + 'Calculation', '')
+                        row[side + 'VolumeSource'] = child.get(side + 'VolumeSource', '')
+                        row['unit'] = child.get('unit') or row.get('unit')
+            name = child.get('work') or child.get('generatedWork') or child.get('customerWork') or ''
+            detail = ''
+            if (child.get('unit') != row.get('unit') or
+                    any(child.get(side + 'Quantity') != row.get(side + 'Quantity') for side in ('customer', 'generated'))):
+                def amount(side):
+                    value = child.get(side + 'Quantity')
+                    return 'нет данных' if value is None else f'{value:.12g}'.replace('.', ',') + (f' {child["unit"]}' if child.get('unit') else '')
+                detail = f' (проект: {amount("customer")}; экспертиза: {amount("generated")})'
+            row['work'] = f'{row.get("work") or row.get("generatedWork") or row.get("customerWork")}. Ресурс: {name}{detail}'
+            row['inlineResource'] = child
+            removed.add(child['reviewId'])
+        result.append(row)
+    return [row for row in result if row['reviewId'] not in removed]
 
 
 def quantity_state(row, tolerances):
     import re
     g, c = row.get('generatedQuantity'), row.get('customerQuantity')
+    if row.get('architectureComparison') and row.get('status') in ('ifc_quantity_incomplete', 'project_quantity_incomplete'):
+        return 'different'
     if g in (None, 0) and c in (None, 0):
         return 'empty'
     if row.get('sectionUnassigned'):
@@ -85,17 +133,36 @@ def row_state(row, tolerances):
     return state
 
 
+def status_label(row, tolerances):
+    state = row_state(row, tolerances)
+    name = str(row.get('work') or row.get('generatedWork') or '').lower()
+    source = str(row.get('generatedVolumeSource') or row.get('modelReason') or '').lower()
+    if state == 'matched' and re.search(r'арматур|стержн|каркас', name) and 'выпуск' not in name and re.search(r'вор (?:заказчика|застройщика|проекта)', source):
+        return 'Совпало, принято из ВОР проекта'
+    return STATUS[state]
+
 def deviation_reason(row, tolerances):
+    if row.get('architectureComparison') and row.get('status') in ('ifc_quantity_incomplete', 'project_quantity_incomplete'):
+        return 'Исходный объём неполон; разность не рассчитана.'
     state = quantity_state(row, tolerances)
+    if 'Работа не является типовой' in str(row.get('generatedVolumeSource') or row.get('customerVolumeSource') or ''):
+        return 'Работа не является типовой'
     reasons = []
     if state == 'unassigned':
         return 'Секция не определена; объёмы не сравниваются'
     if row.get('sectionPartial'):
         reasons.append('Часть элементов группы не распределена по секциям; объём экспертизы неполный')
+    if row.get('sectionCounterpartUnassigned'):
+        reasons.append('На другой стороне есть объёмы без указания секции')
     if state in ('empty','customer','expert'):
-        reasons.append({'empty':'Нет данных об объёмах','customer':'Нет объёма экспертизы','expert':'Нет объёма заказчика'}[state])
+        reasons.append({'empty':'Нет данных об объёмах','customer':'Не найдено в IFC модели','expert':'Не найдено в ВОР проекта, есть в IFC модели'}[state])
     elif state == 'different':
         reasons.append('Объём за пределами допуска')
+    resource = row.get('inlineResource') or row
+    if 'марка в ifc не указана' in str(resource.get('work') or resource.get('generatedWork') or '').lower():
+        source = resource.get('generatedVolumeSource') or resource.get('modelReason') or ''
+        marker = next((phrase for phrase in ('Возможная марка бетона по проектным документам', 'Марка бетона для этой конструкции не найдена', 'Марка бетона не установлена') if phrase in source), None)
+        reasons.append(source[source.index(marker):] if marker else 'Проверка марки бетона по ПОС, ПД и ПЗ не подтверждена; сформируйте ВОР повторно')
     if row.get('status') == 'group_composition_difference':
         reasons.append('Различается состав группы')
     if row.get('sectionResourceDifference'):
@@ -103,9 +170,9 @@ def deviation_reason(row, tolerances):
     parameters = row.get('parameterComparison') or {}
     status = parameters.get('status')
     if status in ('mismatch', 'missing_data'):
-        details = [f"{item['label']}: у заказчика — {item.get('customer') or 'не указано'}, у экспертизы — {item.get('generated') or 'не указано'}"
+        details = [f"{item['label']}: в проекте — {item.get('customer') or 'не указано'}, у экспертизы — {item.get('generated') or 'не указано'}"
                    for item in parameters.get('differences', [])]
-        details.extend(f"{label}: у заказчика — не указано" for label in parameters.get('missingCustomer', []))
+        details.extend(f"{label}: в проекте — не указано" for label in parameters.get('missingCustomer', []))
         details.extend(f"{label}: у экспертизы — не указано" for label in parameters.get('missingGenerated', []))
         reasons.append('Сметные параметры: ' + '; '.join(details) if details else 'Сметные параметры не совпадают или не заполнены')
     return '; '.join(reasons) or '—'
@@ -135,20 +202,20 @@ def export(folder, row_ids, tolerances):
     sheet = book.active
     sheet.title = 'Сравнение ВОР'
     sheet.sheet_view.showGridLines = False
-    sheet.append(['Сравнение ВОР: заказчик → экспертиза'])
+    sheet.append(['Сравнение ВОР: проект → экспертиза'])
     sheet.merge_cells('A1:O1')
     labels = {'concrete':'Бетон','formwork':'Опалубка','rebar':'Арматура','pieces':'Штучные','other':'Прочее'}
     sheet.append(['Допуски: ' + '; '.join(f'{labels[k]} {v:g}%' for k,v in tolerances.items())])
     sheet.merge_cells('A2:O2')
-    sheet.append(['Разность = экспертиза − заказчик. Выгружены строки по текущим фильтрам окна.'])
+    sheet.append(['Разность = экспертиза − проект. Выгружены строки по текущим фильтрам окна.'])
     sheet.merge_cells('A3:O3')
-    headers = ['Секции','№ п/п','Позиция типового ВОР','Ед. заказчика','Ед. экспертизы',
-               'Объём заказчика','Объём экспертизы','Δ абс.','Δ, %','Статус','Причина отклонения','Комментарий эксперта',
-               'Решение экспертизы','Обоснование заказчика','Обоснование экспертизы']
+    headers = ['Секции','№ п/п','Позиция типового ВОР','Ед. проекта','Ед. экспертизы',
+               'Объём проекта','Объём экспертизы','Δ абс.','Δ, %','Статус','Причина отклонения','Комментарий эксперта',
+               'Решение экспертизы','Обоснование проекта','Обоснование экспертизы']
     sheet.append(headers)
     selected = set(row_ids)
-    selected.update(rows[key]['parentReviewId'] for key in row_ids if rows[key].get('parentReviewId') in rows)
-    row_ids = [key for key in rows if key in selected]
+    allowed = {row['reviewId'] for row in report_rows(rows.values())}
+    row_ids = [key for key in rows if key in selected and key in allowed]
     scope = ('', '', '', '')
     for key in row_ids:
         row = rows[key]
@@ -171,10 +238,10 @@ def export(folder, row_ids, tolerances):
         parameter_note = ('Объём: ' + STATUS[quantity_state(row,tolerances)].lower() + '. ' + explanation(parameters)) if parameters.get('status') in ('mismatch','missing_data') else ''
         sheet.append([row.get('sections', 'Все секции'), row.get('displayCode', row.get('code')),row.get('work') or row.get('generatedWork') or row.get('customerWork'),
                       row.get('unit') if c is not None else None,row.get('unit') if g is not None else None,
-                      c,g,delta,delta/abs(c) if delta is not None and c else None,STATUS[row_state(row,tolerances)],deviation_reason(row,tolerances),
+                      c,g,delta,delta/abs(c) if delta is not None and c else None,status_label(row,tolerances),deviation_reason(row,tolerances),
                       review.get('comment', REASONS.get(review.get('reason'), '') if review.get('reason') != 'none' else ''), DECISIONS.get(review.get('decision'),'Не рассмотрено'),
                       row.get('customerVolumeSource'),
-                      '\n'.join(filter(None, [row.get('generatedVolumeSource') or row.get('modelReason'), parameter_note]))])
+                      '\n'.join(filter(None, [row.get('generatedVolumeSource') or row.get('modelReason'), (row.get('inlineResource') or {}).get('generatedVolumeSource'), parameter_note]))])
         if row.get('displayGroup') != row.get('elementGroup') and row.get('elementGroup'):
             sheet.cell(sheet.max_row, 3).comment = Comment('Группа в исходных данных: ' + row['elementGroup'], 'Источник')
         for column, field in ((6, 'customerCalculation'), (7, 'generatedCalculation')):
@@ -193,7 +260,10 @@ def export(folder, row_ids, tolerances):
             cell.alignment = Alignment(wrap_text=True, vertical='top')
             # Source text must remain literal even if it begins with '='.
             if isinstance(cell.value, str):
+                cell.value = re.sub(r'ВОР (?:заказчика|застройщика)', 'ВОР проекта', cell.value, flags=re.I)
                 cell.data_type = 's'
+            if cell.comment:
+                cell.comment.text = re.sub(r'ВОР (?:заказчика|застройщика)', 'ВОР проекта', cell.comment.text, flags=re.I)
     for row in (1,4):
         for cell in sheet[row]:
             cell.fill = PatternFill('solid', fgColor='243E61')
@@ -207,6 +277,8 @@ def export(folder, row_ids, tolerances):
     sheet.print_title_rows = '1:4'
     sheet.page_setup.orientation = 'landscape'
     output = io.BytesIO()
+    from .workbook_notes import move_notes
+    move_notes(book)
     try:
         book.save(output)
     finally:
@@ -236,7 +308,7 @@ def load_snapshot(folder):
 
 
 EXPLANATION = ('Сравнение: часть здания → раздел → подраздел → объект → номер подпункта. '
-               'Разность = экспертиза − заказчик; процент — относительно объёма заказчика. '
+               'Разность = экспертиза − проект; процент — относительно объёма проекта. '
                'Точное равенство объёмов — «Совпало», расхождение в пределах процентного допуска — «В допуске», включая оценочные объёмы. '
                'Различия сметных параметров и состава группы проверяются отдельно. '
                'Строки без ненулевых объёмов считаются пустыми.')
@@ -248,32 +320,61 @@ def prepare_rows(rows):
     import re
     tree = OrderedDict()
     original = list(rows)
-    rows = [r for r in original if not (r.get('isSeparator') or r.get('sourceOnly') or r.get('coveredByAggregate'))]
+    def has_data(row):
+        return (not {'generatedQuantity', 'customerQuantity'} <= row.keys()
+                or row.get('generatedQuantity') not in (None, 0) or row.get('customerQuantity') not in (None, 0)
+                or any((row.get(field) or {}).get('code') for field in ('generatedRates', 'customerRates', 'rates')))
+    fields = ('part', 'section', 'subsection', 'elementGroup', 'sections')
+    active_parents = {(tuple(row.get(k) or '' for k in fields), str(row.get('code') or '').replace(',', '.').split('.')[0])
+                      for row in original if row.get('kind') == 'resource' and has_data(row)}
+    rows = [r for r in original if not (r.get('isSeparator') or r.get('sourceOnly') or r.get('coveredByAggregate'))
+            and (has_data(r) or (r.get('kind') == 'work' and
+                 (tuple(r.get(k) or '' for k in fields), str(r.get('code') or '')) in active_parents))]
     restore_parent_works(rows, original)
     display_groups(rows)
     rows = merge_duplicate_works(rows)
     from .vor_generation import template, mapping
     from .vor_generation.rates import category, norm
     template_works = [r for r in template.parse_template() if r.kind == 'work']
+    stair_components = {}
+    current_scope, component = None, None
+    for r in template_works:
+        scope = (r.part, r.section, r.subsection)
+        if scope != current_scope:
+            current_scope, component = scope, None
+        component = mapping.stair_component(r.name) or component
+        stair_components[r.index] = component
     fields = ('part','section','subsection','elementGroup')
-    owners = {(tuple(r.get(k) or '' for k in fields), str(r.get('code'))): r
-              for r in rows if re.fullmatch(r'\d+', str(r.get('code') or ''))}
+    owners = {}
+    for r in rows:
+        if r.get('kind') == 'work' and re.fullmatch(r'\d+', str(r.get('code') or '')):
+            owners.setdefault((tuple(r.get(k) or '' for k in fields), str(r.get('code'))), []).append(r)
     def work_order(row):
         code = tuple(int(n) for n in re.findall(r'\d+', str(row.get('code') or ''))) or (float('inf'),)
         scope = tuple(row.get(k) or '' for k in fields)
-        owner = owners.get((scope, str(code[0])), row)
-        name = row.get('parentWork') if row.get('kind') == 'resource' else None
-        name = name or owner.get('work') or owner.get('generatedWork') or owner.get('customerWork') or ''
+        candidates_for_owner = owners.get((scope, str(code[0])), [])
+        parent_name = norm(row.get('parentWork') or '')
+        matching_owners = [r for r in candidates_for_owner if norm((r.get('work') or '').split('; Ресурс:', 1)[0]) == parent_name]
+        owner = row if row.get('kind') == 'work' else (matching_owners[0] if len(matching_owners) == 1
+                                                       else candidates_for_owner[0] if len(candidates_for_owner) == 1 else None)
+        name = ((owner or {}).get('work') or (owner or {}).get('generatedWork') or (owner or {}).get('customerWork')
+                or row.get('parentWork') or row.get('work') or row.get('generatedWork') or row.get('customerWork') or '')
         name = name.split('; Ресурс:', 1)[0]
         kind = mapping.detect_kind(row.get('subsection')) or mapping.detect_kind(row.get('displayGroup'))
         kind = 'foundation_slab' if kind == 'crane_foundation' else kind
         part = mapping.detect_part(row.get('part'))
         candidates = [r for r in template_works if r.element_kind == kind and (not part or r.part == part)]
+        component = mapping.stair_component(row.get('displayGroup') or '') if kind == 'stair' else None
+        if component in ('flight', 'landing'):
+            candidates = [r for r in candidates if stair_components.get(r.index) == component]
         exact = [r.index for r in candidates if norm(r.name) == norm(name)]
         operation = category(name)
         matching = [r.index for r in candidates if operation != 'other' and category(r.name) == operation
                     and mapping.stair_component(r.name) == mapping.stair_component(name)]
-        rank = min(exact or matching, default=float('inf'))
+        family = mapping.classify_work(name)
+        related = [r.index for r in candidates if family in ('concrete', 'rebar', 'embedded', 'formwork')
+                   and mapping.classify_work(r.name) == family]
+        rank = min(exact or matching or related, default=float('inf'))
         return rank, code[0], scope, code[1:]
     for row in rows:
         branch = tree
@@ -329,11 +430,81 @@ def prepare_rows(rows):
     return result
 
 
+def prepare_architecture_rows(rows):
+    """Number template works and their resources within each construction group."""
+    from collections import OrderedDict
+    import re
+    from .architecture.typical_reference import rows as reference_rows
+    reference = reference_rows()
+    groups = OrderedDict()
+    for row in rows:
+        if row.get('isSeparator') or row.get('coveredByAggregate'):
+            continue
+        key = tuple(row.get(field) or '' for field in ('part', 'section', 'subsection', 'elementGroup', 'sections'))
+        groups.setdefault(key, []).append(dict(row))
+    result, links = [], []
+    for members in groups.values():
+        members.sort(key=lambda row: row.get('architectureReferenceId') or float('inf'))
+        displayed, resources, parents = [], {}, {}
+        for row in members:
+            ref_id = row.get('architectureReferenceId')
+            ref_index = ref_id - 1 if isinstance(ref_id, int) and 1 <= ref_id <= len(reference) else None
+            owner = None
+            if ref_index is not None and 'Работа добавлена в подраздел' not in str(row.get('reason') or ''):
+                cursor = ref_index
+                while cursor >= 0 and reference[cursor]['subsection'] == reference[ref_index]['subsection']:
+                    number = str(reference[cursor].get('number') or '')
+                    if re.fullmatch(r'\d+', number):
+                        if cursor < ref_index:
+                            owner = cursor
+                        break
+                    cursor -= 1
+            if owner is not None:
+                if owner not in parents:
+                    parent = dict(row, architectureReferenceId=owner + 1, code=str(reference[owner]['number']),
+                        work=reference[owner]['name'], generatedWork='', customerWork='',
+                        generatedQuantity=None, customerQuantity=None, difference=None, differencePercent=None,
+                        generatedSourceRow=None, customerSourceRow=None, kind='work', status='no_quantity',
+                        isDifferent=False, generatedVolumeSource='', customerVolumeSource='',
+                        generatedCalculation='', customerCalculation='', generatedRates={}, customerRates={},
+                        reason='', modelReason='', comments='', isAggregate=False,
+                        generatedSourceRows=[], customerSourceRows=[],
+                        parameterComparison={'status': 'not_applicable', 'differences': []})
+                    displayed.append(parent)
+                    parents[owner] = parent
+                row['kind'] = 'resource'
+                row['_architecture_owner'] = owner
+            else:
+                row['kind'] = 'work'
+                if ref_index is not None:
+                    parents.setdefault(ref_index, row)
+            displayed.append(row)
+        work = 0
+        for row in displayed:
+            if row['kind'] == 'resource':
+                parent = parents[row.pop('_architecture_owner')]
+                parent_number = parent['displayCode']
+                resources[parent_number] = resources.get(parent_number, 0) + 1
+                row['displayCode'] = f"{parent_number}.{resources[parent_number]}"
+                links.append((row, parent))
+            else:
+                work += 1
+                row['displayCode'] = str(work)
+            row['displayGroup'] = row.get('elementGroup') or ''
+            result.append(row)
+    identify(result)
+    for row, parent in links:
+        row['parentReviewId'] = parent['reviewId']
+    return result
+
+
 def merge_duplicate_works(rows):
-    """Sum identical works and resources within the same source group."""
+    """Sum identical works and resources within the same displayed group."""
     import re
     from .comparison_typical import norm
     def scope(row):
+        return tuple(row.get(k) or '' for k in ('part', 'section', 'subsection', 'sections')) + (row.get('displayGroup', row.get('elementGroup')) or '',)
+    def source_scope(row):
         return tuple(row.get(k) or '' for k in ('part', 'section', 'subsection', 'elementGroup', 'sections'))
     def key(row):
         return (scope(row), norm(row.get('work')), norm(row.get('generatedWork')), norm(row.get('customerWork')),
@@ -353,7 +524,7 @@ def merge_duplicate_works(rows):
         g, c = target.get('generatedQuantity'), target.get('customerQuantity')
         target['difference'] = None if g is None or c is None else round(c-g, 8)
         target['differencePercent'] = None if g in (None, 0) or c is None else (c-g)/abs(g)*100
-    result, merged, aliases, merged_owners = [], {}, {}, set()
+    result, merged, aliases, merged_owners, owner_groups = [], {}, {}, set(), {}
     for source in rows:
         row = dict(source)
         code = str(row.get('code') or '')
@@ -362,8 +533,9 @@ def merge_duplicate_works(rows):
         if eligible and key(row) in merged:
             target = merged[key(row)]
             add(target, row)
-            aliases[(scope(row), code)] = str(target['code'])
+            aliases[(source_scope(row), code)] = str(target['code'])
             merged_owners.add((scope(row), str(target['code'])))
+            owner_groups[(scope(row), str(target['code']))] = target.get('elementGroup')
         else:
             result.append(row)
             if eligible:
@@ -374,11 +546,14 @@ def merge_duplicate_works(rows):
         if row.get('kind') != 'resource' or not match:
             output.append(row)
             continue
-        owner = aliases.get((scope(row), match[1]), match[1])
+        owner = aliases.get((source_scope(row), match[1]), match[1])
         owner_key = (scope(row), owner)
         if owner_key not in merged_owners:
             output.append(row)
             continue
+        if row.get('elementGroup') != owner_groups[owner_key]:
+            row['sourceElementGroup'] = row.get('elementGroup')
+            row['elementGroup'] = owner_groups[owner_key]
         resource_key = (owner_key, key(row))
         if resource_key in resources and not row.get('isAggregate') and row.get('status') not in ('ifc_quantity_incomplete', 'project_quantity_incomplete'):
             add(resources[resource_key], row)
@@ -442,7 +617,7 @@ def display_groups(rows):
         return tuple(row.get(k) or '' for k in ('part','section','subsection')) + (kind,)
     for row in rows:
         original = row.get('elementGroup') or ''
-        shared = re.split(r'\s+—\s+общий объ[её]м армирования по ВОР заказчика:', original, flags=re.I)
+        shared = re.split(r'\s+—\s+общий объ[её]м армирования по ВОР (?:заказчика|застройщика):', original, flags=re.I)
         name = shared[0]
         if len(shared) == 1 and ' / ' in original:
             parts = original.split(' / ')
@@ -457,6 +632,8 @@ def display_groups(rows):
             name = re.sub(r'^\d+(?:\.\d+)*\.?\s*', '', name).strip()
             if 'ведомост' in name.lower():
                 name = 'Прочие конструкции'
+        if re.fullmatch(r'(?:\d+\.\s*)?фундаменты башенных кранов', name, re.I) and 'фундаментн' in (row.get('subsection') or '').lower():
+            name = 'Фундаментная плита'
         name = re.sub(r'\s+толщиной\s*[—–…-]\s*мм\b', '', name)
         kind = mapping.detect_kind(name)
         if kind in ('crane_foundation','foundation_slab') and len(shared)>1:
@@ -467,8 +644,11 @@ def display_groups(rows):
     for row in rows:
         name = row['displayGroup']
         kind = mapping.detect_kind(name)
+        source_kind = mapping.detect_kind(row.get('elementGroup') or '')
+        if name == titles['foundation_slab'] and source_kind == 'crane_foundation':
+            kind = source_kind
         choices = candidates.get(scope(row, kind), set())
-        if kind in ('crane_foundation','foundation_slab') and name == titles[kind] and len(choices)==1:
+        if kind in ('crane_foundation','foundation_slab') and name in (titles[kind], titles['foundation_slab']) and len(choices)==1:
             row['displayGroup'] = next(iter(choices))
 
 
@@ -530,12 +710,18 @@ def build(folder):
         raise ValueError('Сначала сформируйте типовые ВОР для итогового отчёта')
     with formation_cache.session_lock(folder):
         comparison = compare_workbooks(*pair)
-        rows = prepare_rows(comparison['rows'])
+        if comparison.get('discipline') == 'ARCH':
+            rows = prepare_architecture_rows(comparison['rows'])
+        else:
+            rows = prepare_rows(comparison['rows'])
         section_path = folder / SECTION_SNAPSHOT
         section_data = json.loads(section_path.read_text(encoding='utf-8')) if section_path.exists() else {}
         if section_data.get('sources') != [formation_cache.digest(path) for path in pair]:
             section_data = {}
-        section_rows = section_data.get('rows', [])
+        section_rows = (prepare_architecture_rows(section_data.get('rows', [])) if comparison.get('discipline') == 'ARCH'
+                        else prepare_rows(section_data.get('rows', [])))
+        rows = inline_single_resources(report_rows(rows))
+        section_rows = inline_single_resources(report_rows(section_rows))
         from .vor_generation.section_reports import UNASSIGNED
         section_labels = [label for label in section_data.get('sections', []) if label != UNASSIGNED]
         sections = object_sections(folder, section_labels)

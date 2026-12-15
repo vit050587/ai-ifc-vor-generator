@@ -408,6 +408,20 @@ class Documents:
     file_names: Dict[str, str] = field(default_factory=dict)
     vor_rows: List[dict] = field(default_factory=list)
     prepared_customer_rows: Optional[list] = None
+    concrete_evidence: list = field(default_factory=list)
+    concrete_searched: list = field(default_factory=list)
+
+    def concrete_candidates(self, kind, part, thickness, component):
+        matches = []
+        for item in self.concrete_evidence:
+            if item['kind'] != kind or item['part'] and item['part'] != part:
+                continue
+            if item['thickness'] and item['thickness'] != thickness:
+                continue
+            if item['component'] and item['component'] != component:
+                continue
+            matches.append(item)
+        return matches
 
     def add_rows(self, rows: List[DocumentRow]) -> None:
         self.rows.extend(rows)
@@ -563,6 +577,22 @@ def load_documents(paths: Dict[str, str], use_llm: bool = True,
         docs.file_names[kind] = os.path.basename(path)
         label = labels[kind]
         _say(progress, f"{label}: разбор документа")
+        try:
+            from src.services.pd_full import pages
+            document_pages = pages(path)
+            if any(text.strip() for text in document_pages):
+                docs.concrete_searched.append(label)
+            for page, text in enumerate(document_pages, 1):
+                for fragment in re.split(r'(?<!\d)[.;\n]|[.;](?!\d)', text):
+                    spec = mapping.parse_concrete_spec(fragment)
+                    kind_name = mapping.detect_kind(fragment)
+                    if spec and kind_name and re.search(r'бетон', fragment, re.I):
+                        docs.concrete_evidence.append(dict(spec=spec, kind=kind_name,
+                            part=mapping.detect_part(fragment), thickness=mapping.parse_thickness(fragment),
+                            component=mapping.stair_component(fragment),
+                            source=f'{label}: {docs.file_names[kind]}, стр. {page}', quote=fragment.strip()))
+        except Exception as exc:
+            logger.warning('%s: поиск марки бетона не выполнен: %s', label, exc)
         try:
             if kind in ("pos", "pz"):
                 result = pd_parser.parse_pos_constants(

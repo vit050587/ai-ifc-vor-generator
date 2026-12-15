@@ -45,6 +45,10 @@ VERDICTS = OrderedDict([
     ("ours", ("🟢 Вероятно верен сформированный объём", "E2EFDA")),
     ("customer", ("🟡 Вероятно верно у исполнителя", "FFF2CC")),
     ("split", ("🔵 Разная разбивка", "DDEBF7")),
+    ("difference", ("Различается объём", "FFF2CC")),
+    ("one_sided", ("Только с одной стороны", "DDEBF7")),
+    ("unassigned", ("Не определён раздел", "EDEDED")),
+    ("incomplete", ("Недостаточно исходных данных", "EDEDED")),
     ("check", ("❗ Решение за сметчиком", "F8CBAD")),
     ("info", ("ℹ️ Не сравнивается", "EDEDED")),
 ])
@@ -296,6 +300,8 @@ def write_excel(rows: List[dict], summary: dict, path: str, *, workbook=None) ->
         ws2.append([line])
     ws2.column_dimensions["A"].width = 120
     ws2["A1"].font = Font(bold=True)
+    from ..workbook_notes import move_notes
+    move_notes(wb)
     wb.save(path)
 
 

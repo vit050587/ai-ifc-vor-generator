@@ -1255,6 +1255,9 @@ class KRBuilder:
                 for work in _iter_position_works(data_item):
                     work_code = work.get("code", "")
 
+                    if str(work_code).startswith("3.6-61-"):
+                        continue
+
                     # Пропускаем дубликаты
                     if work_code in seen_codes:
                         continue
@@ -1266,7 +1269,7 @@ class KRBuilder:
             # есть в ответе API, — даже если они пришли в позициях,
             # отсечённых отбором (см. докстринг).
             for work in all_works:
-                if not _is_curing_work(work):
+                if str(work.get("code") or "").startswith("3.6-61-") or not _is_curing_work(work):
                     continue
                 work_code = work.get("code", "")
                 if work_code in seen_codes:

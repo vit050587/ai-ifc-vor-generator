@@ -375,7 +375,7 @@ def _vor_cell(value) -> str:
 def _vor_num(value) -> Optional[float]:
     """Число из ячейки ВОР (учёт переносов: «1059,0 0» → 1059.00, «12,5»)."""
     text = re.sub(r"\s+", "", _vor_cell(value).replace("\u00a0", " ")).replace(",", ".")
-    m = re.search(r"-?\d+(?:\.\d+)?", text)
+    m = re.fullmatch(r"-?\d+(?:\.\d+)?", text)
     return float(m.group(0)) if m else None
 
 
@@ -396,7 +396,7 @@ def extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[dic
     """Reuse deterministic table extraction, invalidating on changed PDF contents."""
     if isinstance(pdf_source, (str, Path)) and Path(pdf_source).is_file():
         path = Path(pdf_source).resolve()
-        return _cached_vor_rows(str(path), path.read_bytes(), 4)
+        return _cached_vor_rows(str(path), path.read_bytes(), 8)
     return _extract_vor_rows(pdf_source)
 
 
@@ -413,7 +413,7 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
     """
     from .vor_parser import quantity_kind, choose_quantity, heading
     rows: List[dict] = []
-    quantity_col = was_col = None
+    quantity_col = was_col = unit_header_col = None
     note_cols = []
     section: Optional[str] = None
     block: Optional[str] = None
@@ -440,10 +440,14 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                                   re.fullmatch(r"(?:стало|послекорректировки|попроекту|проектныйоб[ъь]ем|актуальныйоб[ъь]ем|об[ъь]ем(?:работ)?|количество(?:работ)?|колво)", heading(cell))]
                     is_header = any(heading(cell).startswith("наименование") and len(cell) < 80 for cell in cells) or (not (len(cells) > 2 and _is_vor_unit(cells[2])) and bool(candidates))
                     if is_header:
+                        header_unit = next((i for i, cell in enumerate(cells)
+                                            if re.search(r'ед\.?\s*изм', cell, re.I)), None)
+                        if header_unit is not None:
+                            unit_header_col = header_unit
                         if candidates:
                             quantity_col = choose_quantity(candidates, None)[0]
                         was_col = next((i for i, cell in enumerate(cells) if heading(cell) == 'было'), was_col)
-                        found_notes = [i for i, cell in enumerate(cells) if any(w in heading(cell) for w in ('примечан', 'комментар', 'дополнительнаяинформация'))]
+                        found_notes = [i for i, cell in enumerate(cells) if any(w in heading(cell) for w in ('примечан', 'комментар', 'дополнительнаяинформация', 'обоснованиеобъема'))]
                         if found_notes:
                             note_cols = found_notes
                         continue
@@ -452,10 +456,33 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                     if len(filled) >= 5 and all(_VOR_POS_RX.match(c) for c in filled):
                         continue
                     # строка позиции: наименование + единица измерения
-                    if (len(cells) >= 3 and cells[1]
-                            and not _VOR_FURNITURE_RX.search(cells[1])
-                            and _is_vor_unit(cells[2])):
-                        current_col = quantity_col if quantity_col is not None else (4 if len(cells) > 4 else 3)
+                    unit_col = next((i for i in (2, 3) if i < len(cells) and _is_vor_unit(cells[i])), None)
+                    name_col = unit_col - 1 if unit_col is not None else None
+                    position_col = 0
+                    if unit_col is None:
+                        for candidate in range(4, len(cells)):
+                            if not _is_vor_unit(cells[candidate]):
+                                continue
+                            positions = [i for i in range(candidate) if _VOR_POS_RX.fullmatch(cells[i])]
+                            if not positions:
+                                continue
+                            pos = positions[-1]
+                            names = [i for i in range(pos + 1, candidate) if _LETTER_RE.search(cells[i])]
+                            if names:
+                                position_col, name_col, unit_col = pos, names[0], candidate
+                                break
+                    if (unit_col is None and rows and rows[-1]['page'] == page_no - 1 and
+                            len(cells) > 1 and not cells[0] and
+                            re.match(r'^1\.\s*[^\W\d_]', cells[1], re.UNICODE) and
+                            rows[-1]['name'].rstrip().endswith(':')):
+                        rows[-1]['name'] += ' ' + cells[1]
+                        rows[-1]['continuation_page'] = page_no
+                        continue
+                    if (unit_col is not None and cells[name_col]
+                            and not _VOR_FURNITURE_RX.search(cells[name_col])):
+                        shift = unit_col - unit_header_col if unit_header_col is not None else 0
+                        current_col = quantity_col + shift if quantity_col is not None else (unit_col + 1 if unit_col > 3 else 4 if len(cells) > 4 else unit_col + 1)
+                        old_col = was_col + shift if was_col is not None else None
                         rows.append({
                             "page": page_no,
                             "section": section,
@@ -463,23 +490,23 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                             "subsection": subsection,
                             "block": block,
                             "construction": construction,
-                            "pos": cells[0] if _VOR_POS_RX.match(cells[0]) else "",
-                            "name": cells[1],
-                            "unit": cells[2],
-                            "volume_was": _vor_num(cells[was_col]) if was_col is not None and was_col < len(cells) else None,
-                            "volume_now": _vor_num(cells[current_col]) if current_col < len(cells) else None,
+                            "pos": cells[position_col] if _VOR_POS_RX.fullmatch(cells[position_col]) else "",
+                            "name": cells[name_col],
+                            "unit": cells[unit_col],
+                            "volume_was": _vor_num(cells[old_col]) if old_col is not None and 0 <= old_col < len(cells) else None,
+                            "volume_now": _vor_num(cells[current_col]) if 0 <= current_col < len(cells) else None,
                             "quantity_column": current_col,
-                            "notes": [cells[i] for i in note_cols if i < len(cells) and cells[i]],
+                            "notes": [cells[i + shift] for i in note_cols if 0 <= i + shift < len(cells) and cells[i + shift]],
                         })
                         continue
                     # заголовок раздела / блока — единственная текстовая ячейка
                     if len(filled) == 1:
                         head = filled[0]
-                        if (_VOR_FURNITURE_RX.search(head) or len(head) < 4
+                        if (_VOR_FURNITURE_RX.search(head) or len(head) < 4 or len(head) > 160
                                 or not _LETTER_RE.search(head)):
                             continue
                         from .vor_generation.mapping import detect_kind, detect_part
-                        if re.match(r'^подраздел\s', head, re.I):
+                        if re.match(r'^подраздел[\s:]', head, re.I):
                             subsection, block, construction = head, None, None
                         elif re.match(r'^раздел\s', head, re.I) or _VOR_SECTION_RX.match(head):
                             section, subsection, block, construction = head, None, None, None

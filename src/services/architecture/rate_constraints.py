@@ -19,6 +19,27 @@ def thickness(text):
     return float(match[1].replace(',', '.')) if match else None
 
 
+def partition_facts(scope, element):
+    text = ' '.join((str(scope.get('evidence') or ''), str(element.get('name') or ''))).lower()
+    row = element.get('row') or {}
+    opening = None
+    if re.search(r'без\s+про[её]м|глух\w*\s+перегород', text):
+        opening = False
+    elif re.search(r'(?:с|имеет)\s+(?:устройством\s+)?про[её]м', text):
+        opening = True
+    area = None
+    match = re.search(r'площад\w*\s+перегород\w*\s*[:=]?\s*(\d+(?:[.,]\d+)?)\s*м[2²]', text)
+    if match:
+        area = float(match[1].replace(',', '.'))
+    for key, value in row.items():
+        if str(key).lower().replace('²', '2') in ('площадь перегородки, м2', 'площадь перегородки м2'):
+            try:
+                area = float(str(value).replace(',', '.'))
+            except (TypeError, ValueError):
+                pass
+    return opening, area if area is not None and 0 < area < float('inf') else None
+
+
 def is_adjustment(work):
     return bool(re.search(r'^\s*(?:добавлять|добавляется|добавляются|при изменении|исключать|на каждый дополнительн)',
                           str(work.get('title') or ''), re.I))
@@ -79,6 +100,14 @@ def compatible(scope, work, pool, element):
     base = scope.get('substrate') or substrate(element)
     if has(title, 'пазогреб') and base != 'pazogreb':
         return False
+    if str(work.get('pressmark') or '').startswith('3.8-50-'):
+        opening, area = partition_facts(scope, element)
+        if opening is not None:
+            if opening and has(title, 'глух'): return False
+            if not opening and re.search(r'с\s+устройством\s+про[её]м', title, re.I): return False
+        if area is not None:
+            if re.search(r'площад\w*\s+перегород\w*\s+до\s+5\s*м[2²]', title, re.I) and area > 5: return False
+            if re.search(r'площад\w*\s+перегород\w*\s+свыше\s+5\s*м[2²]', title, re.I) and area <= 5: return False
     if has(source, 'бетоноконтакт') and has(title, 'глубок'):
         return False
     if scope.get('role') == 'paint':

@@ -59,7 +59,7 @@ def is_shared_group(value):
     return 'общий объем армирования по вор заказчика:' in str(value or '').lower().replace('ё','е')
 
 
-def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=True, shared_scopes=()):
+def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=True, shared_scopes=(), generated=False):
     """Assign each source row once, only to an unambiguous construction group.
 
     A source without a matching template scope cannot be moved into an unrelated
@@ -179,10 +179,6 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
                 part_header = {'above':'Надземная часть здания (выше отм. 0,000)',
                                'underground':'Подземная часть здания (до отм. 0,000)'}.get(part,'Часть здания: не указана в исходном ВОР')
                 output.append(OutputRow(source.index, label=part_header, name_override='', extra={c:None for c in range(3,9)}))
-                output.append(OutputRow(source.index, label='Раздел. '+(members[0].external_scope or 'Армирование без установленной группы конструкций'),
-                                        name_override='', extra={c:None for c in range(3,9)}))
-                output.append(OutputRow(source.index, label='Подраздел. Исходные объёмы арматуры',
-                                        name_override='', extra={c:None for c in range(3,9)}))
             body = len(output)
             output.append(OutputRow(source.index, label=heading, name_override='', extra={c:None for c in range(3,9)}))
             for number, bucket in enumerate(('bars', 'frames', 'releases'), 1):
@@ -225,9 +221,11 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
                 # Inserted work categories need their own parent number.
                 number = str(max((int(r.number) for r in template_rows if r.subsection == source.subsection
                                   and r.kind == 'work' and r.number.isdigit()), default=0)+offset)
+            non_typical = bucket == 'releases' and not any(r.kind == 'work' and r.subsection == source.subsection and mapping.rebar_bucket(r.name) == 'releases' for r in template_rows)
+            note = reference + ('. Работа не является типовой' if non_typical else '')
             result.append(OutputRow(source.index, label=number, name_override=work_name,
-                                    volume=sum(row.volume for row in members),
-                                    justification=reference, extra={**item.extra, 3: 'т'}))
+                                    volume=None if generated and non_typical else sum(row.volume for row in members),
+                                    justification=note, extra={**item.extra, 3: 'т'}))
             sample = next((row for row in resources if row.subsection == source.subsection), source)
             specs = defaultdict(list)
             for row in members:
@@ -239,8 +237,8 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             for child, ((diameter, rebar_class, _), rows) in enumerate(specs.items(), 1):
                 name = documents.rebar_label(diameter, rebar_class) if diameter or rebar_class else rows[0].name
                 result.append(OutputRow(sample.index, label=f'{number}.{child}',
-                                        name_override=name, volume=sum(row.volume for row in rows),
-                                        justification=reference, extra={3: 'т'}))
+                                        name_override=name, volume=None if generated and non_typical else sum(row.volume for row in rows),
+                                        justification=note, extra={3: 'т'}))
     offsets[len(output)] = len(result)
     if relocations:
         from .source_blocks import place_block

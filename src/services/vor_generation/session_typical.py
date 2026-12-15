@@ -10,7 +10,11 @@ def _copy_source(book, path, title, source_sheet=template.DEFAULT_SHEET):
     from openpyxl import load_workbook
     from ..comparison_layout import copy_cell_style
     source_book = load_workbook(path)
+    from ..workbook_notes import restore_notes
+    restore_notes(source_book)
     try:
+        if source_sheet == template.DEFAULT_SHEET and 'ВОР АР' in source_book.sheetnames:
+            source_sheet = 'ВОР АР'
         if source_sheet not in source_book.sheetnames:
             return
         source = source_book[source_sheet]
@@ -36,26 +40,57 @@ def _copy_source(book, path, title, source_sheet=template.DEFAULT_SHEET):
         source_book.close()
 
 
-def _compare_sources(generated, customer, output_path, llm, section_context=None):
+def _compare_sources(generated, customer, output_path, llm, section_context=None, architecture=False):
     from ..comparison_typical import compare_workbooks
     from ..comparison_layout import typical_views
-    from ..comparison_ai_reason import add_ai_reasons
     from . import reconcile
     typical = compare_workbooks(generated, customer)
-    summary = reconcile.explain(typical['rows'])
+    def explain(rows):
+        if not architecture:
+            return reconcile.explain(rows)
+        counts = {key: 0 for key in reconcile.VERDICTS}
+        for row in rows:
+            if row.get('isSeparator'):
+                continue
+            g, c = row.get('generatedQuantity'), row.get('customerQuantity')
+            incomplete = row.get('status') in ('ifc_quantity_incomplete', 'project_quantity_incomplete', 'parameters_missing', 'parameters_mismatch')
+            if row.get('section') == 'Раздел 999. Не распределено по типовому ВОР':
+                verdict, why = 'unassigned', 'Раздел типовой ВОР или единица измерения не определены по исходным данным.'
+            elif row.get('status') in ('only_ifc', 'only_project'):
+                verdict, why = 'one_sided', ('Позиция есть только в сформированном перечне.' if row['status'] == 'only_ifc'
+                                        else 'Позиция есть только в ВОР заказчика.')
+            elif row.get('status') == 'parameters_mismatch':
+                from ..estimate_parameter_comparison import explanation
+                verdict, why = 'parameters', explanation(row['parameterComparison'])
+            elif g is not None and c is not None and not incomplete and abs(g-c) <= max(.005, .03 * max(abs(g), abs(c))):
+                verdict, why = 'match', 'Объёмы совпадают в пределах допуска 3%.'
+            elif g is not None and c is not None and not incomplete:
+                verdict, why = 'difference', f'Объём заказчика отличается от сформированного на {c-g:.2f} {row.get("unit") or ""}.'
+            else:
+                verdict, why = 'incomplete', 'Для численного сравнения недостаточно исходных данных об объёме.'
+            if row.get('isAggregate'):
+                why += ' Сопоставлены суммы по типовой работе; объёмы по маркам не распределялись.'
+            row.update(verdict=verdict, why=why, ourSource=row.get('generatedVolumeSource', ''))
+            counts[verdict] += 1
+        return {'counts': counts, 'total': sum(counts.values())}
+    summary = explain(typical['rows'])
     if llm is not None:
+        from ..comparison_ai_reason import add_ai_reasons
         add_ai_reasons(typical, llm=llm)
     else:
         typical['aiReasonSummary'] = {'requested':0,'completed':0,'failed':0}
     book = typical_views(typical)
     display_rows = [row for row in typical['rows'] if not row.get('sourceOnly') and not row.get('coveredByAggregate')]
-    summary = reconcile.explain(display_rows)
+    summary = explain(display_rows)
     try:
         from .section_reports import write as write_sections
         section_rows = []
         section_summary = write_sections(book, include_ai='aiReasonVersion' in typical, report_rows=section_rows, **(section_context or {}))
         _copy_source(book, generated, 'Сформированная ВОР')
         _copy_source(book, customer, 'ВОР заказчика')
+        if architecture:
+            _copy_source(book, generated, 'Источники модели', source_sheet='Источники работ')
+            _copy_source(book, customer, 'Источники заказчика', source_sheet='Источники работ')
         from .stair_report import ELEMENTS_TITLE
         _copy_source(book, generated, ELEMENTS_TITLE, source_sheet=ELEMENTS_TITLE)
         from .stair_report import read_records, write_comparison
@@ -64,6 +99,20 @@ def _compare_sources(generated, customer, output_path, llm, section_context=None
         if stair_generated is not None:
             write_comparison(book, stair_generated, stair_customer or [])
         reconcile.write_excel(display_rows, summary, str(output_path), workbook=book)
+        if architecture:
+            # The structural summary includes assumptions about concrete and reinforcement.
+            summary_sheet = book['Итог']
+            summary_sheet.delete_rows(1, summary_sheet.max_row)
+            for line in (f"Сравнено строк: {summary['total']}",
+                         f"Совпадает в пределах допуска 3%: {summary['counts']['match']}",
+                         f"Различается объём: {summary['counts']['difference']}",
+                         f"Различаются материалы или параметры: {summary['counts']['parameters']}",
+                         f"Есть только с одной стороны: {summary['counts']['one_sided']}",
+                         f"Недостаточно данных об объёме: {summary['counts']['incomplete']}",
+                         f"Не определён раздел или единица: {summary['counts']['unassigned']}",
+                         'Нераспределённые строки сохранены отдельно; объёмы не перераспределяются.'):
+                summary_sheet.append([line])
+            book.save(str(output_path))
         from ..final_report import _write, SECTION_SNAPSHOT
         from .formation_cache import digest
         _write(Path(output_path).parent / SECTION_SNAPSHOT, {'rows': section_rows, 'sections': list(section_summary['sections']),
@@ -154,6 +203,10 @@ def build(run_dir, output_path=None, template_path=None, session=None, llm=None,
     from . import formation_cache
     root = Path(run_dir)
     root.mkdir(parents=True, exist_ok=True)
+    if str((session or {}).get('processing_type', '')).upper() == 'ARCH':
+        from ..architecture.typical_vor import build as build_architecture
+        with formation_cache.session_lock(root):
+            return build_architecture(root, session or {}, output_path=output_path, llm=llm, on_file=on_file)
     template_path = template_path or template.DEFAULT_TEMPLATE_PATH
     # Custom clients are intentionally not reused as a persistent model identity.
     use_cache = llm is None and output_path is None

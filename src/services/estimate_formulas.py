@@ -191,40 +191,40 @@ def apply(book, data, layout, sheet_name=MAIN):
 
     def formula(address,expression,value):
         sheet[address] = expression
-        sheet[address].alignment = Alignment(horizontal='right',vertical='top',wrap_text=True)
+        sheet[address].alignment = Alignment(horizontal='left' if sheet[address].column in (1, 3) else 'right',vertical='top',wrap_text=True)
         sheet[address].number_format = '#,##0.00'
         cache[sheet_name][address] = value
 
     def input_cell(address,value,money_value=False):
         editable.add(address)
         sheet[address] = value
-        sheet[address].font = Font(name='Arial',size=10,color=BLUE)
+        sheet[address].font = Font(name='Arial',size=10,color='000000')
         sheet[address].alignment = Alignment(horizontal='right',vertical='top',wrap_text=True)
         sheet[address].number_format = '#,##0.00' if money_value else '0.00########'
 
-    sheet['F16'] = 'Базисная цена на единицу измерения, руб.'
-    sheet['H16'] = 'Коэффициент зимнего удорожания (базисный)'
-    sheet['J16'] = 'Индексы пересчёта; нормативы НР и СП, %'
-    sheet['L16'] = 'Коэффициент зимнего удорожания (текущий)'
-    sheet['L16']._style = sheet['H16']._style
-    sheet['L17'] = 12
-    sheet.column_dimensions['F'].width = 23
+    sheet['F26'] = 'Базисная цена на единицу измерения, руб.'
+    sheet['H26'] = 'Коэффициент зимнего удорожания (базисный)'
+    sheet['J26'] = 'Индексы пересчёта; нормативы НР и СП, %'
+    sheet['L26'] = 'Коэффициент зимнего удорожания (текущий)'
+    sheet['L26']._style = sheet['H26']._style
+    sheet['L27'] = 12
+    sheet.column_dimensions['F'].width = 14.57
     sheet.column_dimensions['L'].width = 20
     sheet.column_dimensions['L'].hidden = True
-    sheet['A12'] = 'Расчёт по '+data['method']+'. Стоимость рассчитана в базисных ценах и ценах выбранного периода с учётом поправок и зимнего удорожания.'
-    sheet['A13'] = ('Для периода 216 стоимость компонента округляется до копеек перед применением индекса. ' if legacy else
+    sheet['A20'] = 'Расчёт по '+data['method']+'. Стоимость рассчитана в базисных ценах и ценах выбранного периода с учётом поправок и зимнего удорожания.'
+    sheet['A21'] = ('Для периода 216 стоимость компонента округляется до копеек перед применением индекса. ' if legacy else
                     'Денежные суммы округляются до копеек после вычислений. ') + 'Цены сохраняют исходную точность, отображаются с двумя знаками.'
-    sheet['A14'] = 'Синие значения можно менять — связанные суммы пересчитаются. Если данных недостаточно, в итог включены известные суммы; недостающие затраты отмечены в пояснениях.'
-    sheet.row_dimensions[12].height = 38
-    sheet.row_dimensions[13].height = 34
-    sheet.row_dimensions[14].height = 34
+    sheet['A22'] = 'Исходные значения можно менять; неполные данные отмечены в пояснениях.'
+    sheet.row_dimensions[20].hidden = True
+    sheet.row_dimensions[21].hidden = True
+    sheet.row_dimensions[22].height = 16
 
     positive = DataValidation(type='decimal',operator='greaterThan',formula1=0,allow_blank=True)
     positive.showErrorMessage = True
     positive.error = 'Коэффициент или индекс должен быть больше нуля.'
     sheet.add_data_validation(positive)
     for col,title in zip('OPQRSTU',('Исходный объём','Исходная текущая сумма','Исходная поправка','Исходный текущий зимний коэффициент','Текущая цена справочника для проверки','Исходная базисная цена','Исходный индекс')):
-        sheet[f'{col}16'] = title
+        sheet[f'{col}26'] = title
         sheet.column_dimensions[col].hidden = True
     records = [entry['record'] for entry in layout]
     positions = [entry['row'] for entry in layout]
@@ -243,7 +243,7 @@ def apply(book, data, layout, sheet_name=MAIN):
                 input_cell(f'V{p}',ratio)
                 formula(f'E{p}',f'=IF(ISNUMBER(E{parent["row"]}),E{parent["row"]}*V{p},"")',record['quantity_exact'])
                 editable.add(f'E{p}')
-        sheet[quantity].font = Font(name='Arial',size=10,color=BLUE)
+        sheet[quantity].font = Font(name='Arial',size=10,color='000000')
         if sheet[quantity].data_type == 'f':
             sheet[quantity].number_format = '0.00########'
         source_rows = ', '.join(str(row) for row in record.get('source_rows', [record['source_row']]))
@@ -403,8 +403,8 @@ def apply(book, data, layout, sheet_name=MAIN):
         formula(f'C{total}',f'=IF(AA{total}=0,"ВСЕГО по позиции:","ВСЕГО по позиции (по известным суммам):")',
                 'ВСЕГО по позиции (по известным суммам):' if incomplete else 'ВСЕГО по позиции:')
 
-    start = 19
-    sections = [r for r in range(19,sheet.max_row+1) if str(sheet.cell(r,1).value or '').startswith('Итого по разделу')]
+    start = 29
+    sections = [r for r in range(29,sheet.max_row+1) if str(sheet.cell(r,1).value or '').startswith('Итого по разделу')]
     for r in sections:
         label = sheet[f'A{r}'].value
         formula(f'A{r}',f'=IF(SUM(AA{start}:AA{r-1})>0,"Итого по разделу (по известным суммам): есть неполные позиции","Итого по разделу:")',label)
@@ -412,21 +412,18 @@ def apply(book, data, layout, sheet_name=MAIN):
         for col,countcol,valuecol,value in (('K','AB','AC',sum_known(x['total'] for x in subset)),('I','AD','AE',sum_known(x['base']['total'] for x in subset))):
             formula(f'{col}{r}',f'=IF(SUM({countcol}{start}:{countcol}{r-1})=0,"",ROUND(SUM({valuecol}{start}:{valuecol}{r-1}),2))',value)
         start = r+1
-    grand = next(r for r in range(19,sheet.max_row+1) if str(sheet.cell(r,1).value or '').startswith('ИТОГО ПО СМЕТЕ'))
+    grand = next(r for r in range(29,sheet.max_row+1) if str(sheet.cell(r,1).value or '').startswith('ИТОГО ПО СМЕТЕ'))
     label = sheet[f'A{grand}'].value
-    formula(f'A{grand}',f'=IF(SUM(AA19:AA{grand-1})>0,"ИТОГО ПО СМЕТЕ (по известным суммам): есть неполные позиции","ИТОГО ПО СМЕТЕ:")',label)
+    formula(f'A{grand}',f'=IF(SUM(AA29:AA{grand-1})>0,"ИТОГО ПО СМЕТЕ (по известным суммам): есть неполные позиции","ИТОГО ПО СМЕТЕ:")',label)
     for col,countcol,valuecol,value in (('K','AB','AC',sum_known(x['total'] for x in records)),('I','AD','AE',sum_known(x['base']['total'] for x in records))):
-        formula(f'{col}{grand}',f'=IF(SUM({countcol}19:{countcol}{grand-1})=0,"",ROUND(SUM({valuecol}19:{valuecol}{grand-1}),2))',value)
+        formula(f'{col}{grand}',f'=IF(SUM({countcol}29:{countcol}{grand-1})=0,"",ROUND(SUM({valuecol}29:{valuecol}{grand-1}),2))',value)
     current_total = sum_known(x['total'] for x in records)
     base_total = sum_known(x['base']['total'] for x in records)
-    sheet['A7'] = 'Сметная стоимость в текущем уровне цен, тыс. руб. (по известным суммам)'
-    formula('K7',f'=IF(ISNUMBER(K{grand}),{_round_money(f"K{grand}/1000")},"")',money(number(current_total)/1000) if current_total is not None else None)
-    sheet.merge_cells('A9:H9')
-    sheet['A9'] = 'Сметная стоимость в базисном уровне цен, тыс. руб. (по известным суммам)'
-    formula('I9',f'=IF(ISNUMBER(I{grand}),{_round_money(f"I{grand}/1000")},"")',money(number(base_total)/1000) if base_total is not None else None)
+    formula('J14',f'=IF(ISNUMBER(K{grand}),{_round_money(f"K{grand}/1000")},"")',money(number(current_total)/1000) if current_total is not None else None)
+    formula('I14',f'=IF(ISNUMBER(I{grand}),{_round_money(f"I{grand}/1000")},"")',money(number(base_total)/1000) if base_total is not None else None)
     for col in ('V','AA','AB','AC','AD','AE'):
         sheet.column_dimensions[col].hidden = True
-    sheet['V16'] = 'Расход ресурса на единицу работы по исходным количествам'
+    sheet['V26'] = 'Расход ресурса на единицу работы по исходным количествам'
     sheet.print_area = f'A1:K{sheet.max_row}'
     for row in sheet:
         for cell in row:
@@ -435,8 +432,8 @@ def apply(book, data, layout, sheet_name=MAIN):
             if cell.coordinate in editable and cell.column in (7,8,10,12):
                 cell.number_format = '0.00########'
             if cell.data_type == 'f':
-                cell.font = Font(name='Arial',size=10,bold=cell.font.b,color=BLUE if cell.coordinate in editable else GREEN)
-    for cell in sheet[17][:12]:
+                cell.font = Font(name='Arial',size=10,bold=cell.font.b,color='000000')
+    for cell in sheet[27][:12]:
         cell.number_format = '0'
     book.calculation = CalcProperties(calcMode='auto',fullCalcOnLoad=True,forceFullCalc=True)
     return cache

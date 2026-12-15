@@ -619,10 +619,7 @@ def _is_base_slab(el: dict) -> bool:
 
 
 def _curing_table(constants: Dict[str, Any]) -> str:
-    """Таблица ухода за бетоном по константе сезона."""
-    season = (constants.get("concrete_curing_season") or "").lower()
-    if "холодн" in season or "тепловлаг" in season:
-        return "3.6-61"
+    """Таблица обычного ухода за бетоном."""
     return "3.6-98"
 
 

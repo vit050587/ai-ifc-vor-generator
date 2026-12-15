@@ -70,6 +70,8 @@ def build_comparison_reports(job_dir: Path, llm=None) -> dict:
     add_ai_reasons(typical, llm=llm)
     workbook = typical_views(typical)
     try:
+        from ..workbook_notes import move_notes
+        move_notes(workbook)
         workbook.save(job_dir / VOR_TYPICAL_COMPARISON_FILENAME)
     finally:
         workbook.close()

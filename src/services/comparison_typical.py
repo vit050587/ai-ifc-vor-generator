@@ -20,15 +20,19 @@ def norm(value):
 def read_typical_workbook(path):
     workbook = load_workbook(path, read_only=False, data_only=True)
     try:
-        sheet = workbook['ВОР КР_ЖС']
+        architecture = 'ВОР АР' in workbook.sheetnames
+        sheet = workbook['ВОР АР'] if architecture else workbook['ВОР КР_ЖС']
         part = section = subsection = group = parent = parking = component = ''
         result = []
-        for index, values in enumerate(sheet.iter_rows(min_row=4, max_col=13, values_only=True), 4):
+        for index, values in enumerate(sheet.iter_rows(min_row=4, max_col=17 if architecture else 13, values_only=True), 4):
             # Preserved source-audit rows are not additional construction
             # groups. They must not make an otherwise unique match ambiguous.
             if sheet.row_dimensions[index].hidden:
                 continue
             number, name, unit, quantity, calculation, reason, parameters, parameter_values = values[:8]
+            unit_link = sheet.cell(index, 3).hyperlink
+            if unit_link and unit == unit_link.location and unit_link.tooltip == 'Открыть пояснение':
+                unit = None
             number = str(number).strip() if number is not None else ''
             name = str(name).strip() if name is not None else ''
             if number and not name:
@@ -93,6 +97,13 @@ def read_typical_workbook(path):
                            'sourceFile': Path(path).name})
             result[-1]['calculation'] = str(calculation or '')
             result[-1]['rates'] = dict(zip(('code', 'title', 'unit', 'quantity', 'source'), values[8:13]))
+            if architecture:
+                result[-1]['architectureReferenceId'] = values[13]
+                result[-1]['architectureGroup'] = values[14]
+                result[-1]['architectureVariant'] = values[15]
+                result[-1]['volumeSource'] = str(values[16] or '')
+                if values[14]:
+                    result[-1]['elementGroup'] = str(values[14])
         return result
     finally:
         workbook.close()
@@ -239,6 +250,19 @@ def compare_rows(generated, customer):
                     index=fallback[0]
                     original=lookup[identity(members['customer'][index])]
                     if index in original: original.remove(index)
+            if index is None and not empty_variant and 'вилатерм' in norm(row.get('work')):
+                def cord_key(item):
+                    return re.sub(r'\bd\s*\d+(?:[.,]\d+)?\s*мм', 'd мм', norm(item.get('work')))
+                candidates = [i for i, item in enumerate(members['customer']) if i not in used
+                              and item.get('kind') == row.get('kind') and item.get('unit') == row.get('unit')
+                              and item.get('code') == row.get('code') and cord_key(item) == cord_key(row)
+                              and ('d мм' in norm(item.get('work')) or 'd мм' in norm(row.get('work')))]
+                peers = [item for item in members['generated'] if item.get('kind') == row.get('kind')
+                         and item.get('unit') == row.get('unit') and item.get('code') == row.get('code')
+                         and cord_key(item) == cord_key(row)]
+                if len(candidates) == len(peers) == 1:
+                    index = candidates[0]
+                    lookup[identity(members['customer'][index])].remove(index)
             if index is not None:
                 used.add(index)
             pairs.append((row, members['customer'][index] if index is not None else None))
@@ -299,6 +323,7 @@ def compare_rows(generated, customer):
                            'customerEstimateParameters': (c or {}).get('estimateParameters', ''),
                            'generatedEstimateParameterValues': (g or {}).get('estimateParameterValues', ''),
                            'generatedRates': (g or {}).get('rates') or {},
+                           'customerRates': (c or {}).get('rates') or {},
                            'customerEstimateParameterValues': (c or {}).get('estimateParameterValues', ''),
                            'generatedElementGroup': (g or {}).get('elementGroup'),
                            'customerElementGroup': (c or {}).get('elementGroup'),
@@ -310,6 +335,9 @@ def compare_rows(generated, customer):
                            'generatedVolumeSource': source_summary((g or {}).get('reason', '')),
                            'customerVolumeSource': source_summary((c or {}).get('reason', '')),
                            'status': status, 'comparisonConfidence': 'Единственная одинаковая работа; параметры фундамента сравниваются отдельно' if foundation_link else 'Одинаковая работа; единственная группа фундамента башенного крана' if crane_alias else 'Одинаковая работа в одной группе' if g and c else 'Пара отсутствует', 'detail': {}})
+            if g and c and (('; Ресурс:' in c['work'] and '; Ресурс:' not in g['work']) or
+                    ('вилатерм' in norm(g.get('work')) and re.search(r'\bd\s*мм', norm(g.get('work'))) and re.search(r'\bd\s*\d+(?:[.,]\d+)?\s*мм', norm(c.get('work'))))):
+                result[-1]['work'] = c['work']
             if key in object_targets:
                 result[-1].update(comparisonObjectKey=key, comparisonObject=display_group,
                                   comparisonConfidence='Работа или ресурс внутри сопоставленного объекта')
@@ -330,6 +358,18 @@ def compare_rows(generated, customer):
 def compare_workbooks(generated_path, customer_path):
     generated = read_typical_workbook(generated_path)
     customer = read_typical_workbook(customer_path)
+    book = load_workbook(generated_path, read_only=True)
+    try:
+        architecture = 'ВОР АР' in book.sheetnames
+    finally:
+        book.close()
+    if architecture:
+        from .architecture.typical_vor import compare_rows as compare_architecture_rows
+        rows = compare_architecture_rows(generated, customer)
+        return {'version': VERSION, 'status': 'ready', 'rows': rows,
+                'discipline': 'ARCH',
+                'sourceFiles': [str(generated_path), str(customer_path)],
+                'explanation': 'Сопоставлены однозначные позиции типового ВОР АР. Нераспределённые строки сохранены отдельно.'}
     rows = compare_rows(generated, customer)
     from .vor_generation.group_comparison import add_totals
     add_totals(rows, generated, customer)

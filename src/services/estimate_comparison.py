@@ -72,11 +72,34 @@ def cost_coverage(positions):
 
 def package(record, children=(), *, legacy=False):
     from .estimate_export import _corrections
+    import ast
+    vor_rows = []
+    for source in record.get('volume_sources') or []:
+        match = re.search(r'\{[^{}]*\}', str(source))
+        if match:
+            try:
+                location = ast.literal_eval(match.group())
+                if isinstance(location, dict) and isinstance(location.get('лист'), str) and isinstance(location.get('строка'), int):
+                    vor_rows.append({'sheet': location['лист'], 'row': location['строка']})
+            except (ValueError, SyntaxError):
+                pass
     def notes(row, key):
         if row.get('decisions'):
-            return _corrections(row['decisions'], row)[1][key]
+            factors, explanations = _corrections(row['decisions'], row)
+            stored = number(((row.get('components') or {}).get(key) or {}).get('correction'))
+            if stored is not None and stored != factors[key]:
+                return [f'В сохранённой смете учтён коэффициент {stored}; по текущей проверке — {factors[key]}. Для исправления необходим пересчёт сметы.']
+            return explanations[key]
         component = (row.get('components') or {}).get(key)
         return component.get('notes', []) if isinstance(component, dict) else []
+    codes = []
+    for key in ('labor', 'machines', 'materials'):
+        for note in notes(record, key):
+            if 'Не применяется автоматически' in note or 'Коэффициент не применён' in note:
+                continue
+            match = re.search(r'Сборник:\s*(.+?),\s*пункт\s*(.+?)(?:,\s*стр\.|\.\s*Условие:)', note)
+            if match:
+                codes.append(f'{match.group(1)} {match.group(2)}')
     def resource(row):
         unit, factor = unit_and_factor(row.get('unit'))
         quantity = number(row.get('quantity_exact', row.get('quantity')))
@@ -87,6 +110,16 @@ def package(record, children=(), *, legacy=False):
                 'factors': {'material': {**{key: factor_value(value) for key, value in
                                           ((row.get('calculation') or {}).get('materials') or {}).items()},
                                           **({'correction_note': '\n'.join(notes(row, 'materials'))} if notes(row, 'materials') else {})}}}
+    applied_codes = set(codes)
+    correction_evidence = []
+    for decision in record.get('decisions') or []:
+        doc, clause = decision.get('doc'), decision.get('clause')
+        condition = decision.get('condition')
+        if (decision.get('decision') == 'да' and condition and f'{doc} {clause}' in applied_codes):
+            entry = {'doc': doc, 'clause': clause, 'condition': condition,
+                     'sourcePage': decision.get('source_page')}
+            if entry not in correction_evidence:
+                correction_evidence.append(entry)
     quantity = number(record.get('quantity_exact', record.get('quantity')))
     unit, factor = unit_and_factor(record.get('unit'))
     quantity = quantity * factor if quantity is not None and factor is not None else None
@@ -119,7 +152,7 @@ def package(record, children=(), *, legacy=False):
             factors[name + '_base_rate'] = value
     if legacy and number(record.get('drivers')) not in (None, Decimal(0)):
         factors.update(driver_charges_rate=160, driver_charges_base_rate=175)
-    return {'code': str(record.get('code') or ''), 'name': str(record.get('title') or record.get('name') or ''),
+    result = {'code': str(record.get('code') or ''), 'name': str(record.get('title') or record.get('name') or ''),
             'unit': unit, 'quantity': quantity, 'total': total, 'incomplete': incomplete,
             'baseTotal': known_sum((row.get('base') or {}).get('total') for row in records),
             'baseComponents': {**{key: (record.get('base') or {}).get('components', {}).get(key) for key in ('labor', 'machines', 'materials', 'drivers')},
@@ -130,7 +163,19 @@ def package(record, children=(), *, legacy=False):
             'factors': factors,
             'scope': ' > '.join([*(record.get('section_path') or []), *([str(record['group'])] if record.get('group') else [])]),
             'source': record.get('source') or {'row': record.get('estimate_row'), 'sourceRow': record.get('source_row')},
+            'vorSources': record.get('volume_sources') or [],
+            'vorRows': vor_rows,
+            'correctionCodes': list(dict.fromkeys(codes)),
+            'correctionEvidence': correction_evidence,
             'resources': [resource(row) for row in children]}
+    if record.get('merged_sources'):
+        result['members'] = [{'scope': item.get('group'), 'name': item.get('title'), 'unit': unit,
+                              'quantity': value * factor if (value := number(item.get('quantity_exact'))) is not None and factor is not None else None,
+                              'total': None, 'source': {'sheet': 'Исходный перечень работ', 'row': item.get('source_row')}}
+                             for item in record['merged_sources']]
+        if len({item.get('group') for item in record['merged_sources'] if item.get('group')}) > 1:
+            result['scope'] = ' > '.join([*(record.get('section_path') or []), 'Сводная позиция нескольких строк ВОР'])
+    return result
 
 
 def from_data(data, filename=''):
@@ -268,14 +313,18 @@ def read_xlsx(path, *, sheet_names=None):
     """Recognize headers and block markers, never fixed sheet/row positions."""
     book = load_workbook(path, read_only=True, data_only=True)
     positions, periods, levels, document_totals, candidate_rows = [], set(), set(), [], set()
+    from .workbook_notes import is_notes_sheet, read_notes
+    stored_notes = read_notes(book)
     try:
         # A file can contain both a public list and its calculation source.
         # Only sheets with money columns qualify. Hidden duplicate source sheets
         # are read only when no visible estimate sheet exists.
-        sheets = [sheet for sheet in book if sheet.sheet_state == 'visible' and (sheet_names is None or sheet.title in sheet_names)]
+        sheets = [sheet for sheet in book if sheet.sheet_state == 'visible' and (sheet_names is None or sheet.title in sheet_names)
+                  and not is_notes_sheet(sheet)]
         for sheet in sheets:
             schema, active, hierarchy, group = None, None, [], ''
             comments = _sheet_comments(book, sheet)
+            comments.update({address: text for (title, address), (text, _) in stored_notes.items() if title == sheet.title})
             rows = _estimate_rows(sheet)
             for row_index, values in enumerate(rows, 1):
                 if any(isinstance(v, str) and re.fullmatch(r'\d+(?:[.-]\d+){1,}(?:[а-яa-z])?', v.strip().split('\n')[0], re.I) for v in values) and any(isinstance(v, str) and re.search(r'[а-яa-z]{3}', v, re.I) for v in values):
@@ -294,6 +343,8 @@ def read_xlsx(path, *, sheet_names=None):
                 has_rate = any(re.fullmatch(r'\d+\.\d+-\d+-\d+(?:[.,]\d+)?', str(v or '').strip()) for v in values)
                 heading = next((str(v).strip() for v in values if isinstance(v, str) and
                                 re.match(r'^(?:(?:под)?раздел[\s.:]|(?:подземная|надземная)\s+часть|локальная смета:|автостоянка\s*$|часть здания:)', v.strip(), re.I)), None)
+                if heading and schema is None and any('тыс. руб' in norm(v) for v in values if isinstance(v, str)):
+                    continue
                 if heading and not has_rate:
                     lower = norm(heading)
                     if lower.startswith('подраздел'):
@@ -328,7 +379,8 @@ def read_xlsx(path, *, sheet_names=None):
                 def correction_note():
                     from openpyxl.utils import get_column_letter
                     return comments.get(f"{get_column_letter(schema['correction'] + 1)}{row_index}") if 'correction' in schema else None
-                code, name = str(cell('code') or '').strip().split('\n')[0].strip(), str(cell('name') or '').strip()
+                raw_code = str(cell('code') or '').strip()
+                code, name = raw_code.split('\n')[0].strip(), str(cell('name') or '').strip()
                 if code and not name and not cell('unit') and number(cell('quantity')) is None:
                     code = ''  # A full-width heading can occupy the code column.
                 title = norm(name or next((v for v in values if isinstance(v, str) and v.strip()), ''))
@@ -389,6 +441,8 @@ def read_xlsx(path, *, sheet_names=None):
                             'factors':({key:cell(key) for key in ('correction','index','winter_current','winter_base') if key in schema and cell(key) not in (None,'')} if not block_layout else {}),
                             'incomplete':False,
                             'scope':' > '.join([*hierarchy, *([group] if group else [])]), 'resources':[],
+                            'correctionCodes': [m.group(1).strip() for line in raw_code.splitlines()[1:]
+                                                if (m := re.match(r'^\s*Поправка\s*:\s*(.+?)\s*$', line, re.I))],
                             'source':{'file':Path(path).name, 'sheet':sheet.title, 'row':row_index,
                                       'quantityColumn':schema['quantity'] + 1, 'costColumn':schema['total'] + 1}}
                 if block_layout and code.startswith('1.') and active is not None:
@@ -514,6 +568,10 @@ def _aggregate(positions):
         for field in ('total', 'quantity', 'baseTotal'): record[field] = known_sum(row.get(field) for row in members)
         record['incomplete'] = any(row.get('incomplete') for row in members)
         record['source'] = {'positions':[row['source'] for row in members]}
+        record['vorSources'] = list(dict.fromkeys(source for row in members for source in row.get('vorSources', [])))
+        record['vorRows'] = [source for row in members for source in row.get('vorRows', [])]
+        record['correctionCodes'] = list(dict.fromkeys(code for row in members for code in row.get('correctionCodes', [])))
+        record['correctionEvidence'] = list({json.dumps(item, sort_keys=True, ensure_ascii=False): item for row in members for item in row.get('correctionEvidence', [])}.values())
         record['resources'] = [child for row in members for child in row.get('resources', [])]
         record['components'] = {key:known_sum(row['components'].get(key) for row in members)
                                 for key in set().union(*(row['components'] for row in members))}
@@ -529,7 +587,9 @@ def _aggregate(positions):
                 notes = list(dict.fromkeys(value.get('correction_note') for row in members
                                            if isinstance((value := row['factors'].get(key)), dict) and value.get('correction_note')))
                 if notes:
-                    record['factors'][key] = dict(record['factors'][key], correction_note='\n\n'.join(notes))
+                    from .estimate_export import _summarize_correction_notes
+                    record['factors'][key] = dict(record['factors'][key], correction_note='\n\n'.join(
+                        _summarize_correction_notes([part for note in notes for part in note.split('\n\n') if part])))
         result.append(record)
     return result
 
@@ -603,6 +663,8 @@ def compare_documents(generated, customer):
         else: append(a,None,ambiguous=bool(candidates))
     for i,b in enumerate(theirs):
         if i not in used: append(None,b)
+    order = {id(position): i for i, position in enumerate(ours)}
+    rows.sort(key=lambda row: order.get(id(row['generated']), len(ours)))
     total_g, total_c = known_sum(p['total'] for p in ours), known_sum(p['total'] for p in theirs)
     coverage_g, coverage_c = cost_coverage(ours), cost_coverage(theirs)
     available_g, available_c = coverage_g['knownTotal'], coverage_c['knownTotal']
@@ -774,15 +836,19 @@ def _interactive_rows(result):
             ambiguous |= any(same_rate(other['generated'], right) for other in rows)
         standalone, opposite, side = ((left, 'customer', 'b') if left and not right else
                                       (right, 'generated', 'a') if right and not left else (None, '', ''))
-        related = set()
-        if standalone and str(standalone.get('code', '')).startswith('1.') and building_part(standalone) != 'Часть здания не указана':
+        related, possible = set(), []
+        if standalone and standalone.get('code') and building_part(standalone) != 'Часть здания не указана':
             for other in rows:
                 parent = other[opposite]
                 if parent and building_part(parent) == building_part(standalone):
-                    if any(norm(child.get('code')) == norm(standalone['code']) and child.get('unit') == standalone['unit']
-                           for child in parent.get('resources', [])):
-                        related.add(parent['code'])
-        possible = []
+                    for child in parent.get('resources', []):
+                        if norm(child.get('code')) == norm(standalone['code']) and child.get('unit') == standalone['unit']:
+                            related.add(parent['code'])
+                            candidate = {'code': child['code'], 'name': child['name'], 'side': side, 'parentCode': parent['code'],
+                                         'position': {**child, 'elementEvidence': f"В составе {parent['code']} — {parent.get('name', '')}; {parent.get('scope', '')}"},
+                                         'relation': 'resource'}
+                            if candidate not in possible:
+                                possible.append(candidate)
         if standalone and _element_group(standalone):
             for other in rows:
                 candidate = other[opposite]
@@ -791,6 +857,14 @@ def _interactive_rows(result):
                         and _element_group(candidate) and _element_group(candidate)[0] != _element_group(standalone)[0]):
                     item = {'code':candidate['code'], 'name':candidate['name'], 'side':side,
                             'position':candidate, 'relation':'different_element'}
+                    if item not in possible:
+                        possible.append(item)
+        if standalone and ambiguous:
+            for other in rows:
+                candidate = other[opposite]
+                if same_rate(standalone, candidate):
+                    item = {'code': candidate['code'], 'name': candidate['name'], 'side': side,
+                            'position': candidate, 'relation': 'same_rate'}
                     if item not in possible:
                         possible.append(item)
         if standalone and not str(standalone.get('code', '')).startswith('1.') and building_part(standalone) != 'Часть здания не указана':
@@ -812,7 +886,7 @@ def _interactive_rows(result):
                         continue
                     code = str(candidate.get('code', ''))
                     title = re.sub(r'\s+', ' ', candidate.get('name') or '')
-                    if (not code.startswith(family[1] + '-') or code == standalone['code']
+                    if (not re.fullmatch(r'3\.\d+-\d+-\d+', code) or code == standalone['code']
                             or element_kind(candidate) != kind or not _compatible(standalone, candidate)):
                         continue
                     left_op, right_op = operation(standalone), operation(candidate)
@@ -823,17 +897,127 @@ def _interactive_rows(result):
                         continue
                     wall = kind == 'wall' and left_op == right_op == 'concrete'
                     similarity = SequenceMatcher(None, name.lower(), title.lower()).ratio()
+                    if not code.startswith(family[1] + '-') and similarity < .8:
+                        continue
                     if not wall and similarity < .8:
                         continue
                     item = {'code': code, 'name': title, 'side': side, 'position': candidate}
                     if item not in possible:
                         possible.append(item)
-                possible = possible[:5]
-        grouped.append({'a': left, 'b': right, 'status': row['status'], 'ambiguous': bool(ambiguous),
+        def same_quantity(a, b):
+            a, b = number(a), number(b)
+            return a is not None and b is not None and abs(a - b) <= Decimal('0.000001')
+        resource_candidates = [candidate for candidate in possible if candidate.get('relation') == 'resource']
+        standalone_rows = [other for other in rows if (position := other['generated' if side == 'b' else 'customer'])
+                           and other[opposite] is None and norm(position['code']) == norm(standalone['code'])
+                           and position['unit'] == standalone['unit'] and building_part(position) == building_part(standalone)] if resource_candidates else []
+        if len(resource_candidates) == len(standalone_rows) == 1:
+            resource_matches, same_standalone = resource_candidates, standalone_rows
+        else:
+            resource_matches = [candidate for candidate in resource_candidates
+                                if same_quantity(candidate['position'].get('quantity'), standalone.get('quantity'))]
+            same_standalone = [other for other in standalone_rows
+                               if same_quantity(other['generated' if side == 'b' else 'customer'].get('quantity'), standalone.get('quantity'))]
+        matched_resource = len(resource_matches) == len(same_standalone) == 1
+        if matched_resource:
+            if side == 'b':
+                right = resource_matches[0]['position']
+            else:
+                left = resource_matches[0]['position']
+        grouped.append({'a': left, 'b': right, 'status': row['status'], 'ambiguous': bool(ambiguous) and not matched_resource,
                         'elementLabel': (_element_group(left or right) or (None, ''))[1],
-                        'relatedResource': {'side': side, 'workCodes': sorted(related)} if related else None,
+                        'relatedResource': {'side': side, 'workCodes': sorted(related), **({'matched': True, 'parentCode': resource_matches[0]['parentCode']} if matched_resource else {})} if related else None,
                         'possibleWorks': possible})
+    def source_keys(source):
+        if isinstance(source, dict) and source.get('positions'):
+            return [key for position in source['positions'] for key in source_keys(position)]
+        return [json.dumps(source, sort_keys=True, ensure_ascii=False)]
+    order = {}
+    for i, row in enumerate(rows):
+        if row['generated']:
+            for key in source_keys(row['generated'].get('source')):
+                order.setdefault(key, i)
+    def row_order(row):
+        position = row.get('a') or row.get('b') or {}
+        sources = [position, *(position.get('members') or [])]
+        return min((order.get(key, len(rows)) for item in sources for key in source_keys(item.get('source'))), default=len(rows))
+    grouped.sort(key=row_order)
     return grouped
+
+
+def _place_customer_rows(rows, generated_side):
+    """Use established matches to place unmatched rows without changing their source scope."""
+    customer_side = 'b' if generated_side == 'a' else 'a'
+    paths = {}
+    for row in rows:
+        generated, customer = row.get(generated_side), row.get(customer_side)
+        if not generated or not customer or row.get('relatedResource'):
+            continue
+        path = (generated.get('scope') or '').split(' > ')[:3]
+        if len(path) == 3 and customer.get('scope'):
+            paths.setdefault(customer['scope'], set()).add(tuple(path))
+    for row in rows:
+        customer = row.get(customer_side)
+        if row.get(generated_side) or not customer:
+            continue
+        candidates = paths.get(customer.get('scope'), set())
+        name = norm(customer.get('name'))
+        orientation = ('вертикальн' if re.search(r'вертикальн\w*\s+изол|боков\w*\s+изол', name)
+                       else 'горизонтальн' if re.search(r'горизонтальн\w*\s+изол', name) else None)
+        if orientation:
+            specific = {path for path in candidates if orientation in norm(' '.join(path))}
+            if len(specific) == 1:
+                candidates = specific
+        if len(candidates) == 1:
+            row['displayScope'] = ' > '.join(next(iter(candidates)))
+        elif candidates:
+            common = list(next(iter(candidates)))
+            for path in candidates:
+                while tuple(common) != path[:len(common)]:
+                    common.pop()
+            if common:
+                row['displayScope'] = ' > '.join([*common, 'Раздел требует уточнения', customer['scope']])
+
+
+def check_customer_resources(document, folder):
+    """Flag explicit customer resources already priced into their parent rate."""
+    from . import works_fetcher
+    positions = [p for p in document['positions'] if p.get('resources') and p.get('code')]
+    if not positions:
+        return {'status': 'ready'}
+    match = re.search(r'(?<!\d)(\d+)\s*индекс', document.get('period') or '', re.I)
+    if not match:
+        return {'status': 'missing_period', 'message': 'Не указан период сметы заказчика для проверки состава расценок.'}
+    cache = Path(folder) / '.estimate_catalog_resources.json'
+    try:
+        saved = json.loads(cache.read_text(encoding='utf-8')) if cache.is_file() else {}
+        index = match.group(1)
+        if saved.get('index') != index:
+            saved = {'index': index, 'resources': {}}
+        resources = saved['resources']
+        missing = sorted({p['code'] for p in positions} - resources.keys())
+        if missing:
+            period = works_fetcher.fetch_period_by_index(int(index))
+            for code in missing:
+                resources[code] = works_fetcher.fetch_related_resources(code, period['id'])
+            import os, uuid
+            temp = cache.with_name(cache.name + '.' + uuid.uuid4().hex + '.tmp')
+            try:
+                temp.write_text(json.dumps(saved, ensure_ascii=False), encoding='utf-8')
+                os.replace(temp, cache)
+            finally:
+                temp.unlink(missing_ok=True)
+        for position in positions:
+            included = {str(r.get('pressmark')) for r in resources[position['code']]
+                        if str(r.get('pressmark') or '').startswith('1.')}
+            for resource in position['resources']:
+                if resource.get('code') in included:
+                    qty = number(resource.get('quantity'))
+                    resource['catalogWarning'] = ('Ресурс исключён из состава расценки' if qty is not None and qty < 0
+                                                  else 'Учтён в расценке и указан отдельно — проверить повторный учёт')
+        return {'status': 'ready'}
+    except Exception:
+        return {'status': 'unavailable', 'message': 'Не удалось получить состав расценок из цифрового сборника.'}
 
 
 def _interactive_report(folder, customer_path=None, customer_name=None):
@@ -871,6 +1055,9 @@ def _interactive_report(folder, customer_path=None, customer_name=None):
     if customer_path:
         documents['b'], fingerprints['b'] = _cached_customer(folder, customer_path)
         documents['b']['file'] = customer_name or Path(customer_path).name
+        resource_check = check_customer_resources(documents['b'], folder)
+    else:
+        resource_check = None
     if not documents:
         raise ValueError('Сначала сформируйте смету.')
     names = {key: doc['file'] + (' — ' + doc['period'] if doc.get('period') else '')
@@ -878,8 +1065,8 @@ def _interactive_report(folder, customer_path=None, customer_name=None):
     totals = {}
     for key, doc in documents.items():
         totals[key] = {'unassigned': sum(building_part(position) == 'Часть здания не указана' for position in doc['positions'])}
-        for part, label in (('underground', 'Подземная часть'), ('above', 'Надземная часть')):
-            positions = [position for position in doc['positions'] if building_part(position) == label]
+        for part, label in (('underground', 'Подземная часть'), ('above', 'Надземная часть'), ('overall', None)):
+            positions = [position for position in doc['positions'] if label is None or building_part(position) == label]
             totals[key][part] = []
             for field in ('baseTotal', 'total'):
                 values = [number(position.get(field)) for position in positions]
@@ -894,7 +1081,9 @@ def _interactive_report(folder, customer_path=None, customer_name=None):
                 continue
             result = compare_documents(first, second)
             pairs[f'{left}:{right}'] = _interactive_rows(result)
-    return {'names': names, 'pairs': pairs, 'totals': totals, 'fingerprints': fingerprints,
+            if 'b' in (left, right) and ({left, right} & {'a', 'c'}):
+                _place_customer_rows(pairs[f'{left}:{right}'], 'b' if left == 'b' else 'a')
+    return {'names': names, 'pairs': pairs, 'totals': totals, 'fingerprints': fingerprints, 'resourceCheck': resource_check,
             'unselected': {key: doc.get('unselected', []) for key, doc in documents.items()},
             'periods': {key: doc.get('period') for key, doc in documents.items()}}
 
@@ -919,7 +1108,9 @@ def interactive_report(folder, customer_path=None, customer_name=None):
         key = hashlib.sha256(json.dumps([str(customer_path), customer_name, [(str(p), digest(p)) for p in paths if p.is_file()]], ensure_ascii=False).encode()).hexdigest()
         try:
             saved = json.loads(cache.read_text(encoding='utf-8'))
-            if saved.get('key') == key:
+            import time
+            if saved.get('key') == key and ((saved['report'].get('resourceCheck') or {}).get('status') != 'unavailable'
+                                             or time.time() - cache.stat().st_mtime < 300):
                 return saved['report']
         except (OSError, ValueError, KeyError, TypeError):
             pass

@@ -4,7 +4,7 @@
 или tsn_3_<N>_coefficients.json). Для каждой подобранной расценки находим пункты,
 которые к ней относятся, и qwen решает по данным элемента: да / нет / неясно.
 """
-import os, re, json, glob, hashlib, logging
+import os, re, json, glob, hashlib, logging, threading
 
 logger = logging.getLogger(__name__)
 # Каталог сборников ТСН: внутри docker — /app/data/tsn, на хосте — <корень проекта>/data/tsn
@@ -18,6 +18,12 @@ _TECH = {}           # код сборника -> {n, general, volume_rules} (т
 _REFS = []           # (doc, item) — сверка по ссылкам на таблицы (надёжнее нумерации расценок)
 _DOCS = []
 _CACHE = None
+_CACHE_LOCK = threading.RLock()
+_LOAD_LOCK = threading.RLock()
+
+_REPAIR_TERMS = re.compile(
+    r'ремонт|реконструкц|renovat|reconstruct|repair|'
+    r'(?:усилен|восстановл|замен)\w*[^.;\n]{0,80}существующ\w*\s+(?:конструкц|здани|сооружен)', re.I)
 
 LOCATION_ZONES = {
     'garden': ('а', 'в пределах Садового кольца'),
@@ -28,6 +34,11 @@ LOCATION_ZONES = {
 
 
 def _load():
+    with _LOAD_LOCK:
+        return _load_unlocked()
+
+
+def _load_unlocked():
     global _IDX, _DOCS
     if _IDX is not None:
         return _IDX
@@ -79,6 +90,20 @@ def _load():
                 for key in {c, "3." + c if not c.startswith("3.") else c}:
                     _IDX.setdefault(key, []).append((code, it))
             _REFS.append((code, it))
+    for f in sorted(glob.glob(os.path.join(_PROJECT_DATA, "tsn_supplements", "*.json"))):
+        with open(f, encoding="utf-8") as stream:
+            supplement = json.load(stream)
+        code = supplement['document']['code']
+        replaced = set(supplement.get('replace_clauses') or [])
+        if replaced:
+            _REFS[:] = [(doc, item) for doc, item in _REFS if doc != code or str(item.get('clause')) not in replaced]
+            for key, entries in list(_IDX.items()):
+                _IDX[key] = [(doc, item) for doc, item in entries if doc != code or str(item.get('clause')) not in replaced]
+        for item in supplement['items']:
+            _REFS.append((code, item))
+        for doc in _DOCS:
+            if doc['code'] == code:
+                doc['items'] += len(supplement['items'])
     logger.info(f"ТСН-поправки: сборников {len(_DOCS)}, расценок с поправками {len(_IDX)}")
     return _IDX
 
@@ -151,7 +176,7 @@ def _ref_hits(pressmark, ref):
         return bool(a and b) and a[0] == pm[0] and a[1] <= pm[1] <= b[1]
     if k == "rate_range":
         a, b = _nums(ref["from_rate"]), _nums(ref["to_rate"])
-        return bool(a and b) and a[:2] == pm[:2] and a[2] <= pm[2] <= b[2]
+        return bool(a and b) and a[0] == b[0] == pm[0] and a[1:] <= pm[1:] <= b[1:]
     return False
 
 
@@ -192,7 +217,7 @@ def docs(processing_type=None):
     from src.core.modes import normalize_processing_type
     mode = normalize_processing_type(processing_type)
     # Separate the structural and architectural collections loaded by this app.
-    allowed = {'1', '4', '5', '6', '7', '9'} if mode in ('CS', 'AI') else {'8', '10', '11', '12', '13', '15', '26'} if mode == 'ARCH' else set()
+    allowed = {'1', '4', '5', '6', '7', '9'} if mode in ('CS', 'AI') else {'8', '9', '10', '11', '12', '13', '15', '26'} if mode == 'ARCH' else set()
     return [doc for doc in _DOCS if re.search(r'-(\d+)$', doc['code']) and re.search(r'-(\d+)$', doc['code']).group(1) in allowed]
 
 
@@ -226,29 +251,108 @@ def _el_facts(el, q):
 
 def _cache():
     global _CACHE
-    if _CACHE is None:
+    with _CACHE_LOCK:
+        if _CACHE is None:
+            try:
+                with open(CACHE, encoding="utf-8") as stream:
+                    _CACHE = json.load(stream)
+            except (OSError, ValueError):
+                _CACHE = {}
+            try:
+                with open(CACHE + '.jsonl', encoding='utf-8') as stream:
+                    for line in stream:
+                        if not line.strip():
+                            continue
+                        try:
+                            key, value = json.loads(line)
+                            _CACHE[key] = value
+                        except (ValueError, TypeError):
+                            logger.warning('ТСН: пропущена повреждённая запись кэша')
+            except OSError:
+                pass
+        return _CACHE
+
+
+def _save_decision(cache, key, value):
+    with _CACHE_LOCK:
+        cache[key] = value
         try:
-            _CACHE = json.load(open(CACHE, encoding="utf-8"))
-        except Exception:
-            _CACHE = {}
-    return _CACHE
+            with open(CACHE + '.jsonl', 'a', encoding='utf-8') as stream:
+                stream.write('\n' + json.dumps([key, value], ensure_ascii=False) + '\n')
+        except OSError as exc:
+            logger.warning('ТСН: не удалось сохранить решение в кэш: %s', exc)
 
 
-def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
+def guard_missing_evidence(answer):
+    why = str(answer.get('why') or '')
+    if answer.get('decision') == 'нет' and re.search(r'(?:в\s+(?:документ\w*|проект\w*|модел\w*|ifc)[^.;]{0,40})?не\s+(?:указан\w*|описан\w*|найден\w*|подтвержден\w*|предоставлен\w*|удалось\s+определить)|(?:нет|отсутству\w*)\s+(?:информац\w*|сведени\w*|данн\w*|подтверждени\w*)', why, re.I):
+        return dict(answer, decision='неясно')
+    return answer
+
+
+def guard_work_condition(answer, title='', facts=None, work=None):
+    """Require evidence for physical conditions not established by a rate code."""
+    channel = answer.get('doc') == 'ТСН-2001.3-11' and str(answer.get('clause')) == '3.2'
+    factory_paint = answer.get('doc') == 'ТСН-2001.3-9' and str(answer.get('clause')) == 'Приложение 2, п. 4'
+    if answer.get('decision') != 'да' or not (channel or factory_paint):
+        return answer
+    facts, work = facts or {}, work or {}
+    operation = work.get('architecture_operation') or {}
+    scope = [title, *(facts.get(key, '') for key in ('Имя', 'Name', 'ObjectType', 'Материал', 'Наименование')),
+             operation.get('component', ''), operation.get('evidence', '')]
+    for evidence in [*(work.get('document_evidence') or []), *(answer.get('matched_evidence') or [])]:
+        if isinstance(evidence, dict) and evidence.get('match_strength') in ('exact', 'strong', 'exact_type'):
+            scope.extend((evidence.get('name', ''), evidence.get('quote', '')))
+    pattern = r'лот(?:ок|к(?:а|и|ов|ом|е|у|ами|ах)?)\b|канал(?:а|ы|ов|ом|е|у|ами|ах)?\b'
+    scope_text = ' '.join(map(str, scope))
+    why = str(answer.get('why') or '')
+    if channel and (not re.search(pattern, scope_text, re.I) or not re.search(pattern, why, re.I) or
+            re.search(r'(?:без|нет|не\s+(?:предусмотр\w*|устраива\w*))\s+(?:\w+\s+){0,3}(?:' + pattern + ')', scope_text + ' ' + why, re.I)):
+        return dict(answer, decision='неясно', why='Для этой работы не подтверждено устройство лотка или канала; коэффициент не применён')
+    paint = r'(?:окрас\w*|окраш\w*|покрас\w*|лакокрасочн\w*\s+покрыт\w*)'
+    factory = r'(?:заводск\w*|на\s+заводе)'
+    factory_pattern = rf'(?:{paint}[^.;\n]{{0,100}}{factory}|{factory}[^.;\n]{{0,100}}{paint})'
+    if factory_paint and (not re.search(factory_pattern, scope_text, re.I) or
+                          not re.search(factory_pattern, why, re.I) or
+                          re.search(r'(?:без|нет|не(?:\s+предусмотр\w*)?)\s+(?:\w+\s+){0,3}' + paint, scope_text + ' ' + why, re.I)):
+        return dict(answer, decision='неясно', why='Для этой конструкции не подтверждена окраска в заводских условиях; коэффициент не применён')
+    return answer
+
+
+def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None, exclude_location=False, skip_collection=False, work_context=None):
     """-> [{doc, clause, condition, coef, decision: да|нет|неясно, why}]"""
-    cands = candidates(pressmark) + general_candidates(pressmark, (extra or {}).get('_tsn_addition'), rate_title)
+    cands = ([] if skip_collection else candidates(pressmark)) + general_candidates(pressmark, (extra or {}).get('_tsn_addition'), rate_title)
+    if exclude_location:
+        cands = [(doc, item) for doc, item in cands if not (doc == 'ТСН-2001.12' and str(item.get('clause', '')).startswith('3.4.30.'))]
     from .work_height import height_decisions
     height = height_decisions(pressmark, rate_title, el or {}, cands, [])
+    if (extra or {}).get('_repair_project_mentions') is False and not _REPAIR_TERMS.search(
+            json.dumps([rate_title, el or {}], ensure_ascii=False, default=str)):
+        for doc, item in cands:
+            if doc == 'ТСН-2001.12' and item.get('clause') == '3.4.6':
+                height.append({'doc':doc, 'clause':item['clause'], 'condition':item['condition'],
+                               'coef':coef_text(item), 'decision':'нет',
+                               'why':'По доступным данным признаки ремонта и реконструкции не обнаружены'})
     keys = {(item['doc'],str(item['clause'])) for item in height}
     cands = [(doc,item) for doc,item in cands if (doc,str(item.get('clause'))) not in keys]
+    from .architecture.coefficient_selection import _room_height_guard
+    pending = []
+    for doc, item in cands:
+        guarded = _room_height_guard({'decision':'неясно', 'why':'pending'}, item.get('condition') or '', rate_title, el or {})
+        if guarded['why'] == 'pending':
+            pending.append((doc, item))
+        else:
+            height.append(dict(guarded, doc=doc, clause=item['clause'], condition=item['condition'],
+                               coef=coef_text(item), resource=item.get('applies_to_resource')))
+    cands = pending
     if not cands:
         return height
     facts = _el_facts(el, q)
-    key = hashlib.md5(json.dumps([9, pressmark, rate_title, facts, [(d, i["clause"], i["condition"], i.get("coefficients")) for d, i in cands], extra or {}],
+    key = hashlib.md5(json.dumps([10, pressmark, rate_title, facts, [(d, i["clause"], i["condition"], i.get("coefficients")) for d, i in cands], extra or {}],
                                  ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
     cache = _cache()
     if key in cache:
-        return cache[key] + height
+        return [guard_work_condition(guard_missing_evidence(item), rate_title, el, work_context) for item in cache[key]] + height
     lines = []
     for n, (d, it) in enumerate(cands, 1):
         res = f" (относится к ресурсу: {it['applies_to_resource']})" if it.get("applies_to_resource") else ""
@@ -278,6 +382,7 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
         "«нет» — если условие точно не выполняется или относится к другому виду работ/материалу.\n"
         "«неясно» — если по данным элемента нельзя понять (например, криволинейность, цветность, условия производства).\n"
         "why — простыми словами обоснование из данных проекта, а не пересказ норматива.\n"
+        "Для обоснования условий сначала используй ПОС, ПД и ПЗ; ВОР заказчика используй только если в них нет нужных сведений. При противоречии укажи его, не скрывай.\n"
         "При обосновании по документу укажи ПОС, ПЗ или ПД и страницу из предоставленных данных; не придумывай источник.\n"
         "Для ТСН-2001.12 решение «да» допускается только при подтверждении всех условий проекта. "
         "Для условий из документов в why приведи точные короткие цитаты в кавычках «...» и источник с номером страницы; явный ответ пользователя можно использовать без цитаты; для 3.4.30 нужны цитаты об условиях работ и, если расположение не указано пользователем, о положении относительно транспортных колец; для редакций с бюджетным условием нужна также цитата о финансировании. "
@@ -306,7 +411,9 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
         if dec == 'нет' and re.search(r'(?:нет|отсутству\w*|не (?:найден\w*|указан\w*|предоставлен\w*|выявлен\w*|подтвержден\w*))\s+(?:в\s+\S+\s+)?(?:информац\w*|сведени\w*|данн\w*|доказательств\w*|подтверждени\w*)|(?:информац\w*|сведени\w*|данн\w*)[^.;]{0,80}(?:нет|отсутству\w*|не (?:найден\w*|указан\w*|предоставлен\w*|выявлен\w*|подтвержден\w*))', why, re.I):
             dec = 'неясно'
         out.append({"doc": d, "clause": it["clause"], "condition": it["condition"],
-                    "coef": coef_text(it), "decision": dec, "why": why})
+                    "coef": coef_text(it), "decision": dec, "why": why, "resource": it.get("applies_to_resource")})
+    raw_decisions = [guard_missing_evidence(item) for item in out]
+    out = [guard_work_condition(item, rate_title, el, work_context) for item in raw_decisions]
     if not all(isinstance(ans.get(str(n)), dict) and ans[str(n)].get("decision") in ("да","нет","неясно")
                and ans[str(n)].get("why") for n in range(1, len(cands) + 1)):
         return out + height
@@ -314,12 +421,7 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None):
            (not re.search(r'«[^»]{5,}»', item['why']) or not re.search(r'(ПОС|ПЗ|ПД).*?стр', item['why'], re.I))
            for item in out):
         return out + height
-    cache[key] = out
-    try:
-        with open(CACHE, "w", encoding="utf-8") as stream:
-            json.dump(cache, stream, ensure_ascii=False, indent=1)
-    except Exception:
-        pass
+    _save_decision(cache, key, raw_decisions)
     return out + height
 
 

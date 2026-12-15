@@ -266,6 +266,8 @@ def build(path):
             book['Данные'].sheet_state = 'hidden'
         book.active = 0
         book.defined_names.add(DefinedName(VERSION_NAME, attr_text=VERSION))
+        from .workbook_notes import move_notes
+        move_notes(book)
         book.save(path)
     finally:
         book.close()

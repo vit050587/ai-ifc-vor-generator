@@ -46,7 +46,8 @@ def _enrich(entries, llm):
 Не путай высоту здания, отметку работ от земли и высоту помещения.
 Для «да» или «нет» нужны подтверждённые сведения, достаточные для всех условий пункта.
 Отсутствие сведений о лесах, криволинейности или высоте помещения означает «неясно».
-why: понятное обоснование по сведениям IFC, ВОР, ПОС или ПЗ, с фактическими
+Для обоснования условий сначала используй ПОС, ПД и ПЗ; ВОР заказчика используй только если в них нет нужных сведений. При противоречии укажи его, не скрывай.
+why: понятное обоснование по сведениям IFC и документов, с фактическими
 значениями, если они есть. Дословная цитата не нужна. Ответ decision, why.''',
                                   dict(rate={'code': work['pressmark'], 'title': work['title']},
                                        condition=condition, context=context),
@@ -56,11 +57,13 @@ why: понятное обоснование по сведениям IFC, ВОР
                 except Exception as exc:
                     logger.error('АР: проверка коэффициента %s п.%s не завершена: %s', doc, item['clause'], exc)
                     answer = dict(decision='неясно', why='Не удалось проверить условие: ' + str(exc))
-                answer = _room_height_guard(answer, condition, work['title'], facts)
-                decisions.append(dict(doc=doc, clause=item['clause'], condition=condition,
+                answer = _room_height_guard(tsn_coeffs.guard_missing_evidence(answer), condition, work['title'], facts)
+                decision = dict(doc=doc, clause=item['clause'], condition=condition,
                                       coef=tsn_coeffs.coef_text(item), decision=answer['decision'],
                                       why=answer['why'], evidence=answer.get('evidence', ''),
-                                      source_page=item.get('source_page')))
+                                      source_page=item.get('source_page'), resource=item.get('applies_to_resource'))
+                scoped_work = dict(work, document_evidence=element.get('document_evidence') or work.get('document_evidence') or [])
+                decisions.append(tsn_coeffs.guard_work_condition(decision, work.get('title'), facts, scoped_work))
             work['tsn_coeffs'] = decisions
             work['tsn_coefficients_check'] = ('no_candidates' if not candidates else
                                              'needs_data' if any(d['decision'] == 'неясно' for d in decisions)
@@ -76,7 +79,8 @@ def _validate(answer, context):
 def _room_height_guard(answer, condition, title, facts):
     """A building height/elevation cannot prove a room-height clause false."""
     match = re.search(r'помещени\w*\s+высот\w*\s+более\s+(\d+(?:[.,]\d+)?)\s*м', condition, re.I)
-    if not match or not re.search(r'штукатур|облицов|плит', title, re.I):
+    band = re.search(r'помещени\w*\s+высот\w*\s+от\s+(\d+(?:[.,]\d+)?)\s+до\s+(\d+(?:[.,]\d+)?)\s*м', condition, re.I)
+    if not ((match and re.search(r'штукатур|облицов|плит', title, re.I)) or (band and re.search(r'окраск', title, re.I))):
         return answer
     heights = []
     for key, value in facts.items():
@@ -92,8 +96,10 @@ def _room_height_guard(answer, condition, title, facts):
             pass
     if not heights:
         return dict(answer, decision='неясно', why='Нет подтверждённой высоты помещения; высота здания и отметки её не заменяют')
-    if max(heights) <= float(match[1].replace(',', '.')):
+    if match and max(heights) <= float(match[1].replace(',', '.')):
         return dict(answer, decision='нет', why=f'Высота помещения {max(heights):g} м не превышает {match[1]} м')
+    if band and all(h < float(band[1].replace(',', '.')) or h > float(band[2].replace(',', '.')) for h in heights):
+        return dict(answer, decision='нет', why='Подтверждённая высота помещения вне диапазона ' + band[1] + '–' + band[2] + ' м')
     return answer
 
 

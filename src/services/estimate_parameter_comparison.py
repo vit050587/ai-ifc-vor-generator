@@ -58,7 +58,10 @@ def compare(generated, customer):
     # Even older workbooks can contain comparable values in names. No sample
     # value or missing value is used as an actual project parameter.
     keys |= ours.keys() & theirs.keys()
-    differences = [{'parameter': key, 'label': LABELS[key], 'generated': ours[key], 'customer': theirs[key]}
+    def display(key, value):
+        prefix = {'concrete': 'B', 'water': 'W', 'frost': 'F'}.get(key, '')
+        return ', '.join(prefix + item for item in value.split(', '))
+    differences = [{'parameter': key, 'label': LABELS[key], 'generated': display(key, ours[key]), 'customer': display(key, theirs[key])}
                    for key in sorted(keys) if key in ours and key in theirs and ours[key] != theirs[key]]
     missing_g = [LABELS[key] for key in sorted(keys) if key not in ours]
     missing_c = [LABELS[key] for key in sorted(keys) if key not in theirs]

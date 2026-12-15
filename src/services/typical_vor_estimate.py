@@ -143,6 +143,11 @@ def read_vor(path):
     elif path.suffix.lower() == '.xlsx':
         from openpyxl import load_workbook
         book = load_workbook(path, read_only=False, data_only=True)
+        from .workbook_notes import read_notes
+        linked_notes = {}
+        for (title, address), (text, _) in read_notes(book).items():
+            if title in book:
+                linked_notes.setdefault((title, book[title][address].row), []).append((text, f'пояснение к {address}'))
         rows = []
         try:
             for sheet in [book['ВОР КР_ЖС'] if 'ВОР КР_ЖС' in book.sheetnames else book.worksheets[0]]:
@@ -204,6 +209,7 @@ def read_vor(path):
                                 label = 'было (стало не указано)'
                         note_cells = [(values[i], f'колонка {i + 1}') for i in schema['notes'] if i < len(values)]
                         note_cells += [(cell.comment.text, f'комментарий к {cell.coordinate}') for cell in sheet[index] if cell.comment]
+                        note_cells += linked_notes.get((sheet.title, index), [])
                         candidates = [(value, source) for note, source in note_cells
                                       if (value := _note_quantity(note, name, unit)) is not None]
                         distinct = {value for value, _ in candidates}
@@ -292,9 +298,16 @@ def _pile_operation(name):
 def candidates_for(row, catalog, *, building_height_m=None):
     """Подготовить группы только для распознанной части и конструкции ВОР."""
     from .vor_generation import mapping
+    def kind_for(text):
+        value = (text or '').lower()
+        if 'сантехкабин' in value:
+            return 'precast_sanitary_cabin'
+        if re.search(r'инженерн\w*\s+блок', value):
+            return 'precast_engineering_block'
+        return mapping.detect_kind(text)
     context = ' '.join(row.get(key, '') for key in ('часть', 'раздел', 'подраздел', 'блок', 'наименование'))
     part = mapping.detect_part(context)
-    kind = mapping.detect_kind(row.get('подраздел')) or mapping.detect_kind(context)
+    kind = kind_for(row.get('подраздел')) or kind_for(context)
     if kind == 'pile':
         from .vor_generation import rates
         operation = rates.category(row['наименование'])
@@ -304,7 +317,7 @@ def candidates_for(row, catalog, *, building_height_m=None):
         return [], ['Не определены часть здания или тип конструкции']
     matches = [item for item in catalog['подразделы']
                if mapping.detect_part(item['часть']) == part
-               and mapping.detect_kind(item['подраздел']) == kind]
+               and kind_for(item['подраздел']) == kind]
     if not matches:
         return [], ['В каталоге нет подходящего подраздела']
     orientation = next((term for term in ('горизонтальн', 'вертикальн')
@@ -326,6 +339,25 @@ def candidates_for(row, catalog, *, building_height_m=None):
     warnings = [f"{g['id']}: не хватает данных — {', '.join(g['не хватает данных'])}"
                 for g in filtered if g.get('не хватает данных')]
     return filtered, warnings
+
+
+def catalog_for_period(catalog, period):
+    from pathlib import Path
+    import json
+    from .estimate_formulas import period_addition
+
+    addition = period_addition(period)
+    if addition not in (83, 84):
+        return catalog
+    path = Path(__file__).resolve().parents[2] / 'data' / 'Типовой ВОР КР расценки дополнение 84.json'
+    extra = json.loads(path.read_text(encoding='utf-8'))
+    if addition == 83:
+        for context in extra['подразделы']:
+            for group in context['группы'].values():
+                group['расценки'] = [rate for rate in group['расценки'] if rate['шифр'] == '3.7-25-6']
+            context['группы'] = {key: group for key, group in context['группы'].items() if group['расценки']}
+        extra['подразделы'] = [context for context in extra['подразделы'] if context['группы']]
+    return {**catalog, 'подразделы': catalog['подразделы'] + extra['подразделы']}
 
 
 def select_groups(row, groups, ask):
@@ -386,7 +418,7 @@ def select_groups(row, groups, ask):
 
 
 
-def build(path, output, *, ask=None, period=None, detail_provider=None, coefficient_provider=None, building_height_m=None, period_index=None, progress=None, location_zone=None, project_conditions=None):
+def build(path, output, *, ask=None, period=None, detail_provider=None, coefficient_provider=None, building_height_m=None, period_index=None, progress=None, location_zone=None, project_conditions=None, addition=None):
     """Разложить ВОР и передать сформированный перечень общему экспорту сметы."""
     import json
     from pathlib import Path
@@ -416,12 +448,16 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
             relevant = [group for group in groups if group['тип'] == group_type and not group['ресурс']]
             if any('высота здания' in group.get('не хватает данных', []) for group in relevant) and not any(group['расценки'] for group in relevant):
                 raise ValueError('Укажите подтверждённую высоту здания: без неё нельзя подобрать расценки надземной части. Смета не сформирована.')
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    (output / 'Параметры_проекта_ВОР.json').write_text(json.dumps({'location_zone': location_zone, **(project_conditions or {})}, ensure_ascii=False), encoding='utf-8')
     period = period or (works_fetcher.fetch_period_by_index(period_index) if period_index is not None else works_fetcher.fetch_actual_period())
     if not period.get('id') or not period.get('title'):
         raise ValueError('Не удалось определить период цифрового сборника ТСН')
+    from .estimate_formulas import period_addition
+    if addition is not None and period_addition(period) != addition:
+        raise ValueError('Выбранное дополнение не соответствует периоду цифрового сборника ТСН')
+    catalog = catalog_for_period(catalog, period)
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    (output / 'Параметры_проекта_ВОР.json').write_text(json.dumps({'location_zone': location_zone, **(project_conditions or {})}, ensure_ascii=False), encoding='utf-8')
     ask = ask or _ask_llm
     selected, reviews = [], []
     eligible = sum(row['объём'] is not None and row['объём'] != 0 for row in rows)
@@ -602,6 +638,20 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
             if len(concrete_works) == 1 and not any(rate['шифр'] in concrete_works for rate in chosen):
                 chosen.append(next(iter(concrete_works.values())))
                 warnings.append('Выбрана единственная подходящая работа бетонирования; проверьте технологию производства')
+        if not child:
+            required_code = None
+            if ('гидроизоляц' in name and 'рулонн' in name and
+                    any('праймер' in sibling['наименование'].lower() and sibling['объём'] == row['объём']
+                        and rates.rate_quantity(1, sibling['единица'], row['единица']) == 1 for sibling in siblings)):
+                required_code = '3.8-48-1'
+            elif 'пвп' in name and 'мембран' in name:
+                required_code = '3.8-47-2' if 'вертикальн' in row['подраздел'].lower() else None
+            required = {rate['шифр']: {'группа': group['id'], **rate}
+                        for group in groups if not group['ресурс'] for rate in group['расценки']
+                        if rate['шифр'] == required_code}
+            if required and not any(rate['шифр'] == required_code for rate in chosen):
+                chosen.append(required[required_code])
+                warnings.append('Добавлена работа по указанной в ВОР технологии; проверьте применимость расценки и состав материалов')
         if 'опалуб' in name and 'монтаж' in name and 'демонтаж' in name:
             def operation(rate):
                 title = rate['наименование'].lower()

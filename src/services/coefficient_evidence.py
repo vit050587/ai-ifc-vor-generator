@@ -48,3 +48,29 @@ def document_excerpts(folder, document_paths=None):
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning('Не удалось прочитать фрагменты %s: %s', label, exc)
     return result
+
+
+def factory_painted_records(folder, document_paths=None):
+    """Extract marked product descriptions that explicitly specify factory paint."""
+    records = []
+    for kind, label in (('pos', 'ПОС'), ('pd', 'ПД'), ('pz', 'ПЗ')):
+        if document_paths is not None:
+            path = Path(document_paths[kind]) if document_paths.get(kind) else None
+        else:
+            path = next((p for base in (Path(folder), Path(folder).parent) for p in base.glob(kind + '*.pdf')), None)
+        if not path or not path.is_file():
+            continue
+        try:
+            import fitz
+            with fitz.open(path) as document:
+                for page_number, page in enumerate(document, 1):
+                    text = page.get_text()
+                    marks = list(re.finditer(r'(?im)^\s*([а-яёa-z]{1,5}[-_.]\d+(?:[.-]\d+)*[а-яёa-z]?)(?=\s|\()', text))
+                    for i, mark in enumerate(marks):
+                        block = text[mark.start():marks[i + 1].start() if i + 1 < len(marks) else len(text)]
+                        if re.search(r'(?:окрас\w*|окраш\w*|покрас\w*)[^.;]{0,100}(?:заводск\w*|на\s+заводе)', block, re.I):
+                            records.append(dict(source=label, file=path.name, page=page_number,
+                                                name=mark.group(1), quote=' '.join(block.split())[:1500]))
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning('Не удалось прочитать марки в %s: %s', label, exc)
+    return records

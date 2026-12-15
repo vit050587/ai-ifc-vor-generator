@@ -13,11 +13,11 @@ def _material_role(name):
             ('primer', r'праймер|грунтовк'),
             ('protection', r'профилирован.*мембран|плантер|planter|^защита гидроизоляции$'),
             ('pvc', r'пвх|тпо'), ('geotextile', r'геотекст'),
-            ('film', r'полиэтилен.*пленк'), ('eps', r'пенополист'),
+            ('film', r'полиэтилен.*пленк'), ('eps', r'пенополист|экструзионн.*\bппс\b'),
             ('thermal', r'теплоизоляц|утеплен'), ('fillet', r'галтел'),
             ('screed', r'стяжк'), ('roll', r'рулонн|техноэласт|битум'),
             ('waterstop', r'гидрошпонк|аквастоп'), ('cord', r'вилатерм|уплотнительн.*шнур'),
-            ('sealant', r'герметик'), ('polyurethane_film', r'полиуретанов.*пл[её]нк'),
+            ('sealant', r'герметик'), ('polyurethane_film', r'полиур[еи]танов.*пл[её]нк'),
             ('reinforcement', r'усиливающ.*гидроизоляц')):
         if re.search(pattern, name):
             return role
@@ -68,7 +68,7 @@ def _destination(row, sample, template_rows):
     return matches[0] if len(matches) == 1 else None
 
 
-def copy_auxiliary(output, rows, template_rows, reference):
+def copy_auxiliary(output, rows, template_rows, reference, *, generated=False):
     from .customer_scope import assign_subsections
     rows = assign_subsections(rows, template_rows)
     by_index = {r.index:r for r in template_rows}
@@ -112,7 +112,7 @@ def copy_auxiliary(output, rows, template_rows, reference):
             matched[(destination.index, 'thermoliner')].append(row)
             continue
         if len(existing) == 1:
-            specification = (row.unit, row.thickness, tuple(re.findall(r'\d+(?:[.,]\d+)?', row.name)))
+            specification = (row.unit, row.thickness, row.name if destination.kind == 'resource' or role == 'eps' else tuple(re.findall(r'\d+(?:[.,]\d+)?', row.name)))
             matched[(destination.index, specification)].append(row)
             continue
         context = ' / '.join(piece.strip() for piece in (row.source_context or row.section).split(' / ')
@@ -167,6 +167,14 @@ def copy_auxiliary(output, rows, template_rows, reference):
                     if child.src_index == original.index:
                         child.volume = None
                         child.justification = ''
+        if by_index[index].kind == 'resource' and members[0].name != by_index[index].name:
+            item.name_override = members[0].name
+        elif _material_role(members[0].name) == 'eps' and members[0].name != by_index[index].name:
+            item.name_override = by_index[index].name + '; Ресурс: ' + members[0].name
+        elif _material_role(members[0].name) == 'cord':
+            diameter = re.search(r'(?:[dдø⌀ф]|диаметр(?:ом|а)?)\s*=?\s*(\d+(?:[.,]\d+)?)\s*мм', members[0].name, re.I)
+            if diameter:
+                item.name_override = re.sub(r'\bd\s*мм\b', f'd{diameter.group(1)} мм', by_index[index].name, flags=re.I)
         converted = [_quantity_for(row, by_index[index]) for row in members]
         item.volume = sum(value for value, note in converted)
         if _material_role(members[0].name) == 'screed':
@@ -195,7 +203,7 @@ def copy_auxiliary(output, rows, template_rows, reference):
         if not work_name or re.search(r'ведомост|^секци', work_name, re.I):
             work_name = sample.name
         additions.append(OutputRow(index, label=str(number), name_override=work_name,
-                                   extra={3:'', 7:None, 8:None}))
+                                   justification=reference + '. Работа не является типовой', extra={3:'', 7:None, 8:None}))
         quantities = defaultdict(list)
         for row in members:
             quantities[(row.name,row.unit)].append(row)
@@ -209,9 +217,9 @@ def copy_auxiliary(output, rows, template_rows, reference):
                 existing[0].justification = reference
                 continue
             additions.append(OutputRow(index, label=f'{number}.{resource_number}', name_override=name,
-                                       volume=sum(r.volume for r in items), justification=reference,
+                                       volume=None if generated else sum(r.volume for r in items), justification=reference + '. Работа не является типовой',
                                        extra={3:unit,7:None,8:None}))
-        if any(item.volume is not None for item in additions):
+        if len(additions) > 1:
             from .source_blocks import place_block
             place_block(output, parents, additions, template_rows)
     # The work measures the installed layer; primer and other supporting layers are not added.

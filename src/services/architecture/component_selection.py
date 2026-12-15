@@ -146,6 +146,13 @@ IFC и документа сам выбери наиболее обоснова�
         row['architecture_operation'] = dict(scope, component=scope['name'], table=table['code'],
                                              quantity_basis=_quantity_basis(scope, work, len(components)))
         row['assumptions'] = list(dict.fromkeys(_assumptions(payload) + _assumptions(answer)))
+        if answer['decision'] == 'selected' and str(work.get('pressmark') or '').startswith('3.8-50-'):
+            from .rate_constraints import partition_facts
+            opening, area = partition_facts(scope, payload['element'])
+            if opening is None:
+                row['assumptions'].append('Наличие проёмов в перегородке не подтверждено; проверить выбранную расценку')
+            if area is None:
+                row['assumptions'].append('Площадь отдельной перегородки не подтверждена; проверить диапазон расценки')
         if answer['decision'] == 'selected' and scope.get('role') in ('paint', 'plaster'):
             from .table_matching import has
             if has(work.get('title') or '', 'высококачеств', 'улучшенн') and not has(str(payload['element'].get('material') or ''), 'высококачеств', 'улучшенн'):
@@ -260,9 +267,9 @@ def _quantity_basis(scope, work, component_count):
     from src.services.quantity_measure import work_unit
     unit = work_unit(work).lower().replace('²', '2').replace('³', '3')
     from .quantity_fields import is_piece_unit
-    if is_piece_unit(unit) and not scope.get('document_source') and scope.get('role') not in ('junction', 'adhesive'):
+    if is_piece_unit(unit) and not scope.get('document_source') and scope.get('role') not in ('junction', 'adhesive', 'reinforcement', 'skirting'):
         return 'count'
-    if scope.get('quantity_basis') == 'unknown' or scope.get('role') in ('junction', 'drainage', 'adhesive'):
+    if scope.get('quantity_basis') == 'unknown' or scope.get('role') in ('junction', 'drainage', 'adhesive', 'reinforcement', 'skirting'):
         return 'unknown'
     if 'м3' in unit or 'm3' in unit:
         if scope.get('thickness_field'):

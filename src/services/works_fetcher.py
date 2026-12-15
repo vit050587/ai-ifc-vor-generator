@@ -282,6 +282,22 @@ def fetch_resource_details(codes: List[str], period_id: int) -> Dict[str, Dict[s
     return details
 
 
+def fetch_related_resources(code: str, period_id: int) -> List[Dict[str, Any]]:
+    """Return every catalogue resource associated with a work rate."""
+    url = WORK_PROCESS_URL.rsplit('/work-process/list', 1)[0] + '/work-process/related-resources'
+    resources = []
+    for page in range(_MAX_PAGES):
+        result = _api_get(url, {'pressmark': code, 'period': int(period_id),
+                                'page_number': page, 'page_size': 100})
+        data, paging = result.get('data'), result.get('paging') or {}
+        if not isinstance(data, list) or not isinstance(paging.get('totalPages'), int):
+            raise RuntimeError('Неожиданный формат списка ресурсов расценки')
+        resources.extend(data)
+        if page + 1 >= paging['totalPages']:
+            return resources
+    raise RuntimeError('Превышено число страниц ресурсов расценки')
+
+
 def fetch_work_details(
     work_ids: List[int], period_id: int,
 ) -> Dict[int, Dict[str, Any]]:

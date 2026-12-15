@@ -143,5 +143,7 @@ def build_comparison_excel(comparison_dir, result):
         workbook.close()
         workbook = output
     target=Path(comparison_dir)/'result.xlsx';temporary=target.with_name('result.tmp.xlsx')
+    from .workbook_notes import move_notes
+    move_notes(workbook)
     workbook.save(temporary);os.replace(temporary,target)
     return str(target)

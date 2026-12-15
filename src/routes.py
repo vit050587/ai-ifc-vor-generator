@@ -427,6 +427,7 @@ def upload_ifc():
                 _get_manager().upload_pos(result["session_id"], pos_file, pos_file.filename)
             except ValueError as e:
                 logger.warning(f"Файл ПОС не принят: {e}")
+                _get_manager()._update(result["session_id"], pos_status="pos_error", pos_error=str(e), pos_progress_message=f"Файл ПОС не принят: {e}")
 
         # Дополнительный файл пояснительной записки ПЗ (режим ИИ): разбирается
         # тем же пайплайном, что и ПОС, константы сохраняются в
@@ -437,6 +438,7 @@ def upload_ifc():
                 _get_manager().upload_pz(result["session_id"], pz_file, pz_file.filename)
             except ValueError as e:
                 logger.warning(f"Файл ПЗ не принят: {e}")
+                _get_manager()._update(result["session_id"], pz_status="pz_error", pz_error=str(e), pz_progress_message=f"Файл ПЗ не принят: {e}")
 
         # Дополнительный файл ВОР (режим ИИ): ведомость объёмов работ,
         # разбирается в фоне (doc_pdf_parser.parse_vor), результат —
@@ -447,6 +449,7 @@ def upload_ifc():
                 _get_manager().upload_vor(result["session_id"], vor_file, vor_file.filename)
             except ValueError as e:
                 logger.warning(f"Файл ВОР не принят: {e}")
+                _get_manager()._update(result["session_id"], vor_status="vor_error", vor_error=str(e), vor_progress_message=f"Файл ВОР не принят: {e}")
 
         # Дополнительный файл ПД (режим ИИ): проектная документация,
         # разбирается в фоне (doc_pdf_parser.parse_pd) — только текстовая часть,
@@ -457,10 +460,10 @@ def upload_ifc():
                 _get_manager().upload_pd(result["session_id"], pd_file, pd_file.filename)
             except ValueError as e:
                 logger.warning(f"Файл ПД не принят: {e}")
+                _get_manager()._update(result["session_id"], pd_status="pd_error", pd_error=str(e), pd_progress_message=f"Файл ПД не принят: {e}")
 
         # В ответе клиенту отдаём публичный код режима (CS/AI)
-        if "processing_type" in result:
-            result["processing_type"] = to_public_type(result["processing_type"])
+        result["processing_type"] = to_public_type(result.get("processing_type", processing_type))
         return _ok(UploadResponse(**result))
     except ValueError as e:
         return _err(ErrorResponse(detail=str(e)), 400)
@@ -1884,9 +1887,19 @@ def preview_result(session_id: str, filename: str):
             df = pd.read_csv(path)
         elif path.endswith(".xlsx"):
             if filename in ("Сформированный_ВОР_типовой.xlsx", "ВОР_заказчика_типовой.xlsx"):
-                df = pd.read_excel(path, sheet_name="ВОР КР_ЖС", header=1)
+                with pd.ExcelFile(path) as workbook:
+                    sheet = "ВОР АР" if "ВОР АР" in workbook.sheet_names else "ВОР КР_ЖС"
+                    df = pd.read_excel(workbook, sheet_name=sheet, header=1)
             elif filename == "Смета_по_сформированному_перечню.xlsx":
-                df = pd.read_excel(path, sheet_name="Смета по перечню", header=15)
+                from openpyxl import load_workbook
+                workbook = load_workbook(path, read_only=True, data_only=True)
+                try:
+                    sheet = workbook["Смета по перечню"]
+                    header = next((i for i, row in enumerate(sheet.iter_rows(max_row=40, values_only=True))
+                                   if "Поправочные коэффициенты" in row), 15)
+                finally:
+                    workbook.close()
+                df = pd.read_excel(path, sheet_name="Смета по перечню", header=header)
             else:
                 df = pd.read_excel(path)
         elif path.endswith(".json"):
@@ -2161,6 +2174,35 @@ def download_all(session_id: str):
     )
 
 
+def _estimate_conditions(data, session_id):
+    from src.services.tsn_coeffs import LOCATION_ZONES
+    raw = data.get('projectConditions')
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError('Условия проекта должны быть объектом')
+    parameters = {key: raw.get(key, '') for key in ('location_zone', 'work_conditions', 'budget_funding', 'conditions_notice')}
+    if parameters['location_zone'] not in ('', *LOCATION_ZONES):
+        raise ValueError('Выберите корректное расположение объекта')
+    if any(parameters[key] not in ('', 'yes', 'no') for key in ('work_conditions', 'budget_funding', 'conditions_notice')):
+        raise ValueError('Выберите корректные условия проекта')
+    if parameters['work_conditions'] == 'yes' and parameters['conditions_notice'] == 'yes':
+        raise ValueError('Усложнённые условия подтверждены, но указано уведомление об их отсутствии')
+    from src.services.typical_vor_documents import detect
+    from pathlib import Path
+    session = _get_manager().get(session_id) or {}
+    folder = Path(_get_manager().output_folder) / session_id
+    documents = {kind: session.get(f'{kind}_file_path') for kind in ('pos', 'pz', 'pd')
+                 if session.get(f'{kind}_file_path') and Path(session[f'{kind}_file_path']).is_file()}
+    evidence = detect(folder / 'model.ifc', documents, folder).get('project_evidence', {})
+    confirmed = data.get('projectConditionsConfirmed', [])
+    if not isinstance(confirmed, list) or any(not isinstance(key, str) or key not in parameters for key in confirmed):
+        raise ValueError('Некорректное подтверждение условий проекта')
+    parameters['sources'] = {key: evidence[key] for key in ('work_conditions', 'budget_funding', 'conditions_notice')
+                             if key not in confirmed and parameters[key] and key in evidence and evidence[key].get('value') == parameters[key]}
+    return parameters
+
+
 @bp.route("/api/session/<session_id>/select_rows", methods=["POST"])
 def select_rows(session_id: str):
     """
@@ -2330,6 +2372,7 @@ def select_rows(session_id: str):
     logger.info(f"select_rows: session={session_id}, строк={len(row_indices)}, тип={processing_type}")
 
     try:
+        project_conditions = _estimate_conditions(data, session_id)
         result = _get_manager().select_rows(
             session_id,
             row_indices,
@@ -2341,7 +2384,8 @@ def select_rows(session_id: str):
             processing_type,
             global_constants,
             floor_height,
-            row_material_codes
+            row_material_codes,
+            project_conditions
         )
         # В ответе клиенту отдаём публичный код режима (CS/AI)
         if "processing_type" in result:
@@ -2489,6 +2533,7 @@ def new_run(session_id: str):
     logger.info(f"new_run: session={session_id}, строк={len(row_indices)}, тип={processing_type}")
 
     try:
+        project_conditions = _estimate_conditions(data, session_id)
         result = _get_manager().new_run(
             session_id,
             row_indices,
@@ -2499,7 +2544,8 @@ def new_run(session_id: str):
             processing_type,
             global_constants,
             floor_height,
-            row_material_codes
+            row_material_codes,
+            project_conditions
         )
         # В ответе клиенту отдаём публичный код режима (CS/AI)
         if "processing_type" in result:
@@ -3057,7 +3103,9 @@ _PD_PROGRESS = {}   # ход полного разбора ПОС/ПЗ для и
 @bp.route("/api/session/<session_id>/docs_progress", methods=["GET"])
 def docs_progress(session_id: str):
     """Какие документы сейчас читает ИИ в фоне (ВОР, ПД, ПОС, ПЗ) — для интерфейса."""
-    s = _get_manager().get(session_id) or {}
+    s = _get_manager().get(session_id)
+    if not s:
+        return _err(ErrorResponse(detail="Сессия не найдена"), 404)
     labels = {"vor": "ВОР", "pd": "ПД", "pos": "ПОС", "pz": "ПЗ"}
     running = []
     for k, label in labels.items():
@@ -3136,11 +3184,15 @@ def export_session_estimate(session_id):
             documents = {kind: session.get(f'{kind}_file_path') for kind in ('pos', 'pz', 'pd')
                          if session.get(f'{kind}_file_path') and Path(session[f'{kind}_file_path']).is_file()}
             evidence = detect(folder / 'model.ifc', documents, folder).get('project_evidence', {})
+            confirmed = request.args.getlist('confirmed')
+            if any(key not in parameters for key in confirmed):
+                raise ValueError('Некорректное подтверждение условий проекта')
             parameters['sources'] = {key: evidence[key] for key in ('work_conditions', 'budget_funding', 'conditions_notice')
-                                     if parameters[key] and key in evidence and evidence[key].get('value') == parameters[key]}
+                                     if key not in confirmed and parameters[key] and key in evidence and evidence[key].get('value') == parameters[key]}
             (Path(run_dir) / 'Параметры_проекта_ВОР.json').write_text(json.dumps(parameters, ensure_ascii=False), encoding='utf-8')
         result = estimate_export.build_periods(run_dir, period_index, addition=int(addition_text) if addition_text else None,
             project_name=session.get("ifc_file_name") or session.get("original_filename") or "",
+            project_address=session.get("project_address") or "",
             document_paths={kind: session.get(f'{kind}_file_path') for kind in ('pos', 'pz', 'pd')})
         result_file = result["file"]
         _get_manager().register_file(session_id, result_file)
@@ -3180,6 +3232,36 @@ def upload_customer_estimate(session_id):
         return jsonify({'detail':'Не удалось прочитать смету заказчика'}), 400
 
 
+@bp.route('/api/session/<session_id>/estimate/vor', methods=['GET'])
+def estimate_project_vor(session_id):
+    from pathlib import Path
+    manager = _get_manager()
+    try:
+        session = manager.get(session_id)
+    except KeyError:
+        session = None
+    if not session or session.get('owner') != current_user.get_id():
+        return jsonify(detail='Сессия не найдена'), 404
+    base = Path(manager.output_folder) / session_id
+    path = next((base / name for name in ('vor.xlsx', 'vor.pdf') if (base / name).is_file()), None)
+    if path is None:
+        return jsonify(detail='ВОР проекта не найден'), 404
+    sheet, row = request.args.get('sheet'), request.args.get('row', type=int)
+    if sheet is None and row is None:
+        return send_file(path, as_attachment=path.suffix == '.xlsx', download_name=path.name)
+    if path.suffix != '.xlsx' or not sheet or row is None or row < 1:
+        return jsonify(detail='Некорректная ссылка на строку ВОР'), 400
+    from openpyxl import load_workbook
+    book = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if sheet not in book.sheetnames or row > book[sheet].max_row:
+            return jsonify(detail='Строка ВОР не найдена'), 404
+        values = next(book[sheet].iter_rows(min_row=row, max_row=row, values_only=True))
+        return jsonify(sheet=sheet, row=row, values=[str(v) if v is not None else '' for v in values])
+    finally:
+        book.close()
+
+
 @bp.route("/api/session/<session_id>/estimate/compare", methods=["GET", "PATCH"])
 def compare_session_estimate(session_id):
     """Compare a customer estimate separately from the customer's VOR."""
@@ -3209,7 +3291,7 @@ def compare_session_estimate(session_id):
             if not isinstance(payload, dict):
                 raise ValueError('Некорректное решение экспертизы')
             row_id, decision, comment = payload.get('rowId'), payload.get('decision'), payload.get('comment', '')
-            if not isinstance(row_id, str) or not row_id or len(row_id) > 4000 or decision not in ('Не рассмотрено', 'Согласовано', 'Требует уточнения', 'Отклонено') or not isinstance(comment, str) or len(comment) > 10000:
+            if not isinstance(row_id, str) or not row_id or len(row_id) > 4000 or decision not in ('Не рассмотрено', 'Пройдено', 'Требует корректировки', 'Согласовано', 'Требует уточнения', 'Отклонено') or not isinstance(comment, str) or len(comment) > 10000:
                 raise ValueError('Некорректное решение экспертизы')
             from src.services.vor_generation.formation_cache import session_lock
             with session_lock(run_dir):
@@ -3248,7 +3330,8 @@ def typical_vor(session_id: str):
         else:
             return _pd_jsonify({"status":"none", "detail":"Сначала загрузите и обработайте IFC-модель для формирования типовых ВОР."})
     saved_only = request.args.get("saved") == "1"
-    if not saved_only and not os.path.isfile(_tpl.DEFAULT_TEMPLATE_PATH):
+    session = _get_manager().get(session_id) or {}
+    if not saved_only and session.get('processing_type') != 'ARCH' and not os.path.isfile(_tpl.DEFAULT_TEMPLATE_PATH):
         return _pd_jsonify({"status": "none", "detail": "Не найден шаблон «Типовой ВОР по КР.xlsx» в папке data."})
     try:
         if saved_only:
@@ -4068,6 +4151,7 @@ def calculate_typical_vor_estimate(job_id):
                 raise ValueError('Исходная ВОР не найдена')
             result = build(source, folder/'result', period_index=int(raw_index) if raw_index else None,
                            building_height_m=height, location_zone=location_zone, project_conditions=project_conditions,
+                           addition=int(raw_addition) if raw_addition else None,
                            progress=lambda value, message: manager._update(job_id, progress=min(75, int(value * 75 / 95)), progress_message=message))
             from src.services import estimate_export, estimate_comparison
             import json

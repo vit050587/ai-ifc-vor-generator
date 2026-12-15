@@ -1,7 +1,7 @@
 (() => {
   let reportLocks=0, previousOverflow;
-  const esc=value=>String(value??'').replace(/[&<>"']/g, char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-  const reportUrl=new URL('report.html',document.currentScript.src);
+  const esc=value=>String(value??'').replace(/ВОР (?:заказчика|застройщика)/gi, 'ВОР проекта').replace(/заказчика|застройщика/gi, 'проекта').replace(/заказчик|застройщик/gi, 'проект').replace(/[&<>"']/g, char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+  const reportUrl=new URL('report.html?v=7',document.currentScript.src);
   window.openFinalReport=async (sid, API_BASE)=>{
     if(!sid)return;
     const button=document.getElementById('finalReportBtn');
@@ -16,7 +16,7 @@
     }catch(error){message.textContent=error.message;}
     finally{if(button)button.disabled=false;}
   };
-  const estimateReportUrl=new URL('estimate_report.html',document.currentScript.src);
+  const estimateReportUrl=new URL('estimate_report.html?v=14',document.currentScript.src);
   window.openEstimateReport=async (sid, API_BASE)=>{
     if(!sid)return;
     try{
@@ -46,6 +46,11 @@
     if(g===c)return 'matched';
     return c!==0&&difference/Math.abs(c)*100<=tolerances[family]+1e-10?'tolerance':'different';
   }
+  function volumeNote(row, side){
+    const source=row[side+'VolumeSource']||(side==='generated'?row.modelReason:row.customerReason);
+    const calculation=row[side+'Calculation'];
+    return [source,calculation?'Расчёт: '+calculation:'',side==='generated'&&row.inlineResource?volumeNote(row.inlineResource,side):''].filter(Boolean).join('\n');
+  }
   function typicalRowState(row, tolerances){
     const state=typicalQuantityState(row,tolerances);
     if(['matched','tolerance'].includes(state)&&(['mismatch','missing_data'].includes(row.parameterComparison?.status)||row.status==='group_composition_difference'||row.sectionResourceDifference))return 'different';
@@ -53,18 +58,26 @@
   }
   function typicalDeviationReason(row,tolerances){
     const state=typicalQuantityState(row,tolerances),reasons=[];
+    if((row.generatedVolumeSource||row.customerVolumeSource||'').includes('Работа не является типовой'))return 'Работа не является типовой';
     if(state==='unassigned')return 'Секция не определена; объёмы не сравниваются';
     if(row.sectionPartial)reasons.push('Часть элементов группы не распределена по секциям; объём экспертизы неполный');
+    if(row.sectionCounterpartUnassigned)reasons.push('На другой стороне есть объёмы без указания секции');
     if(state==='empty')reasons.push('Нет данных об объёмах');
-    else if(state==='customer')reasons.push('Нет объёма экспертизы');
-    else if(state==='expert')reasons.push('Нет объёма заказчика');
+    else if(state==='customer')reasons.push('Не найдено в IFC модели');
+    else if(state==='expert')reasons.push('Не найдено в ВОР застройщика, есть в IFC модели');
     else if(state==='different')reasons.push('Объём за пределами допуска');
+    const resource=row.inlineResource||row;
+    if((resource.work||resource.generatedWork||'').toLowerCase().includes('марка в ifc не указана')){
+      const source=resource.generatedVolumeSource||resource.modelReason||'';
+      const marker=['Возможная марка бетона по проектным документам','Марка бетона для этой конструкции не найдена','Марка бетона не установлена'].find(phrase=>source.includes(phrase));
+      reasons.push(marker?source.slice(source.indexOf(marker)):'Проверка марки бетона по ПОС, ПД и ПЗ не подтверждена; сформируйте ВОР повторно');
+    }
     if(row.status==='group_composition_difference')reasons.push('Различается состав группы');
     if(row.sectionResourceDifference)reasons.push('Различается состав или параметры ресурсов');
     const parameters=row.parameterComparison||{};
     if(['mismatch','missing_data'].includes(parameters.status)){
-      const details=(parameters.differences||[]).map(item=>`${item.label}: у заказчика — ${item.customer||'не указано'}, у экспертизы — ${item.generated||'не указано'}`);
-      details.push(...(parameters.missingCustomer||[]).map(label=>`${label}: у заказчика — не указано`));
+      const details=(parameters.differences||[]).map(item=>`${item.label}: в проекте — ${item.customer||'не указано'}, у экспертизы — ${item.generated||'не указано'}`);
+      details.push(...(parameters.missingCustomer||[]).map(label=>`${label}: в проекте — не указано`));
       details.push(...(parameters.missingGenerated||[]).map(label=>`${label}: у экспертизы — не указано`));
       reasons.push(details.length?'Сметные параметры: '+details.join('; '):'Сметные параметры не совпадают или не заполнены');
     }
@@ -94,10 +107,13 @@
   }
 
   function mountReport(data,sid,API_BASE){
+    const hasVolume=row=>[row.generatedQuantity,row.customerQuantity].some(value=>value!=null&&value!==0);
+    const reportRows=rows=>{const parents=new Set(rows.filter(hasVolume).map(row=>row.parentReviewId).filter(Boolean));return rows.filter(row=>hasVolume(row)||((parents.has(row.reviewId)||hasVolume(row.inlineResource||{}))&&row.generatedQuantity==null&&row.customerQuantity==null));};
+    data={...data,comparisonRows:reportRows(data.comparisonRows||[]),sectionRows:reportRows(data.sectionRows||[])};
     let rows=data.comparisonRows||[];const reviews=data.expertReviews||{};
     const reasons=data.reviewReasons||{},decisions=data.reviewDecisions||{};
     const tolerances={...(data.summary?.tolerances||{concrete:3,formwork:3,rebar:3,pieces:0,other:3})};
-    const labels={matched:'Совпало',tolerance:'В допуске',different:'Отклонение',expert:'Только у экспертизы',customer:'Только у заказчика',empty:'Нет данных',unassigned:'Без разбивки'};
+    const labels={matched:'Совпало',tolerance:'В допуске',different:'Отклонение',expert:'Только у экспертизы',customer:'Только в ВОР проекта',empty:'Нет данных',unassigned:'Без разбивки'};
     const classes={matched:'s-m',tolerance:'s-t',different:'s-b',expert:'s-o',customer:'s-o',empty:'s-u',unassigned:'s-u'};
     const colors={matched:'ok',tolerance:'tol',different:'bad',expert:'only',customer:'only',empty:'unit',unassigned:'unit'};
     const number=v=>v==null?'—':Number(v).toLocaleString('ru-RU',{maximumFractionDigits:5});
@@ -126,11 +142,11 @@
     document.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();if(selected!==null)closeCard();else close();}});
     byId('tol').innerHTML=[['concrete','Бетон'],['formwork','Опалубка'],['rebar','Арматура'],['pieces','Штучные'],['other','Прочее']].map(([key,label])=>`<label>${label}<input type="number" data-t="${key}" min="0" max="100" step="0.1" value="${tolerances[key]}" aria-label="Допуск: ${label}, %"> %</label>`).join('');
     byId('tol').oninput=event=>{const input=event.target;if(input.dataset.t&&input.value!==''&&input.checkValidity()){tolerances[input.dataset.t]=Number(input.value);render();}};
-    byId('q').oninput=byId('onlyBad').onchange=byId('hideEmpty').onchange=()=>render();
+    byId('q').oninput=byId('onlyBad').onchange=()=>render();
     kpis.onclick=event=>{
       const button=event.target.closest('[data-status]');if(!button)return;
       const status=button.dataset.status;selectedStatus=selectedStatus===status?'':status;
-      if(['matched','tolerance'].includes(selectedStatus))byId('onlyBad').checked=false;
+      if(['matched','tolerance','empty','unassigned'].includes(selectedStatus))byId('onlyBad').checked=false;
       render();kpis.querySelector(`[data-status="${status}"]`).focus();
     };
     const syncSlider=()=>{const width=scrollArea.scrollWidth-scrollArea.clientWidth;slider.disabled=width<=0;slider.value=width>0?scrollArea.scrollLeft/width*100:0;};
@@ -140,15 +156,21 @@
     addEventListener('resize',()=>{mark();syncSlider();});
     function render(){
       const counts=Object.fromEntries(Object.keys(labels).map(key=>[key,0]));rows.forEach(row=>counts[typicalRowState(row,tolerances)]++);
-      kpis.innerHTML=`<button type="button" class="kpi total ${selectedStatus===''?'on':''}" data-status="" aria-pressed="${selectedStatus===''}" style="border-left-color:var(--navy)"><b>${rows.length}</b><span>Всего позиций<br>с данными: ${rows.length-counts.empty}</span></button>`+Object.entries(labels).map(([key,label])=>`<button type="button" class="kpi ${selectedStatus===key?'on':''}" data-status="${key}" aria-pressed="${selectedStatus===key}" style="border-left-color:var(--${colors[key]})"><b>${counts[key]}</b><span>${label}</span></button>`).join('');
-      const query=byId('q').value.toLocaleLowerCase('ru'),onlyBad=byId('onlyBad').checked,hideEmpty=byId('hideEmpty').checked;
+      kpis.innerHTML=`<button type="button" class="kpi total ${selectedStatus===''?'on':''}" data-status="" aria-pressed="${selectedStatus===''}" style="border-left-color:var(--navy)"><b>${rows.length}</b><span>Всего позиций · с данными: ${rows.length-counts.empty}</span></button>`+Object.entries(labels).map(([key,label])=>`<button type="button" class="kpi ${selectedStatus===key?'on':''}" data-status="${key}" aria-pressed="${selectedStatus===key}" style="border-left-color:var(--${colors[key]})"><b>${counts[key]}</b><span>${label}</span></button>`).join('');
+      const query=byId('q').value.toLocaleLowerCase('ru'),onlyBad=byId('onlyBad').checked;
       let html='',scope=['','','',''];visibleRowIds=[];
       const visible=new Set(rows.filter(row=>{
         const state=typicalRowState(row,tolerances);
-        return (!sectionFilter.value||mode.value!=='sections'||(sectionFilter.value==='__unassigned__'?row.sectionUnassigned:!row.sectionUnassigned&&row.sections===sectionFilter.value))&&(!selectedStatus||state===selectedStatus)&&!(hideEmpty&&state==='empty'||onlyBad&&['empty','matched','tolerance','unassigned'].includes(state))&&
+        return (!sectionFilter.value||mode.value!=='sections'||(sectionFilter.value==='__unassigned__'?row.sectionUnassigned:!row.sectionUnassigned&&row.sections===sectionFilter.value))&&(!selectedStatus||state===selectedStatus)&&!(onlyBad&&['empty','matched','tolerance','unassigned'].includes(state))&&
           (!query||['work','generatedWork','customerWork','elementGroup','displayGroup','section','subsection','part','code'].map(k=>row[k]||'').join(' ').toLocaleLowerCase('ru').includes(query));
       }).map(row=>row.reviewId));
-      rows.forEach(row=>{if(visible.has(row.reviewId)&&row.parentReviewId)visible.add(row.parentReviewId);});
+      if(['different','expert','customer'].includes(selectedStatus)||onlyBad){
+        const families=new Set(rows.filter(row=>visible.has(row.reviewId)).map(row=>row.parentReviewId||row.reviewId));
+        rows.forEach(row=>{
+          const inSection=!sectionFilter.value||mode.value!=='sections'||(sectionFilter.value==='__unassigned__'?row.sectionUnassigned:!row.sectionUnassigned&&row.sections===sectionFilter.value);
+          if(inSection&&families.has(row.parentReviewId||row.reviewId))visible.add(row.reviewId);
+        });
+      }
       rows.forEach((row,index)=>{
         if(!visible.has(row.reviewId))return;
         const state=typicalRowState(row,tolerances),review=typicalReview(row,reviews,tolerances);
@@ -159,7 +181,7 @@
         scope=hierarchy;
         const g=row.generatedQuantity,c=row.customerQuantity,delta=g==null||c==null||row.sectionUnassigned?null:g-c,percent=delta==null||c===0?null:delta/Math.abs(c)*100;
         const quantityState=typicalQuantityState(row,tolerances),volumeClass=['matched','tolerance'].includes(quantityState)?'pos':quantityState==='different'?'neg':'',cl=value=>`<div class="cl">${esc(value||'—')}</div>`;
-        html+=`<tr class="r ${selected===index?'sel':''}" data-i="${index}" tabindex="0" aria-label="${esc(row.work||row.generatedWork||row.customerWork||'Работа')}"><td class="c">${cl(row.sections||'Все секции')}</td><td class="c">${esc(row.displayCode||row.code||'')}</td><td>${cl(row.work||row.generatedWork||row.customerWork)}</td><td class="c">${esc(c==null?'—':row.unit)}</td><td class="c">${esc(g==null?'—':row.unit)}</td><td class="c ${volumeClass}">${number(c)}</td><td class="c ${volumeClass}">${number(g)}</td><td class="c ${volumeClass}">${delta>0?'+':''}${number(delta)}</td><td class="c ${volumeClass}">${percent>0?'+':''}${number(percent)}${percent==null?'':'%'}</td><td class="c"><span class="pill ${classes[state]}">${labels[state]}</span></td><td class="t">${cl(typicalDeviationReason(row,tolerances))}</td><td class="t">${cl(decisions[review.decision]||'Не рассмотрено')}</td><td class="t">${cl(row.customerVolumeSource||row.customerReason)}</td><td class="t">${cl(row.generatedVolumeSource||row.modelReason)}</td></tr>`;
+        html+=`<tr class="r ${selected===index?'sel':''}" data-i="${index}" tabindex="0" aria-label="${esc(row.work||row.generatedWork||row.customerWork||'Работа')}"><td class="c">${cl(row.sections||'Все секции')}</td><td class="c">${esc(row.displayCode??row.code??'')}</td><td>${cl(row.work||row.generatedWork||row.customerWork)}</td><td class="c">${esc(c==null?'—':row.unit)}</td><td class="c">${esc(g==null?'—':row.unit)}</td><td class="c ${volumeClass}">${number(c)}</td><td class="c ${volumeClass}">${number(g)}</td><td class="c ${volumeClass}">${delta>0?'+':''}${number(delta)}</td><td class="c ${volumeClass}">${percent>0?'+':''}${number(percent)}${percent==null?'':'%'}</td><td class="c"><span class="pill ${classes[state]}">${state==='matched'&&/арматур|стержн|каркас/i.test(row.work||row.generatedWork||'')&&!/выпуск/i.test(row.work||row.generatedWork||'')&&/вор (заказчика|застройщика|проекта)/i.test(row.generatedVolumeSource||row.modelReason||'')?'Совпало, принято из ВОР проекта':labels[state]}</span></td><td class="t">${cl(typicalDeviationReason(row,tolerances))}</td><td class="t">${cl(decisions[review.decision]||'Не рассмотрено')}</td><td class="t">${cl(volumeNote(row,'customer'))}</td><td class="t">${cl(volumeNote(row,'generated'))}</td></tr>`;
       });
       tbody.innerHTML=html||'<tr><td colspan="14">По выбранным условиям позиции не найдены</td></tr>';
       mark();syncSlider();
@@ -170,8 +192,9 @@
       const block=(label,text)=>`<h4>${label}</h4><div class="txt">${esc(text||'—')}</div>`;
       card.innerHTML=`<h3>${esc(row.work||row.generatedWork||row.customerWork)}</h3><div class="hint">${esc(row.displayGroup??row.elementGroup)} · № ${esc(row.displayCode||row.code)} · <span class="pill ${classes[state]}">${labels[state]}</span></div>`+
         (row.displayGroup!==undefined&&row.displayGroup!==row.elementGroup?block('Группа в исходных данных',row.elementGroup):'')+
+        (row.inlineResource?block('Ресурс — обоснование проекта',volumeNote(row.inlineResource,'customer'))+block('Ресурс — обоснование экспертизы',volumeNote(row.inlineResource,'generated')):'')+
         block('Причина отклонения',typicalDeviationReason(row,tolerances))+
-        block('Обоснование — заказчик',row.customerVolumeSource||row.customerReason)+block('Расчёт — заказчик',row.customerCalculation)+
+        block('Обоснование — проект',row.customerVolumeSource||row.customerReason)+block('Расчёт — проект',row.customerCalculation)+
         block('Обоснование — экспертиза',row.generatedVolumeSource||row.modelReason)+block('Расчёт — экспертиза',row.generatedCalculation)+
         `<form><h4><label for="cs">Комментарий эксперта к строке</label></h4><textarea id="cs" name="comment" maxlength="10000" rows="5">${esc(review.comment??(review.reason==='none'?'':reasons[review.reason]||''))}</textarea><h4><label for="ds">Решение экспертизы</label></h4><select id="ds" name="decision" required>${options(decisions,review.decision)}</select><button id="saveReview" type="submit">Сохранить решение</button><p id="reviewMessage" role="status"></p></form>`;
       card.querySelector('form').onsubmit=async event=>{

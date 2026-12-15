@@ -193,7 +193,7 @@ def partition_groups(groups, payloads):
             conditions = {k: v for k, v in row.items()
                           if any(signal in re.sub(r'[^a-zа-яё]', '', k.lower())
                                  for signal in ('высотапомещ', 'roomheight', 'огнестойк', 'firerating',
-                                                'криволин', 'радиус', 'curvature', 'radius', 'способ',
+                                                'криволин', 'радиус', 'curvature', 'radius', 'способ', 'площадьперегородки',
                                                 'наружн', 'isexternal'))}
             context = {k: element.get(k) for k in (
                 'ifc_class', 'predefined_type', 'material', 'construction_method',
@@ -244,6 +244,9 @@ def apply_quantity(work, payload, quantity, count):
     q = dict(quantity or (payload.get('works') or [{}])[0].get('quantity') or {})
     q['count'] = count if count is not None else 1
     basis = op['quantity_basis']
+    unit = str(work.get('unit_of_measure') or '').lower().replace('²', '2').replace(' ', '')
+    if work.get('source_only') and op.get('role') == 'adhesive' and unit in ('м2', 'm2'):
+        basis = op['quantity_basis'] = 'area'
     original = ((payload.get('works') or [{}])[0].get('quantity') or {}).get('_sources') or {}
     original = dict(original, **(q.get('_sources') or {}))
     sources = {k: 'Сумма по элементам IFC: ' + (original.get(k) or k) for k in q}

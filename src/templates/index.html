@@ -951,7 +951,7 @@
                     </div>
                 </div>
                 <div class="typical-estimate-height">
-                    <label for="mainCustomerEstimate">Смета заказчика (для определения периода и сравнения)</label>
+                    <label for="mainCustomerEstimate">Смета застройщика (для определения периода и сравнения)</label>
                     <input id="mainCustomerEstimate" type="file" accept=".pdf,.xlsx">
                 </div>
                 <div class="progress-wrap" id="uploadProgressWrap" style="display:none;">
@@ -1182,7 +1182,7 @@
                         <button class="btn btn-sm btn-danger" type="button" id="typicalEstimateClear" aria-label="Удалить выбранный файл">✕</button>
                     </div>
                     <div class="typical-estimate-height">
-                        <label for="typicalCustomerEstimate">Смета заказчика</label>
+                        <label for="typicalCustomerEstimate">Смета застройщика</label>
                         <input id="typicalCustomerEstimate" type="file" accept=".pdf,.xlsx">
                         <span id="typicalCustomerSavedName"></span>
                     </div>
@@ -3081,6 +3081,7 @@ function handleFileSelect(file) {
 }
 
 function resetUpload() {
+    document.dispatchEvent(new Event('upload-stages-cancel'));
     mainTsnEdited = false;
     mainTsnPeriod.disabled = mainTsnAddition.disabled = mainTsnCurrent.disabled = false;
     mainTsnCurrent.checked = false;
@@ -3098,23 +3099,25 @@ function resetUpload() {
 
 let mainTsnDetection = 0;
 let mainTsnConflict = false;
-let mainTsnPending = Promise.resolve();
+let mainTsnPending = Promise.resolve(), mainTsnCheckError = '';
+let initialDocumentUploads = Promise.resolve([]);
 let mainTsnEdited = false;
 const mainTsnPeriod = document.getElementById('mainTsnPeriod');
 const mainTsnCurrent = document.getElementById('mainTsnCurrent');
 const mainCustomerEstimate = document.getElementById('mainCustomerEstimate');
 const mainTsnAddition = document.getElementById('mainTsnAddition');
 mainCustomerEstimate.addEventListener('change', () => { mainTsnEdited = false; mainTsnPending = detectMainTsnPeriod(); });
-mainTsnPeriod.addEventListener('input', () => { mainTsnEdited = true; });
-mainTsnAddition.addEventListener('input', () => { mainTsnEdited = true; });
+mainTsnPeriod.addEventListener('input', () => { mainTsnEdited = true; mainTsnCheckError = ''; });
+mainTsnAddition.addEventListener('input', () => { mainTsnEdited = true; mainTsnCheckError = ''; });
 mainTsnCurrent.addEventListener('change', () => {
-    mainTsnEdited = true;
+    mainTsnEdited = true; mainTsnCheckError = '';
     mainTsnPeriod.disabled = mainTsnCurrent.checked;
     mainTsnAddition.disabled = mainTsnCurrent.checked;
 });
 async function detectMainTsnPeriod() {
     const generation = ++mainTsnDetection;
     if (mainTsnEdited) return;
+    mainTsnCheckError = '';
     const files = [selectedFile, ...(isAIorArchMode(currentProcessingType) ? [posSelectedFile, pzSelectedFile, vorSelectedFile, pdSelectedFile] : [])]
         .filter(file => file && file.name.toLowerCase().endsWith('.pdf'));
     const info = document.getElementById('mainTsnPeriodInfo');
@@ -3138,17 +3141,27 @@ async function detectMainTsnPeriod() {
             result.index ? `Найден индекс ${result.index}` + (result.addition ? `, дополнение ${result.addition}.` : '; дополнение определяется по периоду в сборнике.') :
             'Индекс не найден; укажите его вручную или используйте текущий период.';
     } catch (error) {
-        if (generation === mainTsnDetection && !mainTsnEdited) info.textContent = 'Не удалось определить период; укажите его вручную.';
+        if (generation === mainTsnDetection && !mainTsnEdited) { mainTsnCheckError = 'Не удалось определить период; укажите его вручную.'; info.textContent = mainTsnCheckError; }
     }
 }
 
 async function uploadFile() {
     if (!selectedFile) return;
-    await mainTsnPending;
+    if (currentStatusInterval) { clearInterval(currentStatusInterval); currentStatusInterval = null; }
+    const uploadGeneration = ++pollingGeneration;
     const btn = document.getElementById('uploadBtn');
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> Загрузка...';
     document.getElementById('uploadProgressWrap').style.display = 'block';
+    document.getElementById('uploadProgressBar').style.width = '0%';
+    document.getElementById('uploadProgressText').textContent = 'Проверка документов и периода';
+    window._upProg = null;
+    document.dispatchEvent(new Event('upload-stages-new'));
+    await mainTsnPending;
+    if (uploadGeneration !== pollingGeneration) return;
+    window._uploadDocumentCheckError = mainTsnCheckError;
+    document.getElementById('uploadProgressText').textContent = 'Загрузка файлов на сервер';
+    document.dispatchEvent(new Event('upload-stages-upload'));
     const formData = new FormData();
     formData.append('file', selectedFile);
     formData.append('processingType', currentProcessingType);
@@ -3165,24 +3178,16 @@ async function uploadFile() {
                 btn.disabled = false;
                 btn.innerHTML = 'Загрузить и обработать';
                 document.getElementById('uploadProgressWrap').style.display = 'none';
+                document.dispatchEvent(new Event('upload-stages-cancel'));
                 return;
             }
             formData.append('legend', JSON.stringify(legendData));
         }
     }
 
-    if (isAIorArchMode(currentProcessingType) && posSelectedFile) {
-        formData.append('posFile', posSelectedFile);
-    }
-    if (isAIorArchMode(currentProcessingType) && pzSelectedFile) {
-        formData.append('pzFile', pzSelectedFile);
-    }
-    if (isAIorArchMode(currentProcessingType) && vorSelectedFile) {
-        formData.append('vorFile', vorSelectedFile);
-    }
-    if (isAIorArchMode(currentProcessingType) && pdSelectedFile) {
-        formData.append('pdFile', pdSelectedFile);
-    }
+    const documents = isAIorArchMode(currentProcessingType)
+        ? [['pos', 'ПОС', posSelectedFile], ['pz', 'ПЗ', pzSelectedFile], ['vor', 'ВОР', vorSelectedFile], ['pd', 'ПД', pdSelectedFile]].filter(item => item[2])
+        : [];
     try {
         const response = await fetch(`${API_BASE}/upload_ifc`, { method: 'POST', body: formData });
         if (!response.ok) {
@@ -3193,12 +3198,34 @@ async function uploadFile() {
         }
         const data = await response.json();
         currentSessionId = data.sessionId;
+        const uploadSessionId = currentSessionId;
+        window._initialDocumentUploads = documents.map(([kind, label]) => ({doc: label, state: 'uploading', kind}));
+        document.dispatchEvent(new Event('docs-progress-refresh'));
         mainTsnEdited = true;
+        startStatusPolling(currentSessionId);
+        initialDocumentUploads = (async () => {
+          const states = window._initialDocumentUploads;
+          for (const [index, state] of states.entries()) {
+            try {
+                const body = new FormData(); body.append('file', documents[index][2]);
+                const uploaded = await fetch(`${API_BASE}/session/${uploadSessionId}/upload_${state.kind}`, {method:'POST', body});
+                if (!uploaded.ok) {
+                    const error = await uploaded.json().catch(() => ({}));
+                    throw new Error(error.detail || 'Не удалось загрузить документ');
+                }
+                state.state = 'accepted';
+            } catch (error) {
+                state.state = 'error'; state.message = error.message;
+            }
+            if (currentSessionId === uploadSessionId) document.dispatchEvent(new Event('docs-progress-refresh'));
+          }
+          return states;
+        })();
         if (mainCustomerEstimate.files[0]) {
             try {
                 const estimate = new FormData(); estimate.append('estimate', mainCustomerEstimate.files[0]);
                 const saved = await fetch(`${API_BASE}/session/${currentSessionId}/customer-estimate`, {method:'POST', body:estimate});
-                if (!saved.ok) throw new Error('Не удалось сохранить смету заказчика');
+                if (!saved.ok) throw new Error('Не удалось сохранить смету застройщика');
             } catch (error) { showToast(error.message, 'warning'); }
         }
         showProjectHeading(currentSessionId, 'projectHeading');
@@ -3208,7 +3235,6 @@ async function uploadFile() {
         positionLinksLoadedFor = null;
         if (_positionLinksPollTimer) { clearTimeout(_positionLinksPollTimer); _positionLinksPollTimer = null; }
         if (_posConstantsPollTimer) { clearTimeout(_posConstantsPollTimer); _posConstantsPollTimer = null; }
-        startStatusPolling(currentSessionId);
         showToast('Файл загружен, начата обработка', 'success');
         resetPosUpload();
         resetPzUpload();
@@ -3220,6 +3246,7 @@ async function uploadFile() {
         btn.disabled = false;
         btn.innerHTML = 'Загрузить и обработать';
         document.getElementById('uploadProgressWrap').style.display = 'none';
+        document.dispatchEvent(new Event('upload-stages-cancel'));
     }
 }
 
@@ -3233,7 +3260,7 @@ function startStatusPolling(sessionId) {
             const response = await fetch(`${API_BASE}/session/${sessionId}/status`);
             if (gen !== pollingGeneration) return;
             if (!response.ok) {
-                if (response.status === 404) { clearInterval(currentStatusInterval); currentStatusInterval = null; showToast('Сессия не найдена', 'error'); return; }
+                if (response.status === 404) { clearInterval(currentStatusInterval); currentStatusInterval = null; document.dispatchEvent(new Event('upload-stages-cancel')); showToast('Сессия не найдена', 'error'); return; }
                 throw new Error('Ошибка получения статуса');
             }
             const data = await response.json();
@@ -3242,12 +3269,13 @@ function startStatusPolling(sessionId) {
             const progressText = document.getElementById('uploadProgressText');
             progressBar.style.width = data.progress + '%';
             const isProcessing = data.status === 'processing' || data.status === 'ifc_processing' || data.status === 'pdf_processing';
+            if (isProcessing) document.dispatchEvent(new Event('upload-stages-start'));
             const dotHtml = isProcessing && data.progress < 100 ? '<span class="progress-dot"></span>' : '';
             progressText.innerHTML = dotHtml + (data.progressMessage || `Обработка: ${data.progress}%`);
             // statusHandled защищает от повторного вызова onIfcProcessed при наложенных тиках
-            if (data.status === 'selecting_rows') { clearInterval(currentStatusInterval); currentStatusInterval = null; if (!statusHandled) { statusHandled = true; onIfcProcessed(sessionId); } }
-            else if (data.status === 'error') { clearInterval(currentStatusInterval); currentStatusInterval = null; if (!statusHandled) { statusHandled = true; showToast('Ошибка: ' + (data.error || 'Неизвестная ошибка'), 'error'); document.getElementById('uploadBtn').disabled = false; document.getElementById('uploadBtn').innerHTML = 'Загрузить и обработать'; } }
-            else if (data.status === 'completed') { clearInterval(currentStatusInterval); currentStatusInterval = null; if (!statusHandled) { statusHandled = true; onProcessingComplete(sessionId); } }
+            if (data.status === 'selecting_rows') { clearInterval(currentStatusInterval); currentStatusInterval = null; if (!statusHandled) { statusHandled = true; document.dispatchEvent(new Event('upload-stages-finished')); onIfcProcessed(sessionId); } }
+            else if (data.status === 'error') { clearInterval(currentStatusInterval); currentStatusInterval = null; if (!statusHandled) { statusHandled = true; document.dispatchEvent(new Event('upload-stages-cancel')); showToast('Ошибка: ' + (data.error || 'Неизвестная ошибка'), 'error'); document.getElementById('uploadBtn').disabled = false; document.getElementById('uploadBtn').innerHTML = 'Загрузить и обработать'; } }
+            else if (data.status === 'completed') { clearInterval(currentStatusInterval); currentStatusInterval = null; if (!statusHandled) { statusHandled = true; document.dispatchEvent(new Event('upload-stages-finished')); onProcessingComplete(sessionId); } }
         } catch (e) { console.error('Status polling error:', e); }
     }, 1000);
 }
@@ -3353,6 +3381,8 @@ async function startNewRun() {
 }
 
 async function confirmRowSelection() {
+    const documentUploads = await initialDocumentUploads;
+    if (documentUploads.some(item => item.state === 'error')) { showToast('Не все документы загружены. Проверьте строку проверки документов.', 'error'); return; }
     if (selectedRows.size === 0) { showToast('Выберите хотя бы одну строку', 'warning'); return; }
     await mainTsnPending;
     if (!mainTsnCurrent.checked && mainTsnConflict && (!mainTsnPeriod.value || !mainTsnAddition.value)) { showToast('Проверьте индекс и дополнение ТСН', 'warning'); return; }
@@ -3421,6 +3451,8 @@ async function confirmRowSelection() {
         tsnAddition: mainTsnCurrent.checked ? '' : mainTsnAddition.value,
         groupedData: null,
         processingType: currentProcessingType,
+        projectConditions: Object.fromEntries(Object.entries(mainEstimateFields).map(([key,id]) => [key, document.getElementById(id).value])),
+        projectConditionsConfirmed: Object.entries(mainEstimateFields).filter(([key,id]) => mainEstimateEdited.has(id)).map(([key]) => key),
         globalConstants: isAIorArchMode(currentProcessingType) ? collectArConstants() : {}
     };
     if (floorHeight !== null) payload.floorHeight = floorHeight;
@@ -6605,7 +6637,7 @@ async function loadHistory() {
         }
         container.innerHTML = data.sessions.map(s => {
             const cls = {ifc_processing:'status-processing',ifc_processed:'status-waiting',selecting_rows:'status-waiting',processing:'status-processing',check_model_processing:'status-processing',completed:'status-completed',error:'status-error',reference_processing:'status-processing',models_processing:'status-processing',comparing:'status-processing',models_ready:'status-waiting',parameters_required:'status-waiting'}[s.status]||'status-waiting';
-            const txt = {ifc_processing:'Обработка IFC...',ifc_processed:'IFC обработан',selecting_rows:'Выбор строк',processing:'Обработка...',check_model_processing:'Проверка ЦИМ...',completed:'✅ Завершена',error:'❌ Ошибка',reference_processing:'JSON-справочники...',models_processing:'Обработка моделей...',models_ready:'ВОР готовы — загрузите ВОР заказчика',parameters_required:'Проверьте параметры расчёта',awaiting_input:'Ожидает ввода',comparing:'Сравнение...'}[s.status]||s.status;
+            const txt = {ifc_processing:'Обработка IFC...',ifc_processed:'IFC обработан',selecting_rows:'Выбор строк',processing:'Обработка...',check_model_processing:'Проверка ЦИМ...',completed:'✅ Завершена',error:'❌ Ошибка',reference_processing:'JSON-справочники...',models_processing:'Обработка моделей...',models_ready:'ВОР готовы — загрузите ВОР застройщика',parameters_required:'Проверьте параметры расчёта',awaiting_input:'Ожидает ввода',comparing:'Сравнение...'}[s.status]||s.status;
             const ptLabel = normalizeProcessingType(s.processingType || s.processing_type);
             const ptIcon = ptLabel === 'AI' ? '🏛️' : '🏗️';
             const isComparison = s.sessionType === 'comparison';
@@ -7144,9 +7176,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if (mainCustomerEstimate.files[0]) {
         const upload = new FormData(); upload.append('estimate', mainCustomerEstimate.files[0]);
         const saved = await fetch(`${API_BASE}/session/${sid}/customer-estimate`, {method:'POST', body:upload});
-        if (!saved.ok) { const error = await saved.json(); throw new Error(error.detail || 'Не удалось сохранить смету заказчика'); }
+        if (!saved.ok) { const error = await saved.json(); throw new Error(error.detail || 'Не удалось сохранить смету застройщика'); }
       }
       const conditions = new URLSearchParams(Object.fromEntries(Object.entries(mainEstimateFields).map(([key,id]) => [key, document.getElementById(id).value])));
+      for (const [key, id] of Object.entries(mainEstimateFields)) if (mainEstimateEdited.has(id)) conditions.append('confirmed', key);
       if (conditions.get('work_conditions') === 'yes' && conditions.get('conditions_notice') === 'yes') throw Error('Усложнённые условия подтверждены, но указано уведомление об их отсутствии. Проверьте ответы.');
       const response=await fetch(`${API_BASE}/session/${sid}/estimate?period_index=${encodeURIComponent(mainTsnCurrent.checked ? 'current' : (mainTsnPeriod.value || 'current'))}&addition=${encodeURIComponent(mainTsnCurrent.checked ? '' : mainTsnAddition.value)}&${conditions}`),d=await response.json();
       if(!viewIsCurrent(sid,run,generation))return;
@@ -7169,7 +7202,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if(!viewIsCurrent(sid,run,generation)) return;
       if(d.status!=='ready'){ if(msg) msg.textContent=d.detail||'Не удалось разложить.'; return; }
       renderTypical(d);await refreshResultFiles();
-      if(msg) msg.textContent='Готово. При изменении исходных данных ведомости будут обновлены.';
+      if(msg) {
+        const unresolved=(d.generated?.unresolved||0)+(d.customer?.unresolved||0);
+        msg.textContent=unresolved ? `Готово. Не распределено позиций: ${unresolved}; проверьте строки в ведомостях.` : 'Готово. При изменении исходных данных ведомости будут обновлены.';
+      }
     }catch(e){ if(msg) msg.textContent='Не удалось: '+e.message; }
     finally{ if(btn){ btn.disabled=false; btn.textContent='📋 Разложить в типовую ВОР и сравнить'; } }
   }
@@ -7197,7 +7233,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const generation=viewGeneration, run=currentViewRun();
       const r=await fetch(`${API_BASE}/session/${sid}/compare_vor?rebuild=1`);
       const d=await r.json(); if(!viewIsCurrent(sid,run,generation)) return; if(!r.ok)throw new Error(d.detail||'Не удалось выполнить сравнение'); const card=$('resultsCard'); if(!card) return;
-      if(d.status!=='ready'){ if(msg) msg.textContent=d.detail||'Сравнение пока недоступно. Проверьте состояние перечня и ВОР заказчика.'; return; }
+      if(d.status!=='ready'){ if(msg) msg.textContent=d.detail||'Сравнение пока недоступно. Проверьте состояние перечня и ВОР застройщика.'; return; }
       renderCompare(d);await refreshResultFiles();
       if(msg) msg.textContent='Готово. Повторное нажатие — пересчитать сверку.';
     }catch(e){ if(msg) msg.textContent='Не удалось сравнить: '+e.message; }
@@ -7216,7 +7252,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if(d.documentImport?.status==='partial'){
         const warning=document.createElement('div');
         warning.style.cssText='margin:8px 0;padding:8px;border-left:3px solid #b7791f;background:#fffaf0;color:#744210';
-        warning.textContent='ВОР заказчика разобран частично. Сравнение сформировано по извлечённым данным. '+
+        warning.textContent='ВОР застройщика разобран частично. Сравнение сформировано по извлечённым данным. '+
           (d.documentImport.warnings||[]).map(item=>[item.location,item.message].filter(Boolean).join(': ')).join('; ');
         c.appendChild(warning);
       }
@@ -7279,9 +7315,10 @@ document.addEventListener('DOMContentLoaded', () => {
 <script>
 (function(){
   const STAGES=[
+    {t:'Проверка документов и периода', re:/Проверка документов и периода/i},
     {t:'Загрузка файлов на сервер', re:/Загрузк|Отправк|Upload/i},
-    {t:'Проверка модели IFC', re:/Проверка IFC/},
-    {t:'Чтение элементов модели', re:/Обработка IFC|Извлечени/},
+    {t:'Проверка модели IFC', re:/Проверка IFC|Проверка PDF/},
+    {t:'Чтение элементов модели', re:/Обработка IFC|Обработка PDF|Извлечени/},
     {t:'Выгрузка параметров всех элементов (без ИИ, на больших моделях — несколько минут)', re:/выгрузка всех параметров/},
     {t:'Проверка результатов', re:/Проверка результатов/},
   ];
@@ -7292,26 +7329,31 @@ document.addEventListener('DOMContentLoaded', () => {
     if(!b&&t){ b=document.createElement('div'); b.id='uploadStagesBox'; b.style.cssText='margin-top:10px;font-size:14px;line-height:1.7'; t.after(b);} return b; }
   function render(msg, done){
     const b=box(); if(!b) return;
-    if(done) cur=STAGES.length; else { const i=STAGES.findIndex(s=>s.re.test(msg||'')); if(i>cur) cur=i; if(cur<0) cur=0; }
+    const pdf=typeof selectedFile!=='undefined' && /\.pdf$/i.test(selectedFile?.name||'');
+    const stages=pdf?STAGES.filter((_,i)=>i!==4):STAGES;
+    if(done) cur=stages.length; else { const i=stages.findIndex(s=>s.re.test(msg||'')); if(i>cur) cur=i; if(cur<0) cur=0; }
     let h='';
     const up=window._upProg; let upd='';
     if(up && up.total){ const mb=x=>(x/1048576).toFixed(0); const sp=(up.loaded/Math.max(1,(Date.now()-up.t0)/1000)); const left=sp>0?Math.round((up.total-up.loaded)/sp):0;
       upd=`<div style="font-weight:400;font-size:13px;color:#4a5568;margin-left:22px">`+(up.loaded>=up.total?'✓ Файл передан ('+mb(up.total)+' МБ). Сервер сохраняет и открывает модель — до минуты на больших файлах…':`Передано ${mb(up.loaded)} из ${mb(up.total)} МБ (${Math.round(100*up.loaded/up.total)}%)${left>2?', осталось ≈ '+fmt(left):''}`)+`</div>`; }
-    STAGES.forEach((s,i)=>{ h+= i<cur?`<div style="color:#2f855a">✓ ${s.t}</div>`
-      : i===cur?`<div style="font-weight:600;color:#2d3748">⏳ ${s.t}${i===0?upd:''}</div>` : `<div style="color:#a0aec0">○ ${s.t}</div>`; });
-    if(done) h+=`<div style="color:#2f855a;font-weight:600">✅ Модель прочитана${t0?' за '+fmt((Date.now()-t0)/1000):''}. ПОС и ПЗ дочитывает ИИ — ход виден ниже, в блоке параметров.</div>`;
+    stages.forEach((s,i)=>{ const title=pdf && i===2?'Проверка чертежа PDF':pdf && i===3?'Чтение элементов чертежа':s.t; h+= i<cur && i===0 && window._uploadDocumentCheckError?`<div style="color:#9b2c2c">⚠ ${title}: ${String(window._uploadDocumentCheckError).replace(/[<>&]/g,'')}</div>` : i<cur?`<div style="color:#2f855a">✓ ${title}</div>`
+      : i===cur?`<div style="font-weight:600;color:#2d3748">⏳ ${title}${i===1?upd:''}</div>` : `<div style="color:#a0aec0">○ ${title}</div>`; });
+    if(done) h+=`<div style="color:#2f855a;font-weight:600">✅ ${pdf?'Чертёж обработан':'Модель прочитана'}${t0?' за '+fmt((Date.now()-t0)/1000):''}.</div>`;
     else if(t0) h+=`<div style="color:#718096;font-size:13px">Идёт: ${fmt((Date.now()-t0)/1000)}</div>`;
     b.innerHTML=h;
   }
-  function begin(){ if(running) return; cur=-1; t0=Date.now(); running=true; render('Загрузка',false);
+  function begin(){ if(running) return; cur=-1; t0=Date.now(); running=true; window._uploadDocumentCheckError=''; render('Проверка документов и периода',false);
     clearInterval(timer); timer=setInterval(()=>{ if(running) render($('uploadProgressText')?.textContent,false); },1000); }
   function end(){ if(!running) return; running=false; clearInterval(timer); render('',true); }
-  document.addEventListener('click', e=>{ const b=e.target.closest&&e.target.closest('#uploadBtn'); if(b&&!b.disabled) setTimeout(begin,30); }, true);
+  function cancel(){ running=false; clearInterval(timer); cur=-1; t0=null; const b=$('uploadStagesBox'); if(b) b.innerHTML=''; }
+  document.addEventListener('upload-stages-new', ()=>{ cancel(); begin(); });
+  document.addEventListener('upload-stages-start', begin);
+  document.addEventListener('upload-stages-upload', ()=>{ if(running) render('Загрузка',false); });
+  document.addEventListener('upload-stages-finished', end);
+  document.addEventListener('upload-stages-cancel', cancel);
   function watch(){
     const t=$('uploadProgressText'), w=$('uploadProgressWrap'); if(!t||!w){ setTimeout(watch,500); return; }
-    new MutationObserver(()=>{ const m=t.textContent||''; if(m){ if(!running) begin(); render(m,false);} }).observe(t,{childList:true,characterData:true,subtree:true});
-    // окончание шага 1: прогресс-бар скрыт или появились строки в блоке 2
-    setInterval(()=>{ if(running && (w.style.display==='none' || /Загружено:\s*[1-9]/.test(document.body.innerText))) end(); },1000);
+    new MutationObserver(()=>{ const m=t.textContent||''; if(running && m) render(m,false); }).observe(t,{childList:true,characterData:true,subtree:true});
   }
   watch();
 })();
@@ -7327,19 +7369,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if(!d && a){ d=document.createElement('div'); d.id=id; d.style.cssText='margin-top:8px;font-size:13px;color:#744210;background:#fffaf0;border:1px solid #fbd38d;border-radius:8px;padding:6px 10px;display:none'; a.after(d); }
     return d;
   }
-  async function tick(){
-    try{
-      const sid=(typeof currentSessionId!=='undefined')?currentSessionId:null; if(!sid) return;
-      const r=await fetch(`${API_BASE}/session/${sid}/docs_progress`); if(!r.ok) return;
-      const d=await r.json(); const run=(d.running||[]);
-      const html=run.length?('📄 <b>ИИ читает документы</b> (в фоне): '+run.map(x=>esc(x.message||x.label)).join('; ')+
-        (/Подбор работ/.test($('processingProgressText')?.textContent||'')?'<br>⏳ Подбор работ ждёт своей очереди к ИИ — после чтения документов пойдёт быстрее.':'')):'';
-      [['docsProgressUp','uploadStagesBox'],['docsProgressRun','stagesBox']].forEach(([id,after])=>{
-        const el=place(id,after); if(el){ el.innerHTML=html; el.style.display=html?'block':'none'; }
-      });
-    }catch(e){}
-  }
-  setInterval(()=>{ ['docsProgressUp','docsProgressRun'].forEach(([id])=>0); }, 3000);
   window._docsPlace=place; ['docsProgressUp','docsProgressRun'].forEach((id,i)=>place(id, i?'stagesBox':'uploadStagesBox'));
   setInterval(()=>{ place('docsProgressUp','uploadStagesBox'); place('docsProgressRun','stagesBox'); }, 1000);
 })();
@@ -7374,29 +7403,49 @@ document.addEventListener('DOMContentLoaded', () => {
   wrapToast(); setTimeout(wrapToast,1000);
   // 3) строка документов + кнопка «Подобрать» доступна, когда документы дочитаны
   const NAMES={'ВОР':'ВОР','ПД':'ПД','ПОС':'ПОС','ПЗ':'ПЗ'};
+  const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   function short(m){ m=String(m||''); const p=/порци[а-яё]*\s+(\d+)\s+из\s+(\d+)/i.exec(m); if(p) return `${p[1]} из ${p[2]}`;
     const c=/константа\s*-\s*(.+)/i.exec(m); if(c) return `«${c[1].trim()}»`; return ''; }
-  let lastBusy='';
+  let lastBusy='', requestNumber=0, appliedNumber=0, waitingForSession=false;
+  document.addEventListener('upload-stages-new', ()=>{ waitingForSession=true; window._initialDocumentUploads=[]; ++requestNumber; ['docsProgressUp','docsProgressRun'].forEach(id=>{ const el=$(id); if(el) el.style.display='none'; }); });
+  document.addEventListener('upload-stages-cancel', ()=>{ waitingForSession=false; });
   async function tick(){
+    if(waitingForSession) return;
+    const sid=(typeof currentSessionId!=='undefined')?currentSessionId:null;
+    if(!sid) return;
+    const requestId=++requestNumber;
     try{
-      const sid=(typeof currentSessionId!=='undefined')?currentSessionId:null; if(!sid) return;
-      const d=await (await _f(`${API_BASE}/session/${sid}/docs_progress`)).json();
-      const docs=d.docs||[]; const busy=(d.running||[]);
-      const parts=docs.map(x=> x.state==='done'?`${NAMES[x.doc]||x.doc} ✓`: x.state==='running'?`${NAMES[x.doc]||x.doc} — ИИ читает ${short(x.message)}`.trim(): `${x.doc} — ошибка`);
+      const response=await _f(`${API_BASE}/session/${sid}/docs_progress`);
+      if(!response.ok) throw Error('Не удалось получить статус документов');
+      const d=await response.json();
+      if(waitingForSession || sid!==currentSessionId || requestId<appliedNumber) return;
+      appliedNumber=requestId;
+      const uploads=window._initialDocumentUploads||[];
+      const docs=d.docs||[], busy=[...(d.running||[]), ...uploads.filter(x=>x.state==='uploading')], hasError=docs.some(x=>x.state==='error') || uploads.some(x=>x.state==='error');
+      const parts=docs.map(x=> x.state==='done'?`${esc(NAMES[x.doc]||x.doc)} ✓`: x.state==='running'?`${esc(NAMES[x.doc]||x.doc)} — ИИ читает ${esc(short(x.message))}`.trim(): `${esc(x.doc)} — ошибка: ${esc(x.message||'не удалось обработать')}`);
+      for (const upload of uploads) {
+        if (upload.state === 'uploading') parts.push(`${esc(upload.doc)} — загрузка`);
+        else if (upload.state === 'error') parts.push(`${esc(upload.doc)} — ошибка: ${esc(upload.message)}`);
+      }
       if(busy.some(x=>x.doc==='ПОС/ПЗ')) parts.push('ПОС/ПЗ, полный разбор — ИИ читает');
-      const html=parts.length?('📄 <b>Документы:</b> '+parts.join(' · ')):'';
-      ['docsProgressUp','docsProgressRun'].forEach(id=>{ const el=$(id); if(el){ el.innerHTML=html; el.style.display=html?'block':'none'; el.style.background=busy.length?'#fffaf0':'#f0fff4'; el.style.borderColor=busy.length?'#fbd38d':'#9ae6b4'; el.style.color=busy.length?'#744210':'#22543d'; }});
+      const html='📄 <b>Проверка документов:</b> '+(parts.length?parts.join(' · '):'дополнительные документы не загружены');
+      [['docsProgressUp','uploadStagesBox'],['docsProgressRun','stagesBox']].forEach(([id,after])=>{ const el=window._docsPlace(id,after); if(el){ el.innerHTML=html; el.style.display='block'; el.style.background=hasError?'#fff5f5':busy.length?'#fffaf0':'#f0fff4'; el.style.borderColor=hasError?'#feb2b2':busy.length?'#fbd38d':'#9ae6b4'; el.style.color=hasError?'#9b2c2c':busy.length?'#744210':'#22543d'; }});
       const btn=$('pdAllBtn');
       if(btn && !window._calcRunning){
         if(busy.length){ btn.disabled=true; btn.style.opacity='.6'; btn.textContent='⏳ Подождите: ИИ дочитывает документы ('+busy.map(x=>x.doc).join(', ')+')'; lastBusy='1'; }
         else if(lastBusy){ btn.disabled=false; btn.style.opacity=''; btn.textContent='✅ Подобрать работы по документам исполнителя'; lastBusy=''; }
       }
-    }catch(e){}
+    }catch(e){
+      if(waitingForSession || sid!==currentSessionId || requestId<appliedNumber) return;
+      appliedNumber=requestId;
+      ['docsProgressUp','docsProgressRun'].forEach(id=>{ const el=$(id); if(el){ el.textContent='Не удалось получить статус проверки документов. Повторяем запрос…'; el.style.display='block'; el.style.background='#fffaf0'; el.style.color='#744210'; }});
+    }
   }
-  setInterval(tick, 3000);
+  document.addEventListener('docs-progress-refresh', ()=>{ waitingForSession=false; tick(); });
+  tick(); setInterval(tick, 3000);
 })();
 </script>
 
-<script src="{{ url_for('main.static', filename='final_report.js') }}"></script>
+<script src="{{ url_for('main.static', filename='final_report.js', v=7) }}"></script>
 </body>
 </html>

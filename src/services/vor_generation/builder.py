@@ -551,21 +551,9 @@ def _fill_rows(rows: List[template.TemplateRow], elements: List[Element],
     ``share`` — доля группы в общем объёме конструкций (при разбивке по
     геометрии); ``thickness`` — толщина конструкции блока (мм).
     """
-    source_rows = documents.customer_rows(ctx.docs)
-    scoped_source = [row for row in source_rows if row.kind == kind and (not part or not row.part or row.part == part)]
     agg = aggregate(elements)
-    from .customer_vor import _embedded_specs
-    embedded_specs = _embedded_specs(scoped_source)
     buckets = documents.rebar_buckets(ctx.docs.rebar, kind, part, thickness, share)
     rows = template.with_release_work(rows, buckets)
-    if kind in ('insulation', 'seam') and ctx.docs.vor_rows:
-        from . import customer_vor
-        source = [r for r in documents.customer_rows(ctx.docs)
-                  if customer_vor._in_scope(r, kind, part)]
-        return customer_vor._fill_rows(rows, source, [],
-                                      customer_vor._Context(ctx.docs.rebar, ctx.ref_vor),
-                                      kind, part, 1.0, thickness)
-
     # Подтип лестницы для каждой строки блока (с наследованием в пределах блока).
     row_component: Dict[int, str] = {}
     if kind in ("stair", "precast"):
@@ -681,11 +669,6 @@ def _fill_rows(rows: List[template.TemplateRow], elements: List[Element],
                                                    has_bars_work, has_frames_work)
                 category = "rebar"
                 dynamic = True
-            elif qk == "embedded" and embedded_specs:
-                items = {name: volume * share for name, volume in embedded_specs}
-                category = "embedded"
-                dynamic = True
-                fills[row.index] = (sum(items.values()), ctx.ref_vor)
             elif qk == "concrete":
                 concrete_specs = _concrete_specs(subset(component)[0])
                 if concrete_specs:
@@ -713,9 +696,19 @@ def _fill_rows(rows: List[template.TemplateRow], elements: List[Element],
             number += 1
             name = documents.rebar_label(*key) if category == "rebar" else key if category == "embedded" \
                 else mapping.concrete_label(key)
+            resource_ref = ref
+            if category == 'concrete' and key == '(марка в IFC не указана)':
+                candidates = ctx.docs.concrete_candidates(kind, part, thickness, component)
+                if candidates:
+                    evidence = list(dict.fromkeys(f"{item['spec']} — {item['source']}: «{item['quote']}»" for item in candidates))
+                    resource_ref += '. Возможная марка бетона по проектным документам (требуется проверка привязки): ' + '; '.join(evidence)
+                elif ctx.docs.concrete_searched:
+                    resource_ref += '. Марка бетона для этой конструкции не найдена в доступном тексте: ' + ', '.join(ctx.docs.concrete_searched)
+                else:
+                    resource_ref += '. Марка бетона не установлена: доступный текст ПОС, ПД и ПЗ для поиска отсутствует'
             output.append(template.OutputRow(
                 src_index=sample, label=f"{row.number}.{number}", name_override=name,
-                volume=round(volume, 5 if category == "embedded" else 2), justification=ref,
+                volume=round(volume, 5 if category == "embedded" else 2), justification=resource_ref,
                 extra={3:"т"} if category == "embedded" else {}))
         for child in children:
             if child.kind == "resource" and (mapping.classify_resource(child.name) == category or category == "embedded"):
@@ -922,15 +915,11 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
         i += 1
 
     from .source_rebar import copy_rebar, shared_heading
-    pending_rebar = copy_rebar(output, rows, docs.rebar, ctx.ref_vor, shared_scopes=shared_rebar_scopes)
-    from .customer_scope import copy_embedded
-    copy_embedded(output, source_rows, rows, ctx.ref_vor)
-    from .source_auxiliary import copy_auxiliary
-    copy_auxiliary(output, source_rows, rows, ctx.ref_vor)
+    pending_rebar = copy_rebar(output, rows, docs.rebar, ctx.ref_vor, shared_scopes=shared_rebar_scopes, generated=True)
     from .customer_scope import assign_subsections, preserve_remaining
     extras = assign_subsections([r for r in source_rows if r.category not in
-                                ('concrete', 'preparation', 'formwork', 'rebar', 'count')], rows)
-    preserve_remaining(output, extras, rows, ctx.ref_vor)
+                                ('concrete', 'preparation', 'formwork', 'rebar', 'count', 'embedded')], rows)
+    preserve_remaining(output, extras, rows, ctx.ref_vor, generated=True)
     filled = sum(item.volume is not None for item in output)
     _say(progress, "Запись заполненного ВОР")
     from .stair_report import records as stair_records, completeness, element_records

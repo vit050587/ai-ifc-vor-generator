@@ -59,7 +59,7 @@ def assign_subsections(rows, template_rows):
     return result
 
 
-def preserve_remaining(output, rows, template_rows, reference):
+def preserve_remaining(output, rows, template_rows, reference, *, generated=False):
     """Keep quantities the template cannot express in their original source scope.
 
     Source references, not equal numerical values, determine coverage. Work and
@@ -98,13 +98,11 @@ def preserve_remaining(output, rows, template_rows, reference):
                        'underground':'Подземная часть здания (до отм. 0,000)'}.get(
                            part, 'Часть здания: без разделения в исходном ВОР')
             additions.extend([
-                OutputRow(sample.index, label=heading, name_override='', extra={c:None for c in range(3,9)}),
-                OutputRow(sample.index, label='Раздел. '+(external or 'Прочие работы исходного ВОР'),
-                          name_override='', extra={c:None for c in range(3,9)})])
+                OutputRow(sample.index, label=heading, name_override='', extra={c:None for c in range(3,9)})])
         additions.append(OutputRow(target_sample.index, label=context, name_override='', extra={c:None for c in range(3,9)}))
         for number, row in enumerate(members, 1):
             additions.append(OutputRow(target_sample.index, label=str(number), name_override=row.name,
-                                        volume=row.volume, justification=reference, extra={3:row.unit,7:None,8:None}))
+                                        volume=None if generated else row.volume, justification=reference + '. Работа не является типовой', extra={3:row.unit,7:None,8:None}))
         from .source_blocks import place_block
         place_block(output, parents, additions, template_rows)
     return len(rows)-len(remaining), len(remaining)

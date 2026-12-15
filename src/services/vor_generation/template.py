@@ -318,7 +318,12 @@ def render_template(output_rows: List[OutputRow], path: str = None,
     if max_row >= FIRST_DATA_ROW:
         ws.delete_rows(FIRST_DATA_ROW, max_row - FIRST_DATA_ROW + 1)
 
-    output_rows = compact_resources(output_rows, parse_template(path, sheet_name))
+    template_rows = parse_template(path, sheet_name)
+    by_index = {item.index: item for item in template_rows}
+    output_rows = [item for item in output_rows if not (
+        by_index[item.src_index].kind == 'resource' and item.name_override is None
+        and item.volume is None and not item.hidden)]
+    output_rows = compact_resources(output_rows, template_rows)
     model_links = []
     for offset, row in enumerate(output_rows):
         target = FIRST_DATA_ROW + offset
@@ -343,6 +348,12 @@ def render_template(output_rows: List[OutputRow], path: str = None,
             ws.cell(row=target, column=1).value = row.label
         if row.name_override is not None:
             ws.cell(row=target, column=2).value = row.name_override
+        from .mapping import classify_work
+        name = ws.cell(row=target, column=2).value
+        if by_index[row.src_index].kind == 'work' and classify_work(name) == 'concrete':
+            ws.cell(row=target, column=2).value = re.sub(
+                r',\s*бетон\s+[ВB]\s*\d+(?:[.,]\d+)?(?:\s*,\s*[WFВФ]\s*\d+)*(?:\s+ГОСТ\s*[\d-]+)?',
+                '', str(name or ''), flags=re.I)
         if row.volume is not None:
             cell = ws.cell(row=target, column=4)
             cell.value = float(row.volume)
@@ -404,6 +415,8 @@ def render_template(output_rows: List[OutputRow], path: str = None,
     if stair_elements is not None:
         from .stair_report import write_elements
         write_elements(out, stair_elements)
+    from ..workbook_notes import move_notes
+    move_notes(out)
     out.save(output_path)
     out.close()
     from .model_links import save as save_model_links
@@ -430,7 +443,7 @@ def compact_resources(output, rows):
     for parent, children in result:
         filled = [r for r in children if r.volume is not None and not r.hidden]
         if (len(filled) == 1 and parent.volume is not None and not parent.hidden
-                and classify_work(by_index[parent.src_index].name) not in ("embedded", "rebar", "thermoliner")
+                and classify_work(by_index[parent.src_index].name) not in ("concrete", "embedded", "rebar", "thermoliner")
                 and by_index[parent.src_index].element_kind not in ("insulation", "seam")):
             child = filled[0]
             source = by_index[child.src_index]

@@ -1342,6 +1342,8 @@ def _enrich_quantity(q, element):
 
     if _pick_quantity(result, "area_m2") is None:
         a = safe_float(element.get("Площадь, м2"), default=None)
+        if not a:
+            a = safe_float((element.get('row') or {}).get('Площадь, м2'), default=None)
         if a and a > 0:
             result["area_m2"] = float(a)
 
@@ -1656,8 +1658,10 @@ def _select_works_for_element(
 def _split_final_entries_by_height(entries, rows, payloads, params_by_id):
     """Select a type once, then aggregate quantities by height-coefficient band."""
     import copy
+    from types import SimpleNamespace
     from . import work_height
     from .ifc_reference_builder import _recompute_group_aggregates, _find_volume_columns
+    from ..vor_generation.section_reports import model_section, model_section_properties
     if not rows:
         return entries
     headers = list(rows[0])
@@ -1671,7 +1675,15 @@ def _split_final_entries_by_height(entries, rows, payloads, params_by_id):
             for i in ids):
             result.append(entry)
             continue
-        groups = work_height.partitions(ids, rows)
+        groups = []
+        for height_group in work_height.partitions(ids, rows):
+            section_groups = {}
+            for i in height_group:
+                raw = rows[i]
+                label = model_section(SimpleNamespace(model_section='', model_section_values=model_section_properties(raw),
+                                                       storey=raw.get('Этаж', '')))
+                section_groups.setdefault(label, []).append(i)
+            groups.extend(section_groups.values())
         for indices in groups:
             sub = copy.deepcopy(entry)
             raw = [rows[i] for i in indices]
@@ -1707,7 +1719,9 @@ def _split_final_entries_by_height(entries, rows, payloads, params_by_id):
                     work['quantity'] = q
             else:
                 header = entry.get('group_header') or _element_header(sub)
-            sub['group_header'] = header + '  [' + work_height.label(ctx) + ']'
+            section = model_section(SimpleNamespace(model_section='', model_section_values=model_section_properties(raw[0]),
+                                                     storey=raw[0].get('Этаж', '')))
+            sub['group_header'] = header + ('  [' + section + ']' if section else '') + '  [' + work_height.label(ctx) + ']'
             result.append(sub)
     return result
 

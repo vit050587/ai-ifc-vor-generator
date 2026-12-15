@@ -43,7 +43,7 @@ def _tokens(text):
 
 
 def _marks(text):
-    return set(re.findall(r'(?<![0-9а-яёa-z])[а-яёa-z]{1,5}[-_.]\d+(?:[.-]\d+)*(?![0-9а-яёa-z])', text.lower()))
+    return set(re.findall(r'(?<![0-9а-яёa-z])[а-яёa-z]{1,5}[-_.]\d+(?:[.-]\d+)*[а-яёa-z]?(?![0-9а-яёa-z])', text.lower()))
 
 
 def enrich(element, records, conditions=()):
@@ -51,7 +51,10 @@ def enrich(element, records, conditions=()):
     kind = location(element)
     identity = str(element.get('name') or '')
     content = identity + ' ' + str(element.get('material') or '')
-    words, marks = _tokens(content), _marks(identity)
+    row = element.get('row') or {}
+    explicit_marks = ' '.join(str(value) for key, value in row.items()
+                              if re.search(r'(?:^|::)(?:MGE_Position|RUS_Position|Марка)$', str(key), re.I) and value)
+    words, marks = _tokens(content), _marks(explicit_marks) or _marks(identity)
     matched = []
     for record in records:
         text = record['name'] + ' ' + record['quote']

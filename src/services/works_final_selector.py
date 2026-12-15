@@ -1567,7 +1567,7 @@ def _select_works_for_element(
     tables_with_works = []
     for tbl_meta in element_payload.get("works", []) or []:
         code = str(tbl_meta.get("code") or "").strip()
-        if not code:
+        if not code or code == '3.6-61':
             continue
         table = {
             "code": code,

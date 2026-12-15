@@ -108,6 +108,12 @@ def technology_tables(kind, text, name=''):
     n = name.lower()
     if operation_role(text) == 'adhesive':
         return []
+    if kind == 'wall' and has(t, 'армирован') and has(t, 'кладк'):
+        return _mapped('3.8-8')
+    if kind == 'floor' and has(t, 'плинтус'):
+        if has(t, 'пвх', 'поливинилхлорид'): return _mapped('3.11-29')
+        if has(t, 'дерев', 'керамич', 'керамогранит', 'цемент'): return _mapped('3.11-28')
+        return []
     if has(t, 'покраск', 'окраск', 'краск'):
         routes = _configuration()['finishing_rules']['paint']
         if has(t+' '+n, 'металл', 'сталь') and has(t, 'акрил'):
@@ -223,6 +229,10 @@ def _semantic_fallback(kind, text, catalogue):
 def operation_role(text):
     # Subsidiary words (glue, welded joints) in a finished covering do not
     # turn the whole floor or tiling layer into a joint/adhesive operation.
+    if has(text, 'армирован') and has(text, 'кладк'):
+        return 'reinforcement'
+    if has(text, 'плинтус'):
+        return 'skirting'
     if has(text, 'керамогранит', 'линолеум', 'винил', 'гетероген') or has(text, 'плитк'):
         return 'main'
     if has(text, 'клей') or re.match(r'\s*плиточн\w*\s+клей', text, re.I):

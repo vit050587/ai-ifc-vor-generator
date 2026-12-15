@@ -1880,6 +1880,14 @@ def zero_step(ifc_file, output_folder=None, write_full_data=True, processing_typ
             if _sources is not None and _bbox_col not in _sources:
                 _sources.append(_bbox_col)
 
+    for _type in ('Изоляция', 'Покрытие'):
+        _sources = geometry_mapping[_type]['ПЛОЩАДЬ']
+        _sources.remove('QTO_bbox::Площадь_поверхности_м2')
+        _sources.append('QTO_geom::Площадь_облицовки_м2')
+    _sources = geometry_mapping['Стены']['ПЛОЩАДЬ']
+    _sources.remove('QTO_bbox::Площадь_поверхности_м2')
+    _sources.append('QTO_geom::Площадь_стены_м2')
+
     # ============================================================================
     # ФУНКЦИЯ ДЛЯ ИЗВЛЕЧЕНИЯ ЗНАЧЕНИЯ ПО ТИПУ ЭЛЕМЕНТА
     # ============================================================================

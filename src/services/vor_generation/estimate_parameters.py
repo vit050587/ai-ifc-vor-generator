@@ -129,5 +129,8 @@ def fill(output, source_rows, objects, template_path=None):
             elif sources and any(getattr(getattr(obj, 'volume', None), 'sources', ()) for obj in objects):
                 selected = [obj for obj in objects if sources.intersection(getattr(getattr(obj, 'volume', None), 'sources', ()))]
         value = actual_parameters(name, selected) if row.volume is not None else ''
+        if re.fullmatch(r'\d+[.,]\d+', str(row.label or original.number or '')) and mapping.classify_resource(name) == 'concrete':
+            spec = mapping.parse_concrete_spec(name)
+            value = 'Бетон: ' + spec if spec else ''
         if value:
             row.extra[8] = value
