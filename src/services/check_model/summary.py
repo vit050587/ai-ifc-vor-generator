@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 _cfg = load_config()
 OLLAMA_URL = os.getenv("OLLAMA_BASE_URL", _cfg.ollama_url)
-LLM_MODEL = os.getenv("KB_LLM_MODEL", os.getenv("LLM_MODEL", _cfg.model_ollama))
+LLM_MODEL = _cfg.check_summary_model
 LLM_TIMEOUT = int(os.getenv("CHECK_MODEL_LLM_TIMEOUT", "300"))
 LLM_NUM_PREDICT = int(os.getenv("CHECK_MODEL_LLM_NUM_PREDICT", "800"))
 

@@ -13,7 +13,7 @@ def target_for(path,allow_llm):
     cfg=load_config()
     code=hashlib.sha256(b''.join(p.read_bytes() for p in sorted(root.glob('*.py')))+b''.join((root.parent/name).read_bytes() for name in ('perechen_kb.py','vor_generation/thickness.py','vor_generation/mapping.py'))).hexdigest()
     content=hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    key=hashlib.sha256(json.dumps([code,content,bool(allow_llm),kb.OLLAMA_URL,kb.KB_MODEL,kb.KB_NUM_PREDICT,kb.KB_TIMEOUT],sort_keys=True).encode()).hexdigest()
+    key=hashlib.sha256(json.dumps([code,content,bool(allow_llm),kb.OLLAMA_URL,kb.CUSTOMER_DOCUMENTS_MODEL,kb.KB_NUM_PREDICT,kb.KB_TIMEOUT],sort_keys=True).encode()).hexdigest()
     return Path(cfg.CACHE_PATH)/'customer_document_imports'/(key+'.json')
 
 

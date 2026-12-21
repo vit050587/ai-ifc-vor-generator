@@ -2,13 +2,15 @@
 CLI: python -u -m src.services.pd_full [ПОС.pdf] [ПЗ.pdf]
 """
 import os, re, sys, json, hashlib, time
-import fitz, requests
+import requests
 from pathlib import Path
 from src.core.config import load_config
 _cfg = load_config()
 
 LLM_URL = os.getenv("LLM_BASE_URL", _cfg.ollama_url).rstrip("/")
-LLM_MODEL = os.getenv("LLM_MODEL", _cfg.model_ollama)
+LLM_MODEL = _cfg.documents_model
+COEFFICIENTS_MODEL = _cfg.coefficients_model
+WORKS_MODEL = _cfg.works_model
 CACHE = os.getenv("PD_FULL_CACHE_PATH", str(Path(__file__).resolve().parents[2] / "data" / "pd_full_cache_v2.json"))
 
 # group: (документы, [(id, название, ключевые слова regex)])
@@ -86,8 +88,8 @@ USE = {
 
 
 def pages(path):
-    d = fitz.open(path)
-    return [d[i].get_text() for i in range(len(d))]
+    from src.services.project_xml import document_texts
+    return list(document_texts(path))
 
 
 def snippets(docs, kw, limit=9000):
@@ -113,9 +115,19 @@ def snippets(docs, kw, limit=9000):
     return "\n\n".join(out)
 
 
-def ask(prompt, *, timeout=600):
+def ask(prompt, *, timeout=600, model=None, decision_count=0):
+    response_format = 'json'
+    if decision_count:
+        item = {'type': 'object', 'properties': {
+            'decision': {'type': 'string', 'enum': ['да', 'нет', 'неясно']},
+            'why': {'type': 'string', 'minLength': 1, 'maxLength': 350}},
+            'required': ['decision', 'why'], 'additionalProperties': False}
+        fields = {str(n): item for n in range(1, decision_count + 1)}
+        response_format = {'type': 'object', 'properties': fields, 'required': list(fields), 'additionalProperties': False}
+        prompt += '\nОбоснуй каждый пункт кратко, до 250 символов с учётом цитаты.'
+
     r = requests.post(f"{LLM_URL}/api/chat", json={
-        "model": LLM_MODEL, "stream": False, "think": False, "format": "json",
+        "model": model or LLM_MODEL, "stream": False, "think": False, "format": response_format,
         "messages": [{"role": "user", "content": prompt}],
         "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 2048},
     }, timeout=timeout)

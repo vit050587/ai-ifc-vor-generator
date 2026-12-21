@@ -289,6 +289,8 @@ def _llm_cache_save(cache: Dict[str, Any]) -> None:
 
 def _ask(prompt: str, key: str) -> Dict[str, Any]:
     """Запрос к локальной LLM с кешем по ключу (ошибка LLM не прерывает подбор)."""
+    from .pd_full import LLM_MODEL
+    key = LLM_MODEL + "|" + key
     cache = _llm_cache()
     if key in cache:
         return cache[key]

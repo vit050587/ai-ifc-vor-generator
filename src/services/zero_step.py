@@ -2272,3 +2272,4 @@ def zero_step(ifc_file, output_folder=None, write_full_data=True, processing_typ
     logger.info(f"Файл сохранен в {output_file}")
     logger.info(f"Сокращенный файл сохранен в {short_output_file}")
     logger.info("===ПРЕДВАРИТЕЛЬНЫЙ ЭТАП ЗАВЕРШЕН===")
+    return elements

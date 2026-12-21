@@ -200,7 +200,7 @@ def from_data(data, filename=''):
     for position in positions:
         if not isinstance(position['source'], dict):
             raise ValueError('Источник позиции в расчётном JSON должен быть объектом.')
-        position['source'].update(file=filename, sheet='Смета по перечню')
+        position['source'].update(file=filename, sheet=data.get('estimate_sheet', 'Смета по перечню'))
     unselected = []
     for row in (data.get('vor_review') or [])[1:]:
         if not isinstance(row, (list, tuple)) or len(row) < 6 or not number(row[3]):

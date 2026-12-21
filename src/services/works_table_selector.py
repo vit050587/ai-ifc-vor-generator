@@ -456,8 +456,8 @@ def _material_keywords(el: dict) -> List[str]:
     text = re.sub(r"[^\wа-яё\s-]", " ", text)
     words = [w for w in text.split() if len(w) >= 4]
     # Убираем служебные слова
-    stop = {"этаж", "этаж", "типовой", "подземный", "надземный", "цокольный", "существующий"}
-    return [w for w in words if w not in stop][:8]
+    stop = {"горизонтально", "вертикально", "этаж", "типовой", "подземный", "надземный", "цокольный", "существующий"}
+    return [w for w in words if not w.isdecimal() and w not in stop][:8]
 
 
 def _keyword_tables(el: dict, collection_name: str) -> List[dict]:
@@ -578,6 +578,8 @@ def _resolve_constants(el: dict, constants: Dict[str, Any]) -> Dict[str, Any]:
     )
     resolved["concrete_curing_season"] = _clean(constants.get("concrete_curing_season"))
     resolved["concrete_placement_scheme"] = _clean(constants.get("concrete_placement_scheme"))
+    if el.get("ifc_class") == "IfcBeam":
+        resolved["floor_height"] = _clean(constants.get("floor_height"))
     resolved["crane_type"] = _clean(constants.get("crane_type"))
     # Этажность здания ('одноэтажное'/'многоэтажное') — константа схемы
     # works_classification.json; определяется по модели IFC (zero_step,
@@ -610,12 +612,15 @@ def _is_base_slab(el: dict) -> bool:
     Такие плиты — фундаменты, а не перекрытия: им подбираются таблицы
     разделов 1.1.1/1.1.2 (Сб. 6), а не 1.1.7 «Перекрытия».
     """
+    name = (el.get("name") or "").lower()
+    if el.get("ifc_class") in ("IfcWall", "IfcWallStandardCase") and "приям" in name:
+        return True
     if (el.get("ifc_class") or "") != "IfcSlab":
         return False
     if (el.get("predefined_type") or "").strip().upper() == "BASESLAB":
         return True
-    name = (el.get("name") or "").lower()
-    return "фундаментн" in name and "плит" in name
+    return ("фундаментн" in name and "плит" in name or "приям" in name
+            or "фундамент" in _mssk_context(el).get("name", "").lower())
 
 
 def _curing_table(constants: Dict[str, Any]) -> str:
@@ -627,7 +632,7 @@ def _monolith_package_codes(el: dict, constants: Dict[str, Any]) -> List[str]:
     """Пакет таблиц отдела 1.2 Сб. 6 (SEPARATE): опалубка+демонтаж+арматура+бетон."""
     part = constants["building_part"]
     height = constants.get("building_height_value_m")
-    height_range = constants.get("building_height_m") or ""
+    height = height or _RANGE_TO_HEIGHT_M.get(constants.get("building_height_m"))
 
     # Фундаменты (IfcFooting) и фундаментные плиты (IfcSlab BASESLAB /
     # «фундаментная плита» в имени) — всегда раздел 1.2.2 «Фундаменты под
@@ -640,12 +645,13 @@ def _monolith_package_codes(el: dict, constants: Dict[str, Any]) -> List[str]:
     if (el.get("ifc_class") or "") == "IfcFooting" or _is_base_slab(el):
         return ["3.6-70", "3.6-71", "3.6-72", "3.6-73"]
 
-    def in_range(range_str: str) -> bool:
-        return range_str and range_str in height_range
-
-    # Отдел 1.4 (переставная опалубка, высотные здания 105-250 м)
-    if (constants.get("formwork_type") or "").lower().startswith("переставная") or in_range("105-150") or in_range("150-250"):
-        if in_range("150-250") or (height is not None and 150 < height <= 250):
+    if part == "подземная/цокольная":
+        return _monolith_base_section_codes(part, height)
+    # Тип опалубки сам по себе не подтверждает высоту здания.
+    if height is not None and height > 105:
+        if height > 250:
+            return []
+        if height > 150:
             return ["3.6-134", "3.6-135", "3.6-127", "3.6-128"]
         return ["3.6-116", "3.6-117", "3.6-111", "3.6-110"]
 
@@ -685,6 +691,14 @@ def _select_collection_6(el: dict, constants: Dict[str, Any]) -> List[dict]:
     complex_mode = formwork.startswith("деревянная") or not formwork
 
     index = _table_index()
+
+    from .vor_generation.mapping import preparation
+    if preparation(el.get('name')):
+        return [dict(index['3.6-1'], role='main', work_type='COMPLEX')]
+    if el.get("ifc_class") == "IfcBeam" and "пояс" not in (el.get("name") or "").lower():
+        # Пакет для стен и перекрытий не содержит работ по устройству балок.
+        return [dict(index["3.6-12"], role="main", work_type="COMPLEX"),
+                dict(index[_curing_table(constants)], role="additional", work_type="SEPARATE")]
 
     if complex_mode:
         # ... существующая логика выбора комплексной таблицы (без изменений) ...
@@ -867,6 +881,16 @@ def _work_type_for_collection(collection_name: str, works: List[dict]) -> str:
 #  Главная функция подбора для одного элемента
 # --------------------------------------------------------------------------
 
+def pile_mark(name):
+    """Сплошная свая С. Длина в дециметрах, сторона сечения в сантиметрах."""
+    matches = re.findall(r"(?<![а-яa-z0-9])[сc]\s*(\d{2,3})\.(\d{2})-\d+", name or "", re.I)
+    if len(matches) == 1:
+        length, width = map(int, matches[0])
+        if length and width:
+            return length / 10, width / 100
+    return None
+
+
 def select_works_for_element(el: dict, constants: Dict[str, Any]) -> dict:
     """Подбор таблиц работ для одного элемента (шаги 1-8 алгоритма)."""
     resolved = _resolve_constants(el, constants)
@@ -875,7 +899,8 @@ def select_works_for_element(el: dict, constants: Dict[str, Any]) -> dict:
     candidates = _candidate_collections(el)
 
     # Шаг 4: переключатель технологии
-    primary = _detect_technology_collection(el, candidates)
+    driven = el.get("ifc_class") == "IfcPile" and "забив" in (el.get("name") or "").lower()
+    primary = candidates[0] if driven and candidates else _detect_technology_collection(el, candidates)
     if not primary and candidates:
         primary = candidates[0]
 
@@ -884,7 +909,13 @@ def select_works_for_element(el: dict, constants: Dict[str, Any]) -> dict:
 
     if primary:
         num = _collection_number(primary)
-        if num == 6:
+        if driven:
+            resolved["building_part"] = "подземная/цокольная"
+            if constants.get("pile_method") == "вибропогружение" and pile_mark(el.get("name")):
+                works = [dict(_table_index()["3.5-3"], role="main", work_type="SEPARATE")]
+            else:
+                note = "Забивные сваи: уточните способ погружения, марку и условия выбора расценки сборника 5"
+        elif num == 6:
             works = _select_collection_6(el, resolved)
         elif num == 7:
             works = _select_collection_7(el, resolved)
@@ -896,7 +927,7 @@ def select_works_for_element(el: dict, constants: Dict[str, Any]) -> dict:
             works = _keyword_tables(el, primary)
             works = [dict(t, role="main", work_type="SEPARATE") for t in works[:3]]
 
-        if not works:
+        if not works and not note:
             note = "Не найдено подходящих таблиц в сборнике по ключевым словам"
     else:
         # Фолбэк: глобальный поиск по ключевым словам по всем сборникам
@@ -988,6 +1019,23 @@ def select_works_for_elements(
 #  Сборка итогового JSON по Excel с элементами
 # --------------------------------------------------------------------------
 
+def _pile_method(session_dir):
+    """Только явное указание технологии в ПОС. Наличие механизма в списке недостаточно."""
+    from pathlib import Path
+    from src.services.project_xml import document_texts
+    files = [p for p in Path(session_dir).glob("pos_*") if p.suffix.lower() in (".pdf", ".xml")]
+    if len(files) != 1:
+        return None
+    try:
+        methods = {m.lower() for text in document_texts(files[0]) for m in re.findall(
+                r"\bпогружение свай (?:до проектных отметок )?выполняется методом (\w+)",
+                " ".join(text.split()), re.I)}
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Не удалось определить способ погружения свай по ПОС: %s", exc)
+        return None
+    return "вибропогружение" if methods == {"вибропогружения"} else None
+
+
 def build_works_tables_json(
     excel_path: str,
     output_path: str,
@@ -1030,6 +1078,10 @@ def build_works_tables_json(
             logger.warning(f"Не удалось прочитать сырой дамп IFC: {exc}")
 
     elements = [_element_from_row(row, raw_by_gid) for row in rows]
+    if not constants.get("pile_method") and any(el["ifc_class"] == "IfcPile" for el in elements):
+        method = _pile_method(os.path.dirname(os.path.dirname(output_path)))
+        if method:
+            constants["pile_method"] = method
     results = select_works_for_elements(elements, constants)
 
     total_works = sum(len(r.get("works", [])) for r in results)

@@ -7,7 +7,6 @@ class Config:
     ollama_url: str
     DOCUMENTS_PATH: str          # перечень работ для режима КР
     MSSK_EXCEL_PATH: str
-    model_ollama: str
     KOEFS_PATH: str
     PRICE_COST_PATH: str
     CACHE_PATH: str
@@ -28,16 +27,38 @@ class Config:
     KEYCLOAK_CLIENT_ID: str
     KEYCLOAK_CLIENT_SECRET: str
 
+    # Модели Ollama
+    default_model: str
+    works_model: str
+    coefficients_model: str
+    documents_model: str
+    customer_documents_model: str
+    comparison_model: str
+    check_model: str
+    check_summary_model: str
+
+
+def _model(name: str, default: str) -> str:
+    return os.getenv(name, "").strip() or default
+
 
 def load_config() -> Config:
+    default = _model("NORMS_LLM_MODEL", "yandex/YandexGPT-5-Lite-8B-instruct-GGUF:latest")
     return Config(
+        default_model=default,
+        works_model=_model("WORKS_LLM_MODEL", default),
+        coefficients_model=_model("COEFFICIENTS_LLM_MODEL", default),
+        documents_model=_model("DOCUMENTS_LLM_MODEL", default),
+        customer_documents_model=_model("CUSTOMER_DOCUMENTS_LLM_MODEL", default),
+        comparison_model=_model("COMPARISON_LLM_MODEL", default),
+        check_model=_model("CHECK_MODEL_LLM_MODEL", default),
+        check_summary_model=_model("CHECK_SUMMARY_LLM_MODEL", default),
         ollama_url=os.getenv("OLLAMA_BASE_URL", "http://ollama:11434"),
         DOCUMENTS_PATH=os.getenv("DOCUMENTS_PATH", "data/perechen_kr.xlsx"),
         MSSK_EXCEL_PATH=os.getenv("MSSK_EXCEL_PATH", "data/elements_mssk.xlsx"),
         KOEFS_PATH=os.getenv("KOEFS_PATH", "data/koefs.xlsx"),
         PRICE_COST_PATH=os.getenv("PRICE_COST_PATH", "data/price_cost.xlsx"),
         CACHE_PATH=os.getenv("CACHE_PATH", "cache"),
-        model_ollama=os.getenv("NORMS_LLM_MODEL", "yandex/YandexGPT-5-Lite-8B-instruct-GGUF:latest"),
         WORKS_API_URL=os.getenv(
             "WORKS_API_URL",
             # Старый хост normativ.mgexp.org отдаёт 302 на новый домен —

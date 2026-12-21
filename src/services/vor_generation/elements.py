@@ -107,7 +107,7 @@ _GEOMETRY_KEYS = {
 
 _SECTION_NAME_RE = re.compile(r"(\d+)\s*[xх×*]\s*(\d+)")
 # Толщина в наименовании группы элементов («ADSK_Бетон В30_200 мм», «…1400мм»).
-_GROUP_THICKNESS_RE = re.compile(r"(\d{2,4})\s*мм")
+_GROUP_THICKNESS_RE = re.compile(r"(?<!\d)(\d{2,4})\s*мм")
 
 # Типы конструкций, для которых толщина берётся из наименования группы
 # элементов, если количественные характеристики её не содержат.
@@ -182,6 +182,10 @@ class Element:
     model_section: str = ''
     model_section_values: tuple = ()
     classification_check: dict = field(default_factory=dict)
+    top_elevation: Optional[float] = None
+    concrete_note: str = ""
+    source_model: str = ""
+    storey_elevation: Optional[float] = None
 
     def quantity(self, name: str) -> float:
         return float(self.quantities.get(name) or 0.0)
@@ -205,9 +209,73 @@ def _concrete_spec(grade: str, water: str, freeze: str) -> str:
     return ", ".join(parts)
 
 
+def _material_spec(row, group, mge):
+    """Не дополняем одну марку показателями другой марки."""
+    def parse(text):
+        text = _text(text).replace('_', ' ')
+        match = re.search(r'(?<!\w)[ВB]\s*\d', text)
+        return mapping.parse_concrete_spec(text[match.start():]) if match else None
+
+    material = parse(row.get('Материал'))
+    typed = parse(group)
+    specs = {name: value for name, value in (
+        ('материал', material), ('MGE', mge), ('тип', typed)) if value}
+    if not specs:
+        return '', ''
+    selected = next(iter(specs.values()))
+    def fields(spec):
+        return {v[0]: v for v in spec.split(', ')}
+    conflicts = False
+    for value in specs.values():
+        current, other = fields(selected), fields(value)
+        if any(current[k] != other[k] for k in current.keys() & other.keys()):
+            conflicts = True
+        elif current.items() < other.items():
+            selected = value
+    note = ''
+    if conflicts:
+        note = 'Проверить расхождение свойств IFC (' + ', '.join(
+            f'{key} — {value}' for key, value in specs.items()) + f'). Принято {selected}'
+    return selected, note
+
+
+def _wall_widths(elements, raw_path, ifc_path):
+    """Восстанавливаем толщину только у стен с однозначным местным сечением."""
+    missing = [e for e in elements if e.kind == 'wall' and e.guid and not e.geometry.get('thickness')]
+    if not missing:
+        return
+    from ..stair_formwork import find_ifc
+    source = find_ifc(raw_path, ifc_path)
+    if not source:
+        return
+    import ifcopenshell.geom
+    try:
+        model = ifcopenshell.open(str(source))
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning('Недоступна локальная геометрия стен: %s', exc)
+        return
+    settings = ifcopenshell.geom.settings()
+    settings.set('use-world-coords', False)
+    for element in missing:
+        try:
+            shape = ifcopenshell.geom.create_shape(settings, model.by_guid(element.guid))
+            vertices = shape.geometry.verts
+            x, y = vertices[::3], vertices[1::3]
+            low, high = min(y), max(y)
+            width = (high - low) * 1000
+            nominal = _group_thickness(element.group_name)
+            if (30 <= width <= 3000 and max(x) - min(x) > width / 1000
+                    and (not nominal or abs(nominal - width) <= 1)
+                    and (nominal or all(min(abs(v - low), abs(v - high)) <= 0.001 for v in y))):
+                element.geometry['thickness'] = round(width, 3)
+                element.quantity_sources['thickness'] = 'Локальное сечение стены IFC'
+        except (ValueError, RuntimeError, AttributeError, TypeError):
+            continue
+
+
 def _group_thickness(group_name: str) -> Optional[int]:
     """Толщина конструкции (мм) из наименования группы элементов."""
-    m = _GROUP_THICKNESS_RE.search(group_name or "")
+    m = _GROUP_THICKNESS_RE.search(group_name or "") or re.search(r"_(\d{2,4})$", group_name or "")
     if not m:
         return None
     value = int(m.group(1))
@@ -232,14 +300,23 @@ def _element_kind(ifc_class: str, mge_name: str, name: str = "",
     n = (mge_name or "").lower()
     name_low = f"{(name or '').lower()} {(group_name or '').lower()}"
     text = f"{n} {name_low}"
+    if ifc_class in ('IfcSlab', 'IfcCovering') and re.search('термовкладыш|пенополист[ие]рол', text):
+        return 'thermoliner' if 'термовкладыш' in text else 'insulation'
+    if ifc_class == 'IfcBuildingElementProxy' and 'сборн' in text and 'марш' in text:
+        return 'precast'
+    if ifc_class in ('IfcSlab', 'IfcFooting', 'IfcCovering') and mapping.preparation(text):
+        return 'preparation'
     if ifc_class in ('IfcSlab', 'IfcFooting', 'IfcWall', 'IfcWallStandardCase') and 'приям' in text:
         return 'foundation_slab'
     if mapping.detect_kind(text) == "crane_foundation":
         return "crane_foundation"
     if ifc_class in ("IfcWall", "IfcWallStandardCase"):
+        if re.search(r'(?<![а-я])пилон(?:[аы]?)(?![а-я])', f'{n} {name.lower()}'):
+            return "column"
         if "парапет" in text:
             return "parapet"
-        if storey_type == "Кровля" and height and height <= _PARAPET_MAX_HEIGHT:
+        if (storey_type == "Кровля" and height and 0 < height <= _PARAPET_MAX_HEIGHT
+                and not re.search('шахт|выход|лестнич|машинн|венткам|надстройк', text)):
             return "parapet"
         return "wall"
     if ifc_class in ("IfcStair", "IfcStairFlight"):
@@ -255,7 +332,7 @@ def _element_kind(ifc_class: str, mge_name: str, name: str = "",
     if ifc_class == "IfcFooting":
         return "equipment_foundation" if "оборудован" in name_low else "foundation_slab"
     if ifc_class == "IfcSlab":
-        if "фундамент" in name_low or "рамп" in name_low:
+        if "фундамент" in name_low or "рамп" in name_low or "фундаментная плита" in n:
             return "foundation_slab"
         # Лестничная площадка в модели — это плита (``IfcSlab``) с типом
         # «Монолитная площадка» и наименованием родительской лестницы
@@ -294,6 +371,8 @@ def _storey_part(storey: str, elevation) -> tuple:
 
     elevation = elevation if str(elevation).strip() not in ("", "nan", "None") else "-"
     storey_type = classify_storey_type(storey, elevation)
+    if re.search(r'(?:^|[\W_])(?:крыш[аи]|кровл[яие]|roof)(?:$|[\W_])', storey, re.I):
+        storey_type = 'Кровля'
     part = "underground" if storey_type in ("Подземный", "Цокольный") else "above"
     return storey_type, part
 
@@ -351,12 +430,18 @@ class ElementIndex:
             if isinstance(elevation, (float, int)):
                 levels_by_building.setdefault(raw_row.get('Здание_IFC_ID', ''), set()).add(elevation)
         stair_parents = _stair_parent_storeys(raw)
+        # Legacy dumps without IFC relations can still identify a flight by its exact parent name.
+        flight_parents = {re.sub(r'\s+Run\s+\d+$', '', _text(r.get('Name')), flags=re.I)
+                          for r in raw if not ifc_path and not r.get('GlobalId') and r.get('IfcClass') == 'IfcStairFlight'
+                          and re.search(r':\d+\s+Run\s+\d+$', _text(r.get('Name')), re.I)}
         for row in raw:
             if not isinstance(row, dict):
                 continue
             ifc_class = _text(row.get("IfcClass"))
             mge_name = _first_key(row, "MGE_Name")
             name = _text(row.get("Name"))
+            if ifc_class == 'IfcStair' and not row.get('GlobalId') and name in flight_parents:
+                continue
             group_name = _text(row.get("ObjectType")) or re.sub(r":\d+$", "", name)
             storey = _text(row.get("Этаж"))
             elevation = _text(row.get("Отметка_этажа"))
@@ -371,15 +456,24 @@ class ElementIndex:
                 if parent:
                     storey, elevation = parent
             storey_type, part = _storey_part(storey, elevation)
+            bottom, top = _num(row.get('Отметка_низа_м')), _num(row.get('Отметка_верха_м'))
+            height = _num(row.get("QTO::Qto_WallBaseQuantities::Height"))
+            if not height and bottom is not None and top is not None:
+                height = (top - bottom) * 1000
             kind = _element_kind(
                 ifc_class, mge_name, name=name, group_name=group_name,
                 storey_type=storey_type,
-                height=_num(row.get("QTO::Qto_WallBaseQuantities::Height")),
+                height=height,
             )
+            if ifc_class == 'IfcBuildingElementProxy' and row.get('Признак марша IFC'):
+                mge_name = row['Признак марша IFC']
+                kind = 'precast' if 'Сборный' in mge_name else 'unresolved_stair'
+            if kind == 'insulation' and 'термовкладыш' in _text(row.get('Материал')).lower():
+                kind = 'thermoliner'
             if kind is None:
                 continue
-            classification_check = assess_classification(row, kind)
-            if classification_check and classification_check['basis'] in ('geometry', 'mssk'):
+            classification_check = None if kind == 'parapet' else assess_classification(row, kind)
+            if kind != 'preparation' and classification_check and classification_check['basis'] in ('geometry', 'mssk'):
                 kind = classification_check['effective_kind']
             from ..structural_classification import quantity_row
             measured_row = quantity_row(row, classification_check)
@@ -473,14 +567,31 @@ class ElementIndex:
                 if thickness:
                     geometry["thickness"] = float(thickness)
 
+            if kind == 'stair' and bottom is not None and top is not None and bottom < top:
+                if top <= 0:
+                    part = 'underground'
+                elif bottom >= 0:
+                    part = 'above'
             grade = _text(row.get("Свойство::ExpCheck_MaterialConcrete::MGE_ConcreteGrade"))
+            spec = _concrete_spec(grade,
+                _text(row.get("Свойство::ExpCheck_MaterialConcrete::MGE_WaterResist")),
+                _text(row.get("Свойство::ExpCheck_MaterialConcrete::MGE_FreezeDurability")))
+            note = ''
+            if kind in ('wall', 'column', 'beam', 'stair', 'slab', 'foundation_slab', 'equipment_foundation'):
+                spec, note = _material_spec(row, group_name, spec)
+                selected = mapping.parse_concrete_grade(spec)
+                if selected and selected != mapping.parse_concrete_grade('B' + grade.lstrip('BВ')):
+                    grade = selected
             from .section_reports import model_section_properties
             section_values = model_section_properties(row)
             elements.append(Element(
                 guid=_text(row.get("GlobalId")),
+                source_model=_text(row.get("Исходный IFC")),
+                top_elevation=_num(row.get('Отметка_верха_м')),
+                storey_elevation=_num(row.get('Отметка_этажа_м')),
                 ifc_class=ifc_class,
                 kind=kind,
-                part=part,
+                part='underground' if kind in ('pile', 'precast_pile', 'foundation_slab') else part,
                 storey_type=storey_type,
                 storey=storey,
                 mssk_code=_first_key(row, "MGE_ElementCode"),
@@ -499,16 +610,14 @@ class ElementIndex:
                 geometry=geometry,
                 name=name,
                 group_name=group_name,
-                concrete_spec=_concrete_spec(
-                    grade,
-                    _text(row.get("Свойство::ExpCheck_MaterialConcrete::MGE_WaterResist")),
-                    _text(row.get("Свойство::ExpCheck_MaterialConcrete::MGE_FreezeDurability")),
-                ),
+                concrete_spec=spec,
+                concrete_note=note,
                 component=_element_component(ifc_class, name + ' ' + mge_name, group_name)
                 if kind in ("stair", "precast") else "",
             ))
 
         logger.info("Индекс элементов IFC построен: элементов %d", len(elements))
+        _wall_widths(elements, path, ifc_path)
         index = cls(elements)
         from .section_reports import hydrate_model_groups
         hydrate_model_groups(index, path, ifc_path)
@@ -561,10 +670,22 @@ class ElementIndex:
     # -----------------------------------------------------------------
     def apply_vor_foundation_changes(self, rows):
         """Remove superseded crane plates by thickness AND footprint, not thickness alone."""
+        from .customer_vor import collect_rows
+        from .section_reports import model_section, source_section
+        from .stair_report import floor_number
+        basement = [r for r in collect_rows(rows) if r.kind == 'slab' and r.part == 'underground'
+                    and r.unit_family == 'm3' and r.volume]
+        covers = {(source_section(r), r.thickness) for r in basement
+                  if r.thickness and source_section(r) and re.search(r'перекрыти\w*\s+(?:подвала|над подвалом)', r.name, re.I)}
+        ground = set()
         active, removed = [], []
         for row in rows:
             name = str(row.get('name') or '')
             context = ' '.join(str(row.get(key) or '') for key in ('section', 'block', 'name'))
+            if ('по грунту' in (context + ' ' + str(row.get('construction') or '')).lower()
+                    and 'плит' in name.lower() and 'бетон' in name.lower() and not mapping.preparation(name) and 'м3' in str(row.get('unit')).lower().replace('³', '3')
+                    and (row.get('volume_now') or 0) > 0):
+                ground.update(mapping.thickness_values(name))
             if mapping.detect_kind(context) != 'crane_foundation' or not re.search(r'плит|фундамент', name, re.I):
                 continue
             thicknesses = mapping.thickness_values(name)
@@ -590,8 +711,38 @@ class ElementIndex:
                        and any(abs(area - a) < .02 and abs(perimeter - p) < .02 for a, p in footprints)
                        for thicknesses, footprints in specifications)
 
+        def ground_depth(element):
+            depth = element.geometry.get('thickness')
+            if depth in ground:
+                return True
+            # A sloped slab's reported depth can be its span. Check nominal depth against volume/area.
+            area = element.quantity('area')
+            nominal = _group_thickness(element.group_name)
+            return bool(area and nominal in ground and abs(element.quantity('volume') * 1000 / area - nominal) < nominal * .05)
+
         kept = []
         for element in self.elements:
+            if (element.kind == 'slab' and element.part == 'above' and element.top_elevation is not None
+                    and element.top_elevation < 0 and ground and ground_depth(element)):
+                element.kind, element.part = 'ground_slab', 'underground'
+                # Геометрия обычного перекрытия включает низ. Для плиты по грунту остаются торцы.
+                if element.quantity_sources.get('formwork_area') == 'QTO_geom::Площадь_опалубки_м2':
+                    element.quantities.pop('formwork_area', None)
+                    element.quantity_sources.pop('formwork_area')
+                if element.geometry.get('thickness') not in ground:
+                    element.geometry['thickness'] = _group_thickness(element.group_name)
+            elif (element.kind == 'slab' and element.part == 'above' and element.top_elevation is not None
+                  and element.top_elevation <= 0 and re.search(r'перекрыти\w*\s*(?:на отм\.?\s*)?[±+]?0[.,]00+(?!\d)',
+                                                               getattr(element, 'name', ''), re.I)
+                  and basement):
+                element.part = 'underground'
+            # The basement roof can be hosted on the first storey at its local datum.
+            elif (covers and element.kind == 'slab' and element.part == 'above'
+                  and floor_number(element.storey) == 1 and element.top_elevation is not None
+                  and element.storey_elevation is not None
+                  and abs(element.top_elevation - element.storey_elevation) < .001
+                  and (model_section(element), element.geometry.get('thickness')) in covers):
+                element.part = 'underground'
             if element.kind in ('foundation_slab', 'crane_foundation') and not foundation_pit(element):
                 if matches(element, active):
                     element.kind = 'crane_foundation'

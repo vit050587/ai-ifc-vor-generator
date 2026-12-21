@@ -9,13 +9,18 @@ from pathlib import Path
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
 CACHE_FILENAME = '.typical_formation_cache.json'
-VERSION = 4
+VERSION = 5
 
 
 def session_lock(folder):
     key = str(Path(folder).resolve())
     with _LOCKS_GUARD:
         return _LOCKS.setdefault(key, threading.RLock())
+
+
+def vor_lock(folder):
+    # The estimate can take minutes and writes independent outputs.
+    return session_lock(Path(folder) / CACHE_FILENAME)
 
 
 def digest(path):
@@ -26,6 +31,8 @@ def digest(path):
 def fingerprint(folder, template_path, session):
     from .. import vor_comparison as vc
     from .. import perechen_kb as kb
+    from src.core.config import load_config
+    cfg = load_config()
     folder = Path(folder)
     inputs = [template_path, vc._find_session_dir(str(folder), 'IFC_исходные_параметры.json'),
               vc._find_session_dir(str(folder), vc.VOR_JSON), vc._find_vor_pdf(str(folder))]
@@ -40,7 +47,7 @@ def fingerprint(folder, template_path, session):
     inputs.extend(package.glob('*.py'))
     inputs.extend((package.parent / 'customer_documents').glob('*.py'))
     inputs.extend(package.parent / name for name in (
-        'final_report.py','comparison_typical.py','comparison_layout.py','comparison_ai_reason.py','comparison_wording.py','quantity_comments.py','workbook_notes.py',
+        'works_comparison/units.py','final_report.py','comparison_typical.py','comparison_layout.py','comparison_ai_reason.py','comparison_wording.py','quantity_comments.py','workbook_notes.py',
         'doc_pdf_parser.py','vor_parser.py','vor_comparison.py','pd_parser.py','ifc_quantities.py','construction_method.py',
         'estimate_parameter_comparison.py','stair_formwork.py','wall_formwork.py','tsn_quantity_rules.py',
         'ifc_raw_dump.py','ifc_geometry_quantities.py','group_excel.py','contact_formwork.py',
@@ -55,6 +62,9 @@ def fingerprint(folder, template_path, session):
     payload = {'version':VERSION, 'files':records, 'session':{
         'original_filename':(session or {}).get('original_filename')},
         'llm':{'server':kb.OLLAMA_URL,'model':kb.KB_MODEL,
+               'documents':cfg.documents_model,
+               'customer':kb.CUSTOMER_DOCUMENTS_MODEL, 'comparison':cfg.comparison_model,
+               'coefficients':cfg.coefficients_model,
                'temperature':0,'num_predict':kb.KB_NUM_PREDICT,'timeout':kb.KB_TIMEOUT,'think':False}}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 

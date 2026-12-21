@@ -47,10 +47,10 @@ KIND_RULES = (
     ("equipment_foundation", (r"фундамент\w*\s+под\s+(инженерн|оборудован)",)),
     ("pile", (r"\bсва[йияе]",)),
     ("parapet", (r"парапет",)),
-    ("foundation_slab", (r"приям", r"фундаментн\w*\s+плит", r"плита\s+рамп", r"плит\w*\s+фундамент")),
+    ("foundation_slab", (r"приям", r"плит\w* по грунту", r"фундаментн\w*\s+плит", r"плита\s+рамп", r"плит\w*\s+фундамент")),
     ("stair", (r"лестниц", r"лестничн")),
     ("column", (r"колонн", r"пилон")),
-    ("beam", (r"\bбалк",)),
+    ("beam", (r"\bбал(?:ок\b|к)", r"\bригел")),
     ("slab", (r"плит\w*\s+(перекрыти|покрыти)", r"\bперекрыти", r"плита\s+(перекрытия|покрытия)")),
     ("wall", (r"\bстен", r"\bстена\b")),
     ("thermoliner", (r"термовкладыш",)),
@@ -60,17 +60,24 @@ KIND_RULES = (
 )
 
 
+def normalized_text(text):
+    """Normalize typography for matching, preserving the original in reports."""
+    return re.sub(r'\s+', ' ', re.sub('[‐‑‒–—−]', '-', text or '')).strip().lower()
+
+
 def detect_kind(text: Optional[str]) -> Optional[str]:
     """Определяет тип конструкции (kind) по тексту раздела/подраздела.
 
     Возвращает ``None``, если тип не распознан.
     """
-    s = (text or "").lower()
+    s = normalized_text(text)
     if not s:
         return None
     # The joint's construction/material does not change the operation it belongs to.
     if re.search(r'(?:деформационн\w*|деф\.)\s*ш(?:ов|в[а-я]*)\b', s):
         return 'seam'
+    if re.search(r'\b(?:бал(?:ок|к\w*)|ригел\w*)\s+(?:ж\.?\s*б\.?\s+)?плит\w*\s+(?:перекрыти|покрыти)', s):
+        return "beam"
     # A staircase location does not turn its floor slab into a stair flight.
     if re.search(r'перекрыти|плит\w*\s+покрыти', s) and not re.search(r'марш|\brun\b', s):
         return 'precast_slab' if 'сборн' in s else 'slab'
@@ -86,21 +93,61 @@ def detect_kind(text: Optional[str]) -> Optional[str]:
 # =====================================================================
 
 PART_RULES = (
-    ("underground", (r"подземн", r"подвал")),
-    ("above", (r"надземн",)),
+    ("underground", (r"подземн", r"подвал", r"(?<!\d)-1\s+этаж", r"ниже\s+отм\.?\s*0[.,]0+\b")),
+    ("above", (r"надземн", r"выше\s+отм\.?\s*0[.,]0+\b",)),
     ("parking", (r"автостоянк",)),
 )
 
 
+def common_heading(text):
+    """Remove only explicit storey breakdowns, after resolving the building part."""
+    if not text or not re.search(r'\bэтаж', text, re.I):
+        return text
+    value = re.sub(r'^\d+\.\s*', '', text)
+    return re.sub(r'\s+[-−]?\d+(?:\s*[-–]\s*\d+)?(?:-го)?\s+этаж\w*(?:\s*\(на [^)]*\))?(?:\s*[-–]\s*\d+\s*шт\.?)?(?:\s+на отм\..*)?$', '', value, flags=re.I)
+
+
+def preparation(text):
+    return bool(re.search(r'подбетонк|бетонн\w*\s+подготовк|подготовк\w*\s+бетонн', normalized_text(text)))
+
+
+def pile_marks(names):
+    marks = {f'С {a}.{b}-{c}' for name in names for a,b,c in
+             re.findall(r'(?<![а-яa-z0-9])[сc]\s*(\d{2,3})\s*\.\s*(\d{2})\s*-\s*(\d+)', normalized_text(name))}
+    return ', '.join(sorted(marks))
+
+
+def driven_pile(name):
+    return bool(re.search(r'забивн\w*\s+сва|сва\w*\s+(?:(?:железобетонн\w*|ж\.?/?б\.?)\s+)?забивн|\b[сc]\s*\d{2,3}\s*\.\s*\d{2}\s*-\s*\d+', normalized_text(name), re.I))
+
+
 def detect_part(text: Optional[str]) -> Optional[str]:
     """Определяет часть здания (part) по тексту заголовка-части."""
-    s = (text or "").lower()
+    s = normalized_text(text)
     if not s:
         return None
+    if re.search(r'\bпаркинг', s):
+        return 'parking'
+    if re.search(r'ниже\s+(?:отм\.?\s*)?±?0[.,]0+\b', s):
+        return 'underground'
+    if re.search(r'выше\s+(?:отм\.?\s*)?±?0[.,]0+\b', s):
+        return 'above'
     for part, patterns in PART_RULES:
         for pattern in patterns:
             if re.search(pattern, s):
                 return part
+    # Elevations are levels of a structural group, never its thickness or height.
+    marks = []
+    for group in re.findall(r'\bотм(?:етк\w*)?\.?\s*((?:[+±-]?\d+[.,]\d+)(?:\s*[/…]\s*[+±-]?\d+[.,]\d+)*)', s):
+        marks.extend(re.findall(r'[+±-]?\d+[.,]\d+', group))
+    if marks:
+        levels = [float(m.replace(',', '.').replace('±','')) for m in marks]
+        if min(levels) > 0:
+            return 'above'
+        if max(levels) < 0:
+            return 'underground'
+        if not any(levels) and re.search(r'перекрыти', s):
+            return 'above'
     return None
 
 
@@ -131,6 +178,11 @@ def parse_thickness(text: Optional[str]) -> Optional[int]:
     return int(spec['values'][0]) if spec and spec['mode']=='exact' else None
 
 
+def structural_dimensions(name):
+    """Only structural dimensions may be inherited by adjacent reinforcement."""
+    return not re.search(r'подготовк|стяжк|изоляци|утеплит|мембран|пенополист|геотекстил|пленк|плёнк', name, re.I)
+
+
 def thickness_values(text: Optional[str]) -> tuple:
     from .thickness import parse
     spec = parse(text)
@@ -145,7 +197,7 @@ def detect_geometry(text: Optional[str]) -> Optional[str]:
 
     ``thickness`` (толщина), ``section`` (сечение а×b), ``area`` (площадь).
     """
-    s = (text or "").lower()
+    s = normalized_text(text)
     if not s:
         return None
     for param, pattern in GEOMETRY_RULES:
@@ -167,7 +219,7 @@ def stair_component(text: Optional[str]) -> Optional[str]:
     объёмы опалубки и бетона маршей и площадок идут отдельными строками, а в
     типовом ВОР — в разных работах одного подраздела.
     """
-    s = (text or "").lower()
+    s = normalized_text(text)
     if not s:
         return None
     flight = bool(re.search(r'марш|\brun\b|лестничн\w*\s+прол[её]т', s))
@@ -243,9 +295,9 @@ def classify_work(name: Optional[str]) -> str:
 _GRADE_RE = re.compile(r"[ВB]\s*(\d+(?:[.,]\d+)?)")
 _W_RE = re.compile(r"\bW\s*(\d+)", re.IGNORECASE)
 _F_RE = re.compile(r"\bF\s*(\d+)", re.IGNORECASE)
-_REBAR_DIAMETER_RE = re.compile(r"(?:диаметр(?:ом)?|[dØø∅фД])\s*[:=]?\s*(\d+(?:[.,]\d+)?)", re.I)
+_REBAR_DIAMETER_RE = re.compile(r"(?:диаметр(?:ом)?|[dØø∅⌀ϕфД])\s*[:=]?\s*(\d+(?:[.,]\d+)?)", re.I)
 _REBAR_CLASS_RE = re.compile(r"(А\d{3}[СсC]?|A\d{3}[СсC]?|Вр-?1|Bp-?1|В500[СсC]?|B500[СсC]?)")
-_REBAR_WORD_RE = re.compile(r"арматур|арм-?ра|стержн|каркас", re.IGNORECASE)
+_REBAR_WORD_RE = re.compile(r"арматур|армировани|арм-?ра|стержн|каркас", re.IGNORECASE)
 
 def parse_concrete_grade(text: Optional[str]) -> Optional[str]:
     """Извлекает марку бетона (``B30``) из наименования ресурса."""
@@ -283,6 +335,10 @@ def concrete_label(spec: Optional[str]) -> str:
 def parse_rebar_spec(text: Optional[str]) -> Tuple[Optional[int], Optional[str]]:
     """Извлекает диаметр (мм) и класс арматуры из наименования ресурса."""
     s = text or ""
+    # В составной строке диаметр сваи или трубы относится к родительской работе.
+    resource = re.search(r':\s*(?:арматур[аы]|стержн\w*)\b', s, re.I)
+    if resource:
+        s = s[resource.start():]
     dm = _REBAR_DIAMETER_RE.search(s)
     diameter = int(float(dm.group(1).replace(",", "."))) if dm else None
     cm = _REBAR_CLASS_RE.search(s)
@@ -296,6 +352,10 @@ def parse_rebar_spec(text: Optional[str]) -> Tuple[Optional[int], Optional[str]]
 def is_rebar_text(text: Optional[str]) -> bool:
     """Является ли наименование арматурой/стержнями/каркасом."""
     return bool(_REBAR_WORD_RE.search(text or ""))
+
+
+def is_bar_installation(name):
+    return bool(re.search(r'\b(?:устройств|установк)\w*\s+(?:арматурных изделий,?\s+)?(?:арматурн|отдельн)\w*\s+стержн', normalized_text(name))) and rebar_bucket(name) == 'bars'
 
 
 def rebar_bucket(name: Optional[str]) -> str:

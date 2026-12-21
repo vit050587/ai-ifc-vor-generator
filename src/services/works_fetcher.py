@@ -92,6 +92,19 @@ def _get_token() -> str:
     return API_TOKEN
 
 
+def catalog_get(url, params, headers):
+    for attempt in range(3):
+        try:
+            return requests.get(url, params=params, headers=headers, timeout=_REQUEST_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if attempt == 2:
+                raise RuntimeError(f"Ошибка вызова цифрового сборника: {exc}") from exc
+            logger.warning("Сбой соединения со сборником (%s), повтор GET", type(exc).__name__)
+            time.sleep(0.5 * (attempt + 1))
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Ошибка вызова цифрового сборника: {exc}") from exc
+
+
 def _api_get(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
     """GET-запрос к цифровому сборнику с Bearer-токеном.
 
@@ -103,20 +116,12 @@ def _api_get(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
         "Accept": "application/json",
     }
 
-    def _get() -> requests.Response:
-        try:
-            return requests.get(
-                url, params=params, headers=headers, timeout=_REQUEST_TIMEOUT
-            )
-        except requests.RequestException as exc:
-            raise RuntimeError(f"Ошибка вызова цифрового сборника: {exc}") from exc
-
-    response = _get()
+    response = catalog_get(url, params, headers)
 
     if response.status_code == 401 and _token_provider is not None:
         _token_provider.invalidate()
         headers["Authorization"] = f"Bearer {_get_token()}"
-        response = _get()
+        response = catalog_get(url, params, headers)
 
     if response.status_code == 401:
         raise RuntimeError(
@@ -260,12 +265,8 @@ def fetch_resource_details(codes: List[str], period_id: int) -> Dict[str, Dict[s
     details = {}
     for code in sorted(set(codes)):
         try:
-            response = _api_get(url, {'search': code, 'fuzzy_fields': 'PRESSMARK',
-                                      'search_mode': 'FUZZY', 'period': int(period_id),
-                                      'page_number': 0, 'page_size': 50})
-            data = response.get('data')
-            if not isinstance(data, list) or (response.get('paging') or {}).get('totalPages', 1) > 1:
-                continue
+            data = _resource_pages(url, {'search': code, 'fuzzy_fields': 'PRESSMARK',
+                                         'search_mode': 'FUZZY', 'period': int(period_id)}, 50)
             matches = [item for item in data if str(item.get('pressmark') or '').strip() == code
                        and str(item.get('periodId')) == str(period_id) and item.get('unitOfMeasureValue')]
             if len(matches) != 1:
@@ -285,10 +286,13 @@ def fetch_resource_details(codes: List[str], period_id: int) -> Dict[str, Dict[s
 def fetch_related_resources(code: str, period_id: int) -> List[Dict[str, Any]]:
     """Return every catalogue resource associated with a work rate."""
     url = WORK_PROCESS_URL.rsplit('/work-process/list', 1)[0] + '/work-process/related-resources'
+    return _resource_pages(url, {'pressmark': code, 'period': int(period_id)}, 100)
+
+
+def _resource_pages(url, params, page_size):
     resources = []
     for page in range(_MAX_PAGES):
-        result = _api_get(url, {'pressmark': code, 'period': int(period_id),
-                                'page_number': page, 'page_size': 100})
+        result = _api_get(url, dict(params, page_number=page, page_size=page_size))
         data, paging = result.get('data'), result.get('paging') or {}
         if not isinstance(data, list) or not isinstance(paging.get('totalPages'), int):
             raise RuntimeError('Неожиданный формат списка ресурсов расценки')
@@ -362,7 +366,8 @@ def fetch_works_for_table(table_code: str, period_title: str) -> List[Dict[str, 
             raise RuntimeError(
                 "Неожиданный формат ответа work-process/list (data не список)"
             )
-        works.extend(data)
+        # CONTAINS returns e.g. 3.6-10 for 3.6-1. Page on the raw result.
+        works.extend(w for w in data if str(w.get("pressmark") or "").startswith(table_code + "-"))
 
         paging = payload.get("paging") or {}
         total_pages = paging.get("totalPages")

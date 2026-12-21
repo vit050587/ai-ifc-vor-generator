@@ -14,7 +14,7 @@ class OllamaFallback:
         from src.core.config import load_config
         from .. import perechen_kb as kb
         cfg = load_config()
-        self.parameters = {'base_url':kb.OLLAMA_URL,'model':kb.KB_MODEL,
+        self.parameters = {'base_url':kb.OLLAMA_URL,'model':kb.CUSTOMER_DOCUMENTS_MODEL,
                            'temperature':0,'num_predict':kb.KB_NUM_PREDICT,
                            'timeout':kb.KB_TIMEOUT,'think':False}
         self.cache = Path(cfg.CACHE_PATH) / 'customer_document_schemas'
@@ -36,7 +36,7 @@ class OllamaFallback:
         prompt = system+'\nJSON Schema:\n'+json.dumps(schema,ensure_ascii=False)+'\n'+user
         with _LOCK:
             self.calls+=1
-            return _ask_llm(prompt, think=False)
+            return _ask_llm(prompt, think=False, model=self.parameters['model'])
 
     def save_validated(self,system,user,schema,result):
         self.cache.mkdir(parents=True,exist_ok=True)

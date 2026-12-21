@@ -3,6 +3,8 @@ import io
 import threading
 import os
 import zipfile
+from contextlib import ExitStack
+from pathlib import Path
 import json
 import pandas as pd
 from flask_login import LoginManager, UserMixin, login_user, logout_user, current_user
@@ -12,8 +14,9 @@ from flask import (
     send_file, render_template,
     jsonify, redirect, Response
 )
+from src.services.source_files import source_files, open_sources, stream_zip
 from src.services.session_manager import (
-    SessionManager,
+    SessionManager, SessionBusy,
     POS_CONSTANTS_FILENAME,
     PZ_CONSTANTS_FILENAME,
     VOR_RESULT_JSON,
@@ -132,21 +135,23 @@ def protect():
 # ---------- Менеджер сессий ----------
 
 _manager: SessionManager | None = None
+_manager_init_lock = threading.Lock()
 
 
 def _get_manager() -> SessionManager:
     global _manager
-    if _manager is None:
-        cfg = load_config()
-        _manager = SessionManager(
-            upload_folder=current_app.config["UPLOAD_FOLDER"],
-            output_folder=current_app.config["OUTPUT_FOLDER"],
-            sessions_file=os.path.abspath(current_app.config["SESSIONS_FILE"]),
-            perechen_xlsx=cfg.DOCUMENTS_PATH,
-            koefs_xlsx=cfg.KOEFS_PATH
-        )
-        logger.info("SessionManager инициализирован")
-    return _manager
+    with _manager_init_lock:
+        if _manager is None:
+            cfg = load_config()
+            _manager = SessionManager(
+                upload_folder=current_app.config["UPLOAD_FOLDER"],
+                output_folder=current_app.config["OUTPUT_FOLDER"],
+                sessions_file=os.path.abspath(current_app.config["SESSIONS_FILE"]),
+                perechen_xlsx=cfg.DOCUMENTS_PATH,
+                koefs_xlsx=cfg.KOEFS_PATH
+            )
+            logger.info("SessionManager инициализирован")
+        return _manager
 
 
 def _ok(schema_instance, status: int = 200) -> Response:
@@ -197,6 +202,12 @@ def health_check():
               type: string
               example: "2026-06-17T12:00:00"
     """
+    try:
+        if _get_manager().storage_error:
+            return _err(ErrorResponse(detail='Ошибка сохранения истории'), 503)
+    except (OSError, ValueError):
+        logger.exception('Не удалось прочитать реестр сессий')
+        return _err(ErrorResponse(detail='История недоступна'), 503)
     return _ok(HealthResponse(
         status="ok",
         timestamp=pd.Timestamp.now().isoformat()
@@ -205,7 +216,14 @@ def health_check():
 
 @bp.route('/api/detect-tsn-period', methods=['POST'])
 def detect_tsn_period():
-    from src.services.tsn_period import pdf_indexes, estimate_parameters
+    from src.services.tsn_period import pdf_indexes, estimate_parameters, document_period, catalog_addition
+    if 'index' in request.form:
+        import re
+        index = request.form['index'].strip()
+        if not re.fullmatch(r'[1-9]\d{0,5}', index):
+            return jsonify({'detail': 'Некорректный индекс'}), 400
+        return jsonify(addition=catalog_addition(int(index)))
+    additions = set()
     files = request.files.getlist('documents')
     estimate = request.files.get('estimate')
     if len(files) > 5:
@@ -216,15 +234,24 @@ def detect_tsn_period():
         if parameters.get('index') or parameters.get('conflict'):
             return jsonify(parameters)
         for document in files:
+            if (document.filename or '').lower().endswith('.xml'):
+                from src.services.project_xml import xml_pages
+                for fragment in xml_pages(document.stream):
+                    periods, extra = document_period(fragment)
+                    found.update(periods)
+                    additions.update(extra)
+                continue
             if not (document.filename or '').lower().endswith('.pdf'):
-                return jsonify({'detail': 'Поддерживаются только PDF'}), 400
-            found.update(pdf_indexes(document.stream))
+                return jsonify({'detail': 'Поддерживаются PDF и XML'}), 400
+            found.update(pdf_indexes(document.stream, additions))
     except Exception:
         logger.exception('Не удалось определить период в документе')
         return jsonify({'detail': 'Не удалось прочитать документы'}), 400
-    if parameters.get('index') or parameters.get('conflict'):
-        return jsonify(parameters)
-    return jsonify({**parameters, 'index': next(iter(found)) if len(found) == 1 else None, 'conflict': len(found) > 1})
+    if parameters.get('addition'):
+        additions.add(parameters['addition'])
+    return jsonify(index=next(iter(found)) if len(found) == 1 else None, conflict=len(found) > 1,
+                   addition=next(iter(additions)) if len(additions) == 1 else None,
+                   addition_conflict=bool(parameters.get('addition_conflict') or len(additions) > 1))
 
 
 @bp.route("/api/upload_ifc", methods=["POST"])
@@ -255,13 +282,13 @@ def upload_ifc():
         in: formData
         type: file
         required: false
-        description: Дополнительный PDF-файл ПОС (только для режима AI/ИИ) — из него
+        description: Дополнительный PDF/XML-файл ПОС (только для режима AI/ИИ) — из него
           извлекаются глобальные константы подбора работ
       - name: pzFile
         in: formData
         type: file
         required: false
-        description: Дополнительный PDF-файл пояснительной записки (только для
+        description: Дополнительный PDF/XML-файл пояснительной записки (только для
           режима AI/ИИ) — разбирается тем же пайплайном, что и ПОС; из него
           извлекаются глобальные константы, не найденные в IFC и ПОС
       - name: vorFile
@@ -275,7 +302,7 @@ def upload_ifc():
         in: formData
         type: file
         required: false
-        description: Дополнительный PDF-файл ПД (проектная документация, только
+        description: Дополнительный PDF/XML-файл ПД (проектная документация, только
           для режима AI/ИИ) — разбирается только текстовая часть; извлекаются
           характеристики элементов (класс бетона, прочность, пластичность,
           морозостойкость, водонепроницаемость)
@@ -341,6 +368,8 @@ def upload_ifc():
     is_ifc = filename_lower.endswith(".ifc")
     is_pdf = filename_lower.endswith(".pdf")
 
+    if not is_ifc and len(request.files.getlist('file')) > 1:
+        return _err(ErrorResponse(detail="Выберите один PDF или комплект IFC"), 400)
     if not is_ifc and not is_pdf:
         return _err(ErrorResponse(detail="Поддерживаются файлы .ifc и .pdf"), 400)
 
@@ -368,7 +397,19 @@ def upload_ifc():
 
     try:
         if is_ifc:
-            result = _get_manager().process_ifc(f, f.filename, processing_type)
+            uploads = request.files.getlist('file')
+            if len(uploads) > 1:
+                if processing_type == 'ARCH' or any(not (u.filename or '').lower().endswith('.ifc') for u in uploads):
+                    return _err(ErrorResponse(detail='Для комплекта КР нужны только IFC в режиме ЦС или ИИ'), 400)
+                for upload in uploads[1:]:
+                    upload.seek(0, 2)
+                    length = upload.tell()
+                    upload.seek(0)
+                    if not 0 < length <= max_size:
+                        return _err(ErrorResponse(detail='Пустой IFC или превышено 500 МБ на файл'), 400)
+                result = _get_manager().process_ifc(f, f.filename, processing_type, additional=uploads[1:])
+            else:
+                result = _get_manager().process_ifc(f, f.filename, processing_type)
             result["source_type"] = "ifc"
         else:
             # PDF: разбираем параметры легенды чертежа.
@@ -691,6 +732,12 @@ def check_model_result(session_id: str):
     )
 
 
+def _session_response(session):
+    data = public_session(session)
+    data['source_files'] = {label: name for label, (name, _) in source_files(session).items()}
+    return SessionFull(**data)
+
+
 @bp.route("/api/sessions", methods=["GET"])
 def list_sessions():
     """
@@ -751,10 +798,18 @@ def list_sessions():
             type: string
     """
     try:
-        _get_comparison_manager()  # Import legacy comparison sessions before listing history.
-        raw = _get_manager().list_sessions()
+        manager = _get_manager()
+        if request.args.get('view') != 'history' or os.path.isdir(os.path.join(manager.output_folder, 'comparisons')):
+            _get_comparison_manager()  # Import legacy comparison sessions before listing history.
+        raw = manager.list_sessions()
+        if request.args.get('view') == 'history':
+            for session in raw:
+                session.pop('selected_rows', None)
+                session.pop('construction_types', None)
+                session['can_resume'] = bool(SessionManager.interrupted_run(session))
+                session.pop('runs', None)
         # processing_type сессий и запусков приводим к публичным кодам CS/AI
-        sessions = [SessionFull(**public_session(s)) for s in raw]
+        sessions = [_session_response(s) for s in raw]
         return _ok(SessionListResponse(sessions=sessions, total=len(sessions)))
     except Exception as e:
         logger.error(f"Ошибка списка сессий: {e}", exc_info=True)
@@ -868,7 +923,31 @@ def get_session(session_id: str):
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
 
     manager.ensure_project_address(session_id)
-    return _ok(SessionFull(**public_session(manager.get(session_id))))
+    return _ok(_session_response(manager.get(session_id)))
+
+
+def _ifc_estimate_evidence(session, folder):
+    from src.services.typical_vor_documents import detect
+    documents = {kind: session[f'{kind}_file_path'] for kind in ('pos', 'pz', 'pd')
+                 if session.get(f'{kind}_file_path') and Path(session[f'{kind}_file_path']).is_file()}
+    return detect(folder / 'model.ifc', documents, folder)
+
+
+@bp.route('/api/session/<session_id>/moscow-zone', methods=['POST'])
+def moscow_zone(session_id):
+    from src.services.moscow_zone import locate
+    manager = _get_manager()
+    session = manager.get(session_id)
+    if not session or (session.get('owner') and session['owner'] != current_user.get_id()):
+        return jsonify(detail='Проект не найден'), 404
+    address = session.get('project_address')
+    if not address and session.get('source_type') == 'ifc':
+        manager.ensure_project_address(session_id)
+        address = (manager.get(session_id) or {}).get('project_address')
+    if not address and session.get('source_type') == 'ifc':
+        found = _ifc_estimate_evidence(session, Path(manager.output_folder) / session_id)
+        address = found.get('project_evidence', {}).get('address', {}).get('value')
+    return jsonify(address=address, **locate(address))
 
 
 @bp.route("/api/session/<session_id>", methods=["PATCH"])
@@ -878,11 +957,14 @@ def rename_session(session_id: str):
         return _err(ErrorResponse(detail="Передайте поле title с названием проекта"), 400)
     try:
         session = _get_manager().rename(session_id, payload["title"])
+    except OSError:
+        logger.exception('Не удалось сохранить изменения сессии %s', session_id)
+        return _err(ErrorResponse(detail='Не удалось сохранить историю'), 503)
     except ValueError as exc:
         return _err(ErrorResponse(detail=str(exc)), 400)
     except KeyError:
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
-    return _ok(SessionFull(**public_session(session)))
+    return _ok(_session_response(session))
 
 
 @bp.route("/api/session/<session_id>", methods=["DELETE"])
@@ -914,7 +996,13 @@ def delete_session(session_id: str):
     if not session_id:
         return _err(ErrorResponse(detail="ID сессии не указан"), 400)
 
-    ok = _get_manager().delete(session_id)
+    try:
+        ok = _get_manager().delete(session_id)
+    except SessionBusy as e:
+        return _err(ErrorResponse(detail=str(e)), 409)
+    except OSError:
+        logger.exception('Не удалось сохранить удаление сессии %s', session_id)
+        return _err(ErrorResponse(detail='Не удалось сохранить историю'), 503)
     if not ok:
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
 
@@ -977,11 +1065,13 @@ def restore_session(session_id: str):
     current_files = []
     current_run_id = s.get("current_run_id")
     current_run_floor_height = None
+    current_run = {}
     if current_run_id:
         runs = s.get("runs", [])
         for run in runs:
             if run.get("run_id") == current_run_id:
                 current_files = run.get("files", [])
+                current_run = run
                 current_run_floor_height = run.get("floor_height")
                 break
 
@@ -998,8 +1088,8 @@ def restore_session(session_id: str):
         files=current_files,
         construction_types=s.get("construction_types", {}),
         building_height=s.get("building_height"),
-        tsn_period_index=s.get("tsn_period_index"),
-        tsn_addition=s.get("tsn_addition"),
+        tsn_period_index=current_run.get("tsn_period_index", s.get("tsn_period_index")),
+        tsn_addition=current_run.get("tsn_addition", s.get("tsn_addition")),
         floor_height=current_run_floor_height,
         selected_rows_count=len(s.get("selected_rows", []) or []),
         source_type=s.get("source_type"),
@@ -1081,6 +1171,17 @@ def preview_excel(session_id: str):
     if not excel_path or not os.path.exists(excel_path):
         return _err(ErrorResponse(detail="Excel файл не найден"), 404)
 
+    def build():
+        return _build_preview(session_id, s, session_dir, search_dir, excel_path)
+
+    if s.get("source_type") != "ifc":
+        return build()
+    from .services.preview_cache import cached_preview
+    return cached_preview(Path(session_dir), Path(excel_path), s, build)
+
+
+def _build_preview(session_id, s, session_dir, search_dir, excel_path):
+    complete = True
     try:
         if excel_path.endswith(".csv"):
             df = pd.read_csv(excel_path)
@@ -1165,6 +1266,7 @@ def preview_excel(session_id: str):
                     if building_height:
                         break
     except Exception as e:
+        complete = False
         logger.warning(f"Не удалось прочитать высоту: {e}")
 
     # Высота основного этажа (режим ИИ) — строка «Высота основного этажа» листа высот
@@ -1186,6 +1288,7 @@ def preview_excel(session_id: str):
                 if floor_height is not None:
                     break
         except Exception as e:
+            complete = False
             logger.warning(f"Не удалось прочитать высоту этажа: {e}")
 
     # Карта материалов для группировки превью по материалу
@@ -1216,10 +1319,11 @@ def preview_excel(session_id: str):
                         "options": options,
                     }
         except Exception as e:
+            complete = False
             logger.warning(f"Не удалось построить карту материалов для превью: {e}", exc_info=True)
             materials_group_map = None
 
-    return _ok(PreviewResponse(
+    response = _ok(PreviewResponse(
         headers=headers,
         rows=rows,
         total_rows=len(df),
@@ -1235,6 +1339,9 @@ def preview_excel(session_id: str):
         mssk_code_map=get_mssk_code_map(),
         materials_group_map=materials_group_map,
     ))
+    if not complete:
+        response.cache_control.no_store = True
+    return response
 
 
 @bp.route("/api/session/<session_id>/works_constants", methods=["GET"])
@@ -1280,11 +1387,8 @@ def get_works_constants(session_id: str):
 
     if request.args.get('project_evidence') == '1':
         from pathlib import Path
-        from src.services.typical_vor_documents import detect
         folder = Path(_get_manager().output_folder) / session_id
-        documents = {kind: s.get(f'{kind}_file_path') for kind in ('pos', 'pz', 'pd')
-                     if s.get(f'{kind}_file_path') and Path(s[f'{kind}_file_path']).is_file()}
-        found = detect(folder / 'model.ifc', documents, folder)
+        found = _ifc_estimate_evidence(s, folder)
         evidence = found.get('project_evidence', {})
         run_dir = _vor_comparison_run_dir(str(folder), session_id)
         parameters_path = Path(run_dir) / 'Параметры_проекта_ВОР.json' if run_dir else None
@@ -1481,7 +1585,7 @@ def get_works_constants(session_id: str):
 @bp.route("/api/session/<session_id>/upload_pos", methods=["POST"])
 def upload_pos(session_id: str):
     """
-    Загрузка PDF-файла ПОС (проект организации строительства) для сессии
+    Загрузка PDF/XML-файла ПОС (проект организации строительства) для сессии
     (режим ИИ (AI), ранее АР).
     ---
     tags:
@@ -1498,7 +1602,7 @@ def upload_pos(session_id: str):
         in: formData
         type: file
         required: true
-        description: PDF-файл ПОС, максимум 500 МБ
+        description: PDF/XML-файл ПОС, максимум 500 МБ
     responses:
       200:
         description: Файл ПОС принят, фоновый разбор глобальных констант запущен
@@ -1513,7 +1617,7 @@ def upload_pos(session_id: str):
             message:
               type: string
       400:
-        description: Ошибка валидации (не PDF, не режим ИИ (AI) и т.п.)
+        description: Ошибка валидации (не PDF/XML, не режим ИИ (AI) и т.п.)
       404:
         description: Сессия не найдена
     """
@@ -1525,8 +1629,8 @@ def upload_pos(session_id: str):
     f = request.files["file"]
     if not f.filename:
         return _err(ErrorResponse(detail="Пустое имя файла"), 400)
-    if not f.filename.lower().endswith(".pdf"):
-        return _err(ErrorResponse(detail="Файл ПОС должен быть в формате PDF"), 400)
+    if not f.filename.lower().endswith((".pdf", ".xml")):
+        return _err(ErrorResponse(detail="Файл ПОС должен быть в формате PDF или XML"), 400)
 
     f.seek(0, 2)
     size = f.tell()
@@ -1550,7 +1654,7 @@ def upload_pos(session_id: str):
 @bp.route("/api/session/<session_id>/upload_pz", methods=["POST"])
 def upload_pz(session_id: str):
     """
-    Загрузка PDF-файла пояснительной записки (ПЗ) для сессии
+    Загрузка PDF/XML-файла пояснительной записки (ПЗ) для сессии
     (режим ИИ (AI), ранее АР).
     Разбирается тем же пайплайном и той же LLM, что и файл ПОС:
     из документа извлекаются глобальные константы подбора работ
@@ -1570,7 +1674,7 @@ def upload_pz(session_id: str):
         in: formData
         type: file
         required: true
-        description: PDF-файл пояснительной записки, максимум 500 МБ
+        description: PDF/XML-файл пояснительной записки, максимум 500 МБ
     responses:
       200:
         description: Файл ПЗ принят, фоновый разбор глобальных констант запущен
@@ -1585,7 +1689,7 @@ def upload_pz(session_id: str):
             message:
               type: string
       400:
-        description: Ошибка валидации (не PDF, не режим ИИ (AI) и т.п.)
+        description: Ошибка валидации (не PDF/XML, не режим ИИ (AI) и т.п.)
       404:
         description: Сессия не найдена
     """
@@ -1597,8 +1701,8 @@ def upload_pz(session_id: str):
     f = request.files["file"]
     if not f.filename:
         return _err(ErrorResponse(detail="Пустое имя файла"), 400)
-    if not f.filename.lower().endswith(".pdf"):
-        return _err(ErrorResponse(detail="Файл пояснительной записки должен быть в формате PDF"), 400)
+    if not f.filename.lower().endswith((".pdf", ".xml")):
+        return _err(ErrorResponse(detail="Файл пояснительной записки должен быть в формате PDF или XML"), 400)
 
     f.seek(0, 2)
     size = f.tell()
@@ -1693,7 +1797,7 @@ def upload_vor(session_id: str):
 @bp.route("/api/session/<session_id>/upload_pd", methods=["POST"])
 def upload_pd(session_id: str):
     """
-    Загрузка PDF-файла ПД (проектная документация) для сессии
+    Загрузка PDF/XML-файла ПД (проектная документация) для сессии
     (режим ИИ (AI), ранее АР).
     Разбирается только текстовая часть (графические/альбомные страницы
     пропускаются): извлекаются характеристики элементов (класс бетона,
@@ -1714,7 +1818,7 @@ def upload_pd(session_id: str):
         in: formData
         type: file
         required: true
-        description: PDF-файл проектной документации, максимум 500 МБ
+        description: PDF/XML-файл проектной документации, максимум 500 МБ
     responses:
       200:
         description: Файл ПД принят, фоновый разбор запущен
@@ -1729,7 +1833,7 @@ def upload_pd(session_id: str):
             message:
               type: string
       400:
-        description: Ошибка валидации (не PDF, не режим ИИ (AI) и т.п.)
+        description: Ошибка валидации (не PDF/XML, не режим ИИ (AI) и т.п.)
       404:
         description: Сессия не найдена
     """
@@ -1741,8 +1845,8 @@ def upload_pd(session_id: str):
     f = request.files["file"]
     if not f.filename:
         return _err(ErrorResponse(detail="Пустое имя файла"), 400)
-    if not f.filename.lower().endswith(".pdf"):
-        return _err(ErrorResponse(detail="Файл ПД должен быть в формате PDF"), 400)
+    if not f.filename.lower().endswith((".pdf", ".xml")):
+        return _err(ErrorResponse(detail="Файл ПД должен быть в формате PDF или XML"), 400)
 
     f.seek(0, 2)
     size = f.tell()
@@ -1894,12 +1998,12 @@ def preview_result(session_id: str, filename: str):
                 from openpyxl import load_workbook
                 workbook = load_workbook(path, read_only=True, data_only=True)
                 try:
-                    sheet = workbook["Смета по перечню"]
+                    sheet = workbook.worksheets[0]
                     header = next((i for i, row in enumerate(sheet.iter_rows(max_row=40, values_only=True))
                                    if "Поправочные коэффициенты" in row), 15)
                 finally:
                     workbook.close()
-                df = pd.read_excel(path, sheet_name="Смета по перечню", header=header)
+                df = pd.read_excel(path, sheet_name=0, header=header)
             else:
                 df = pd.read_excel(path)
         elif path.endswith(".json"):
@@ -2106,6 +2210,29 @@ def download_file(session_id: str, filename: str):
     return send_file(path, as_attachment=True, download_name=name, mimetype="application/octet-stream")
 
 
+@bp.route("/api/session/<session_id>/download_sources", methods=["GET"])
+def download_sources(session_id):
+    manager = _get_manager()
+    session = manager.get(session_id)
+    if not session:
+        return _err(ErrorResponse(detail="Сессия не найдена"), 404)
+    items = source_files(session)
+    root = Path(manager.output_folder).resolve()
+    folder = root / session_id
+    if not items or folder.resolve().parent != root or folder.is_symlink():
+        return _err(ErrorResponse(detail="Исходные файлы не найдены"), 404)
+    with ExitStack() as stack:
+        try:
+            opened = open_sources(stack, folder, items)
+        except OSError:
+            return _err(ErrorResponse(detail="Часть исходных файлов недоступна на сервере"), 404)
+        response = Response(stream_zip(opened), mimetype="application/zip")
+        response.headers.set("Content-Disposition", "attachment", filename=f"sources_{session_id[:8]}.zip")
+        response.headers["Cache-Control"] = "private, no-store"
+        response.call_on_close(stack.pop_all().close)
+        return response
+
+
 @bp.route("/api/session/<session_id>/download_all", methods=["GET"])
 def download_all(session_id: str):
     """
@@ -2149,7 +2276,8 @@ def download_all(session_id: str):
     if not files:
         return _err(ErrorResponse(detail="Нет файлов для скачивания"), 404)
 
-    buf = io.BytesIO()
+    import tempfile
+    buf = tempfile.TemporaryFile()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in files:
             fp = f.get("path")
@@ -2163,15 +2291,31 @@ def download_all(session_id: str):
                     logger.warning(f"Ошибка добавления файла в архив {fname}: {e}")
 
     if buf.tell() == 0:
+        buf.close()
         return _err(ErrorResponse(detail="Не удалось создать архив"), 500)
 
     buf.seek(0)
-    return send_file(
+    response = send_file(
         buf,
         mimetype="application/zip",
         as_attachment=True,
         download_name=f"session_{session_id[:8]}.zip",
     )
+    response.call_on_close(buf.close)
+    return response
+
+
+def _run_period(data):
+    if 'tsnPeriodIndex' not in data:
+        return None
+    period = str(data.get('tsnPeriodIndex') or '').strip()
+    addition = str(data.get('tsnAddition') or '').strip()
+    if period and (not period.isascii() or not period.isdigit() or not 1 <= int(period) <= 999999):
+        raise ValueError('Некорректный индекс периода ТСН')
+    if addition and (not addition.isascii() or not addition.isdigit() or not 1 <= int(addition) <= 999):
+        raise ValueError('Некорректное дополнение ТСН')
+    return dict(tsn_period_index=int(period) if period else None,
+                tsn_addition=int(addition) if addition else None)
 
 
 def _estimate_conditions(data, session_id):
@@ -2200,7 +2344,18 @@ def _estimate_conditions(data, session_id):
         raise ValueError('Некорректное подтверждение условий проекта')
     parameters['sources'] = {key: evidence[key] for key in ('work_conditions', 'budget_funding', 'conditions_notice')
                              if key not in confirmed and parameters[key] and key in evidence and evidence[key].get('value') == parameters[key]}
+    if 'construction_kind' in evidence:
+        parameters['sources']['construction_kind'] = evidence['construction_kind']
     return parameters
+
+
+@bp.route("/api/session/<session_id>/resume", methods=["POST"])
+def resume_ifc_run(session_id):
+    try:
+        _get_manager().resume_run(session_id)
+    except (SessionBusy, ValueError) as exc:
+        return _err(ErrorResponse(detail=str(exc)), 409)
+    return jsonify(status='processing'), 202
 
 
 @bp.route("/api/session/<session_id>/select_rows", methods=["POST"])
@@ -2359,19 +2514,10 @@ def select_rows(session_id: str):
             validated_codes[str(int_key)] = str(value).strip()
         row_material_codes = validated_codes
 
-    if 'tsnPeriodIndex' in data:
-        period_text = str(data.get('tsnPeriodIndex') or '').strip()
-        addition_text = str(data.get('tsnAddition') or '').strip()
-        if period_text and (not period_text.isascii() or not period_text.isdigit() or not 1 <= int(period_text) <= 999999):
-            return _err(ErrorResponse(detail='Некорректный индекс периода ТСН'), 400)
-        if addition_text and (not addition_text.isascii() or not addition_text.isdigit() or not 1 <= int(addition_text) <= 999):
-            return _err(ErrorResponse(detail='Некорректное дополнение ТСН'), 400)
-        _get_manager()._update(session_id, tsn_period_index=int(period_text) if period_text else None,
-                               tsn_addition=int(addition_text) if addition_text else None)
-
     logger.info(f"select_rows: session={session_id}, строк={len(row_indices)}, тип={processing_type}")
 
     try:
+        period = _run_period(data)
         project_conditions = _estimate_conditions(data, session_id)
         result = _get_manager().select_rows(
             session_id,
@@ -2385,12 +2531,17 @@ def select_rows(session_id: str):
             global_constants,
             floor_height,
             row_material_codes,
-            project_conditions
+            project_conditions, period=period
         )
         # В ответе клиенту отдаём публичный код режима (CS/AI)
         if "processing_type" in result:
             result["processing_type"] = to_public_type(result["processing_type"])
         return _ok(SelectRowsResponse(**result))
+    except SessionBusy as e:
+        return _err(ErrorResponse(detail=str(e)), 409)
+    except OSError:
+        logger.exception('Не удалось сохранить запуск сессии %s', session_id)
+        return _err(ErrorResponse(detail='Не удалось сохранить запуск'), 503)
     except KeyError:
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
     except ValueError as e:
@@ -2520,19 +2671,10 @@ def new_run(session_id: str):
             validated_codes[str(int_key)] = str(value).strip()
         row_material_codes = validated_codes
 
-    if 'tsnPeriodIndex' in data:
-        period_text = str(data.get('tsnPeriodIndex') or '').strip()
-        addition_text = str(data.get('tsnAddition') or '').strip()
-        if period_text and (not period_text.isascii() or not period_text.isdigit() or not 1 <= int(period_text) <= 999999):
-            return _err(ErrorResponse(detail='Некорректный индекс периода ТСН'), 400)
-        if addition_text and (not addition_text.isascii() or not addition_text.isdigit() or not 1 <= int(addition_text) <= 999):
-            return _err(ErrorResponse(detail='Некорректное дополнение ТСН'), 400)
-        _get_manager()._update(session_id, tsn_period_index=int(period_text) if period_text else None,
-                               tsn_addition=int(addition_text) if addition_text else None)
-
     logger.info(f"new_run: session={session_id}, строк={len(row_indices)}, тип={processing_type}")
 
     try:
+        period = _run_period(data)
         project_conditions = _estimate_conditions(data, session_id)
         result = _get_manager().new_run(
             session_id,
@@ -2545,12 +2687,17 @@ def new_run(session_id: str):
             global_constants,
             floor_height,
             row_material_codes,
-            project_conditions
+            project_conditions, period=period
         )
         # В ответе клиенту отдаём публичный код режима (CS/AI)
         if "processing_type" in result:
             result["processing_type"] = to_public_type(result["processing_type"])
         return _ok(NewRunResponse(**result))
+    except SessionBusy as e:
+        return _err(ErrorResponse(detail=str(e)), 409)
+    except OSError:
+        logger.exception('Не удалось сохранить запуск сессии %s', session_id)
+        return _err(ErrorResponse(detail='Не удалось сохранить запуск'), 503)
     except KeyError:
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
     except ValueError as e:
@@ -2586,11 +2733,7 @@ def list_runs(session_id: str):
     if s:
         current_run_id = s.get("current_run_id")
 
-    # Логируем для отладки
-    logger.info(f"Runs для сессии {session_id}:")
-    logger.info(f"  всего={len(runs)}, current_run_id={current_run_id}")
-    for run in runs:
-        logger.info(f"  Run: {json.dumps(run, ensure_ascii=False, default=str)[:200]}")
+    logger.debug("Runs для сессии %s: всего=%d, current_run_id=%s", session_id, len(runs), current_run_id)
 
     # processing_type запусков — в публичных кодах CS/AI
     return _ok(RunsListResponse(
@@ -2631,6 +2774,9 @@ def switch_run(session_id: str, run_id: str):
         if "processing_type" in result:
             result["processing_type"] = to_public_type(result["processing_type"])
         return _ok(RunSwitchResponse(**result))
+    except OSError:
+        logger.exception('Не удалось сохранить изменения сессии %s', session_id)
+        return _err(ErrorResponse(detail='Не удалось сохранить историю'), 503)
     except KeyError:
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
     except ValueError as e:
@@ -3183,12 +3329,12 @@ def export_session_estimate(session_id):
             folder = Path(base)
             documents = {kind: session.get(f'{kind}_file_path') for kind in ('pos', 'pz', 'pd')
                          if session.get(f'{kind}_file_path') and Path(session[f'{kind}_file_path']).is_file()}
-            evidence = detect(folder / 'model.ifc', documents, folder).get('project_evidence', {})
+            evidence = detect(folder / 'model.ifc', documents, folder, analyze_conditions=True)['project_evidence']
             confirmed = request.args.getlist('confirmed')
             if any(key not in parameters for key in confirmed):
                 raise ValueError('Некорректное подтверждение условий проекта')
-            parameters['sources'] = {key: evidence[key] for key in ('work_conditions', 'budget_funding', 'conditions_notice')
-                                     if key not in confirmed and parameters[key] and key in evidence and evidence[key].get('value') == parameters[key]}
+            from src.services.estimate_conditions import apply_conditions
+            apply_conditions(parameters, evidence, confirmed)
             (Path(run_dir) / 'Параметры_проекта_ВОР.json').write_text(json.dumps(parameters, ensure_ascii=False), encoding='utf-8')
         result = estimate_export.build_periods(run_dir, period_index, addition=int(addition_text) if addition_text else None,
             project_name=session.get("ifc_file_name") or session.get("original_filename") or "",
@@ -3390,7 +3536,7 @@ def session_final_report(session_id):
         if not isinstance(data, dict):
             return jsonify(detail='Некорректные данные итогового отчёта'), 400
         if request.path.endswith('/export'):
-            output = final_report.export(folder, data.get('rowIds'), data.get('tolerances'))
+            output = final_report.export(folder, data.get('rowIds'), data.get('tolerances'), data.get('showEmpty') is True)
             return send_file(output, as_attachment=True, download_name='Итоговый_отчёт.xlsx',
                              mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         if not all(isinstance(data.get(k), str) for k in ('rowId','decision')) or not isinstance(data.get('reason', 'none'), str):
@@ -3401,7 +3547,7 @@ def session_final_report(session_id):
 
 
 def _pd_find_docs(session_id):
-    """Ищем PDF сессии: ПОС и ПЗ."""
+    """Ищем документы сессии: ПОС и ПЗ."""
     import glob
     mgr = _get_manager()
     dirs = [os.path.join(mgr.output_folder, session_id)]
@@ -3412,18 +3558,20 @@ def _pd_find_docs(session_id):
     for d in dirs:
         pdfs += glob.glob(os.path.join(d, "**", "*.pdf"), recursive=True)
         pdfs += glob.glob(os.path.join(d, "**", "*.PDF"), recursive=True)
+        pdfs += glob.glob(os.path.join(d, "**", "*.[xX][mM][lL]"), recursive=True)
     for root in ("/app/uploads", "/app/outputs"):
         for f in glob.glob(os.path.join(root, "**", "*.pdf"), recursive=True):
             if session_id in f and f not in pdfs:
                 pdfs.append(f)
-    pos = pz = None
+    session = mgr.get(session_id) or {}
+    pos, pz = session.get('pos_file_path'), session.get('pz_file_path')
     for f in pdfs:
         n = os.path.basename(f).lower()
         if pos is None and ("пос" in n or "pos" in n):
             pos = f
         elif pz is None and ("пз" in n or "pz" in n or "пояснит" in n):
             pz = f
-    rest = [f for f in pdfs if f not in (pos, pz)]
+    rest = [f for f in pdfs if f not in (pos, pz) and f.lower().endswith(".pdf")]
     if pz is None and rest:
         pz = rest[0]
     return pos, pz, pdfs
@@ -3846,17 +3994,17 @@ def vor_generation():
         in: formData
         type: file
         required: false
-        description: ПОС (PDF/XLSX)
+        description: ПОС (PDF/XML/XLSX)
       - name: pz
         in: formData
         type: file
         required: false
-        description: ПЗ (PDF/XLSX)
+        description: ПЗ (PDF/XML/XLSX)
       - name: pd
         in: formData
         type: file
         required: false
-        description: ПД (PDF/XLSX)
+        description: ПД (PDF/XML/XLSX)
     responses:
       200:
         description: Список задач формирования ВОР
@@ -3964,8 +4112,8 @@ def start_typical_vor_estimate():
     for key, label in (('pos', 'ПОС'), ('pz', 'ПЗ'), ('pd', 'ПД')):
         document = request.files.get(key)
         if document and document.filename:
-            if Path(document.filename).suffix.lower() != '.pdf':
-                return jsonify({'detail': f'Файл {label} должен быть в формате PDF'}), 400
+            if Path(document.filename).suffix.lower() not in ('.pdf', '.xml'):
+                return jsonify({'detail': f'Файл {label} должен быть в формате PDF или XML'}), 400
             documents[key] = document
     height_text = request.form.get('building_height_m', '').strip().replace(',', '.')
     try:
@@ -4005,7 +4153,7 @@ def start_typical_vor_estimate():
         customer.save(customer_path)
     document_paths = {}
     for key, document in documents.items():
-        document_paths[key] = folder / f'{key}.pdf'
+        document_paths[key] = folder / (key + Path(document.filename).suffix.lower())
         document.save(document_paths[key])
     owner = current_user.get_id()
     session = {'session_id': job_id, 'session_type': 'typical_vor_estimate',
@@ -4017,7 +4165,7 @@ def start_typical_vor_estimate():
                'customer_estimate_name': customer.filename if customer_path else None}
     with manager._state_lock:
         manager._sessions[job_id] = session
-        manager._save()
+        manager._save(job_id)
 
     def run():
         try:
@@ -4028,19 +4176,31 @@ def start_typical_vor_estimate():
                 parse(document_paths, folder, progress=lambda message: manager._update(job_id, progress_message=message))
             if prepare_only:
                 from src.services.typical_vor_documents import detect
-                manager._update(job_id, progress=90, progress_message='Определение высоты и периода')
-                detected = detect(source, document_paths, folder)
+                manager._update(job_id, progress=90, progress_message='Проверка условий строительства, высоты и периода')
+                detected = detect(source, document_paths, folder, analyze_conditions=True)
                 if customer_path:
                     from src.services.tsn_period import estimate_parameters
                     with customer_path.open('rb') as stream:
                         parameters = estimate_parameters(stream, customer_path.name)
-                    detected.update(period_index=parameters['index'], addition=parameters['addition'],
-                                    period_source='смета заказчика' if parameters['index'] else 'в смете заказчика не найден',
-                                    addition_conflict=parameters['addition_conflict'], period_conflict=parameters['conflict'])
+                    if parameters['index'] or parameters['conflict']:
+                        detected.update(period_index=parameters['index'], period_conflict=parameters['conflict'],
+                                        period_source='смета заказчика' if parameters['index'] else 'разные индексы в смете',
+                                        addition=None, addition_conflict=False)
+                    if parameters['addition'] or parameters['addition_conflict']:
+                        detected.update(addition=parameters['addition'], addition_conflict=parameters['addition_conflict'])
+                if detected.get('period_index') and not detected.get('addition') and not detected.get('addition_conflict'):
+                    from src.services.tsn_period import catalog_addition
+                    detected['addition'] = catalog_addition(detected['period_index'])
                 manager._update(job_id, status='awaiting_input', progress=100,
                                 progress_message='Документы обработаны. Проверьте параметры.', detected=detected)
                 return
-            result = build(source, folder / 'result', period_index=period_index,
+            conditions = {}
+            if document_paths:
+                from src.services.typical_vor_documents import detect
+                from src.services.estimate_conditions import apply_conditions
+                detected = detect(source, document_paths, folder, analyze_conditions=True)
+                apply_conditions(conditions, detected['project_evidence'])
+            result = build(source, folder / 'result', period_index=period_index, project_conditions=conditions,
                            progress=lambda value, message: manager._update(job_id, progress=value, progress_message=message),
                            **({'building_height_m': building_height_m} if building_height_m is not None else {}))
             target = Path(result['file'])
@@ -4071,15 +4231,15 @@ def typical_vor_estimate_status(job_id):
     if detected and 'height_candidates' not in detected:
         from src.services.typical_vor_documents import height_candidates
         detected = {**detected, 'height_candidates': height_candidates(Path(manager.output_folder) / job_id)}
-    if detected and detected.get('evidence_version') != 2 and status != 'processing':
+    if detected and detected.get('evidence_version') != 5 and status != 'processing':
         folder = Path(manager.output_folder) / job_id
         source = next((path for path in (folder/'vor.xlsx', folder/'vor.pdf') if path.is_file()), None)
-        documents = {key: folder / (key + '.pdf') for key in ('pos', 'pz', 'pd') if (folder / (key + '.pdf')).is_file()}
+        documents = {key: folder / (key + ext) for key in ('pos', 'pz', 'pd') for ext in ('.pdf', '.xml') if (folder / (key + ext)).is_file()}
         if source:
             try:
                 from src.services.typical_vor_documents import detect
                 refreshed = detect(source, documents, folder)
-                detected = {**detected, 'project_evidence': refreshed.get('project_evidence', detected.get('project_evidence', {})), 'evidence_version': 2}
+                detected = {**detected, 'project_evidence': refreshed.get('project_evidence', detected.get('project_evidence', {})), 'evidence_version': 5}
                 manager._update(job_id, detected=detected)
             except Exception:
                 logger.exception('Не удалось восстановить основания из проектных документов')
@@ -4087,7 +4247,7 @@ def typical_vor_estimate_status(job_id):
                     'missing_codes': job.get('missing_codes', []), 'estimate_warnings': job.get('estimate_warnings', 0), 'period': period,
                     'report_error': job.get('report_error'),
                     'progress': job.get('progress', 0), 'progress_message': job.get('progress_message', ''),
-                    'detected': detected, 'source_name': job.get('ifc_file_name'),
+                    'detected': detected, 'title': job.get('title'), 'source_name': job.get('ifc_file_name'),
                     'parameters': job.get('estimate_parameters', {}), 'customer_estimate_name': job.get('customer_estimate_name'),
                     'documents': job.get('uploaded_documents') or {key: key.upper() + '.pdf' for key in ('pos', 'pz', 'pd')
                         if (Path(manager.output_folder) / job_id / (key + '.pdf')).is_file()}})
@@ -4138,10 +4298,9 @@ def calculate_typical_vor_estimate(job_id):
                                             'period_index': int(raw_index) if raw_index else None,
                                             'addition': int(raw_addition) if raw_addition else None,
                                             'location_zone': location_zone, **project_conditions})
-        manager._save()
+        saved_parameters = current['estimate_parameters']
+        manager._save(job_id)
     evidence = (job.get('detected') or {}).get('project_evidence') or {}
-    project_conditions['sources'] = {key: evidence[key] for key, value in project_conditions.items()
-                                     if value and isinstance(evidence.get(key), dict) and evidence[key].get('value') == value}
     folder = Path(manager.output_folder) / job_id
     source = next((p for p in (folder/'vor.xlsx', folder/'vor.pdf') if p.is_file()), None)
     def run():
@@ -4149,6 +4308,19 @@ def calculate_typical_vor_estimate(job_id):
             from src.services.typical_vor_estimate import build
             if source is None:
                 raise ValueError('Исходная ВОР не найдена')
+            from src.services.estimate_conditions import apply_conditions
+            from src.services.typical_vor_documents import detect
+            documents = {key: folder / (key + ext) for key in ('pos', 'pz', 'pd')
+                         for ext in ('.pdf', '.xml') if (folder / (key + ext)).is_file()}
+            facts = evidence
+            project_conditions['sources'] = {k: v for k, v in evidence.items()
+                                              if v.get('inferred') and project_conditions.get(k) == v.get('value')}
+            if documents:
+                manager._update(job_id, progress_message='Проверка условий по ПОС, ПЗ и ПД')
+                facts = detect(source, documents, folder, analyze_conditions=True)['project_evidence']
+            apply_conditions(project_conditions, facts)
+            manager._update(job_id, detected={**(job.get('detected') or {}), 'project_evidence': facts},
+                            estimate_parameters={**saved_parameters, **project_conditions})
             result = build(source, folder/'result', period_index=int(raw_index) if raw_index else None,
                            building_height_m=height, location_zone=location_zone, project_conditions=project_conditions,
                            addition=int(raw_addition) if raw_addition else None,

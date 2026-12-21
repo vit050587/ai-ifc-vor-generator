@@ -14,6 +14,10 @@ def _family(row):
     group = row.get('elementGroup', '')
     # Pits may use the foundation template, but are a separate construction.
     # Inspect the actual group before its broader template subsection.
+    if 'по грунту' in group.lower():
+        return 'ground_slab'
+    if 'под лифт' in group.lower():
+        return 'lift_foundation'
     if re.search(r'приям', group, re.I):
         return 'pit'
     # The completed VOR subsection retains the builder's construction kind.
@@ -24,6 +28,10 @@ def _family(row):
 
 
 def _unknown_breakdown(row):
+    if re.search(r'сечение\s+(?:в\s+вор\s+(?:заказчика|проекта)\s+)?не\s+указано', row.get('elementGroup',''), re.I):
+        return True
+    if re.search(r'сечением\s*—', row.get('elementGroup',''), re.I):
+        return True
     return not from_row(row) and bool(re.search(r'толщин.*—|площадью\s*—|без распределения по геометрии',row.get('elementGroup',''),re.I))
 
 
@@ -127,6 +135,13 @@ def add_totals(rows, generated, customer):
                 previous = [v for v in upper_limits[key[:-1]] if v<spec['high']]
                 if previous: return dict(spec,mode='band',low=max(previous))
             return spec
+        if (kind == 'wall' and 'опалубк' in theirs[0]['work'].lower()
+                and any(_unknown_breakdown(r) for r in theirs)
+                and all(not from_row(r) or from_row(r)['mode']=='exact' for r in theirs)):
+            result = _aggregate(rows, ours, theirs, kind)
+            if result:
+                additions.append(result)
+            continue
         target_groups = defaultdict(list)
         for row in theirs:
             spec = from_row(row)

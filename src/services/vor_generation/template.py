@@ -281,7 +281,7 @@ def with_kind(rows, kind):
 
 def render_template(output_rows: List[OutputRow], path: str = None,
                     sheet_name: str = DEFAULT_SHEET, output_path: str = None, stair_rows=None,
-                    stair_control=None, stair_elements=None) -> str:
+                    stair_control=None, stair_elements=None, allocation_rows=None) -> str:
     """Записывает заполненный ВОР в копию шаблона.
 
     Структура листа (заголовки, порядок разделов, форматирование) сохраняется:
@@ -415,6 +415,9 @@ def render_template(output_rows: List[OutputRow], path: str = None,
     if stair_elements is not None:
         from .stair_report import write_elements
         write_elements(out, stair_elements)
+    if allocation_rows is not None:
+        from .allocation import write_control
+        write_control(out, ws, allocation_rows, output_rows, FIRST_DATA_ROW)
     from ..workbook_notes import move_notes
     move_notes(out)
     out.save(output_path)

@@ -1,6 +1,7 @@
 """Recover face areas for legacy architecture runs that used total mesh surface."""
 import json
 import math
+import re
 from pathlib import Path
 
 
@@ -91,3 +92,136 @@ def recover(root, session, entries):
         except OSError:
             pass
     return output
+
+
+def covering_area(row):
+    """Only use a measured solid, never the bounding box volume."""
+    volume = _number(row.get('QTO_geom::Объём_м3'))
+    depth = _number(row.get('Свойство::IfcMaterialLayer::LayerThickness'))
+    scale = _number(row.get('АР_Масштаб_длины_IFC_в_метры'))
+    if not (volume and depth and scale):
+        return None
+    depth *= scale
+    # A folded sheet has two skins plus narrow edges. Reject solid proxies.
+    surface = _number(row.get('QTO_bbox::Площадь_поверхности_м2'))
+    if surface and depth <= .005 and .97 <= 2 * volume / (depth * surface) <= 1.001:
+        return volume / depth
+
+
+def face_area(element, row):
+    import ifcopenshell.geom
+    import numpy as np
+    from shapely import polygons, union_all
+    shape = ifcopenshell.geom.create_shape(ifcopenshell.geom.settings(), element)
+    vertices = np.asarray(shape.geometry.verts).reshape(-1, 3)
+    if row.get('PredefinedType') == 'CLADDING':
+        depth = _number(row.get('Свойство::IfcMaterialLayer::LayerThickness'))
+        scale = _number(row.get('АР_Масштаб_длины_IFC_в_метры'))
+        if not depth or not scale:
+            return None
+        axes = np.flatnonzero(np.isclose(np.ptp(vertices, axis=0), depth * scale, atol=1e-6))
+        if len(axes) != 1:
+            return None
+        vertices = np.delete(vertices, axes[0], axis=1)
+    else:
+        vertices = vertices[:, :2]
+    triangles = vertices[np.asarray(shape.geometry.faces).reshape(-1, 3)]
+    return _number(union_all(polygons(triangles)).area)
+
+
+def sheet_quantity(members, materials):
+    """Measure folded sheets using model thickness, never nominal stock thickness."""
+    areas = []
+    thickness_warning = False
+    if not members or len(members) != len(materials):
+        return None, 'Не удалось проверить материалы всех элементов покрытия.'
+    for member, material in zip(members, materials):
+        row = member['row']
+        labels = [str(v) for k, v in row.items() if k.split('::')[-1] in
+                  ('MGE_Name', 'MGE_Material', 'MGE_CoveringType', 'Material', 'Материал')]
+        text = ' '.join([material, *labels]).lower()
+        if 'алюмин' in text:
+            return None, 'IFC указывает алюминий. Проверить материал до применения расценки на оцинкованную сталь.'
+        if not re.search(r'оцинкованн\w*\s+стал|стал\w*\s+оцинкованн', text) or re.search(
+                r'не[ -]?оцинкован|без оцинков', text):
+            return None, 'Не подтверждена оцинкованная сталь для каждого элемента. Проверить спецификацию покрытия.'
+        area = covering_area(row)
+        if not area:
+            return None, 'Геометрия не подтверждает площадь листа. Требуется развёртка покрытия.'
+        areas.append(area)
+        nominal = re.search(r'оцинкованн\w*\s+стал\w*\s+(\d+(?:[.,]\d+)?)\s*мм', text)
+        if nominal:
+            depth = float(row['Свойство::IfcMaterialLayer::LayerThickness']) * float(row['АР_Масштаб_длины_IFC_в_метры']) * 1000
+            thickness_warning |= not math.isclose(float(nominal[1].replace(',', '.')), depth, abs_tol=.001)
+    origin = 'Сумма площадей развёртки по элементам IFC (объём / толщина модели)'
+    if thickness_warning:
+        origin += '. Проверить толщину листа — в названии и геометрии IFC она различается'
+    return sum(areas), origin
+
+
+def _check_sheets(works, members, elements):
+    from ifcopenshell.util.element import get_material
+    materials = [str(getattr(get_material(el, should_skip_usage=True), 'Name', '') or '') for el in elements]
+    area, note = sheet_quantity(members, materials)
+    for work in works:
+        work.pop('export_quantity', None)
+        work.pop('export_quantity_source', None)
+        work['quantity'] = {}
+        work['architecture_quantity_sources'] = {}
+        work['quantityStatus'] = 'missing_data'
+        work['quantity_note'] = note
+        if area:
+            from .ai_selection import apply_quantity
+            work['architecture_operation']['quantity_basis'] = 'area'
+            apply_quantity(work, {}, {'area_m2': area, '_sources': {'area_m2': note}}, len(members))
+
+
+def fill_areas(folder, entries, payloads):
+    from .ai_selection import apply_quantity
+    model = None
+    for entry in entries:
+        if entry['element'].get('ifc_class') != 'IfcCovering':
+            continue
+        q = entry.setdefault('group_quantity', {})
+        sheets = [w for w in entry['selected_works'] if str(w.get('pressmark')).startswith('3.12-14-')
+                  and 'оцинкован' in str(w.get('title')).lower()]
+        works = [w for w in entry['selected_works'] if w not in sheets and
+                 (w.get('architecture_operation') or {}).get('quantity_basis') in ('area', 'layer_volume')]
+        if not sheets and (not works or _number(q.get('area_m2'))):
+            continue
+        # A supplied plan area is not proof of developed area. Fail closed even on missing IFC.
+        if sheets:
+            _check_sheets(sheets, [], [])
+        indices = entry.get('source_indices') or []
+        if not indices or any(i < 0 or i >= len(payloads) for i in indices):
+            continue
+        members = [payloads[i]['element'] for i in indices]
+        ids = {e.get('global_id') for e in members}
+        if len(ids) != len(indices) or None in ids or members[0]['global_id'] != entry['element'].get('global_id'):
+            continue
+        projection = works and not _number(q.get('area_m2')) and all(
+            e.get('predefined_type') in ('FLOORING', 'CLADDING') for e in members)
+        if not (projection or sheets):
+            continue
+        paths = list((Path(folder).parent / 'original').glob('*.[iI][fF][cC]'))
+        if len(paths) != 1:
+            continue
+        import ifcopenshell
+        from shapely.errors import GEOSException
+        try:
+            if model is None:
+                model = ifcopenshell.open(str(paths[0]))
+            elements = [model.by_guid(e['global_id']) for e in members]
+            if sheets:
+                _check_sheets(sheets, members, elements)
+            if not projection:
+                continue
+            areas = [face_area(el, e['row']) for el, e in zip(elements, members)]
+        except (RuntimeError, ValueError, OSError, GEOSException):
+            continue
+        if not all(areas):
+            continue
+        q['area_m2'] = sum(areas)
+        q.setdefault('_sources', {})['area_m2'] = f'проекция на плоскость покрытия IFC с объединением граней ({len(areas)} эл., {sum(areas):.6f} м²)'
+        for work in works:
+            apply_quantity(work, payloads[indices[0]], q, len(indices))

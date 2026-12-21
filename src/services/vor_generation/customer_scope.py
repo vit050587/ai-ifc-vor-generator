@@ -33,6 +33,9 @@ def assign_subsections(rows, template_rows):
             row = replace(row, kind=kind)
         names = candidates.get((kind, row.part), set())
         text = context.lower()
+        if kind == 'pile':
+            from .mapping import driven_pile
+            text = 'забивные' if driven_pile(row.name) else text + ' ' + row.name.lower()
         if kind == 'seam':
             from .mapping import detect_kind
             text = next((piece.lower() for piece in reversed(context.split(' / '))
@@ -59,6 +62,32 @@ def assign_subsections(rows, template_rows):
     return result
 
 
+def _template_analogue(row, template_rows):
+    """Route a leftover measure without changing its original scope or units."""
+    name = row.name.lower()
+    context = (row.external_scope + ' ' + row.source_context + ' ' + row.section).lower()
+    parking = 'автостоян' in context or 'паркинг' in context
+    match = None
+    if re.search('блок вентиляцион|вентблок', name) and not re.search('креплен|закладн', name):
+        match = 'вентблок'
+    elif re.search('герметизац.*стык|вилатерм', name):
+        match = 'герметизац'
+    elif parking and 'рамп' in name and 'песчан' in name:
+        match = 'засыпк'
+    elif parking and re.search('опалубк|бетон класса', name) and not re.search('фундамент|подготовк|термовкладыш', name):
+        if re.search('пилон|колонн', name):
+            match = 'колонн'
+        elif 'стен' in name:
+            match = 'стены'
+        elif re.search('плит.*покрыти|опалубка покрытия', name):
+            match = 'плиты перекрытия'
+    elif 'засыпк' in name and 'песк' in name and 'лестнич' in context:
+        match = 'засыпк'
+    if match:
+        return next((r for r in template_rows if r.kind == 'work' and r.parking == parking
+                     and match in (r.subsection or '').lower() and (not parking or r.part == (row.part or 'underground'))), None)
+
+
 def preserve_remaining(output, rows, template_rows, reference, *, generated=False):
     """Keep quantities the template cannot express in their original source scope.
 
@@ -74,8 +103,16 @@ def preserve_remaining(output, rows, template_rows, reference, *, generated=Fals
     sample = next(item for item in template_rows if item.kind == 'work')
     buckets = {}
     for row in remaining:
-        if row.kind in ('insulation', 'seam'):
-            continue  # copy_auxiliary owns these facts and their template matching.
+        if generated and row.kind in ('insulation', 'seam'):
+            continue  # Keep unmatched layers only in the project workbook.
+        analogue = _template_analogue(row, template_rows)
+        if analogue:
+            from .source_totals import insert
+            body = OutputRow(analogue.index, label=analogue.number, name_override=row.name,
+                             volume=None if generated else row.volume, justification=row.model_reason or reference,
+                             extra={3:row.unit,7:None,8:None})
+            insert(output, template_rows, analogue, row.source_context or row.section, [body])
+            continue
         key = (row.part, row.external_scope, row.target_subsection or '', row.source_context)
         buckets.setdefault(key, []).append(row)
     for (part, external, target, context), members in buckets.items():
@@ -98,11 +135,11 @@ def preserve_remaining(output, rows, template_rows, reference, *, generated=Fals
                        'underground':'Подземная часть здания (до отм. 0,000)'}.get(
                            part, 'Часть здания: без разделения в исходном ВОР')
             additions.extend([
-                OutputRow(sample.index, label=heading, name_override='', extra={c:None for c in range(3,9)})])
+                OutputRow(sample.index, label='Часть здания: ' + (external or heading.split(': ')[-1]), name_override='', extra={c:None for c in range(3,9)})])
         additions.append(OutputRow(target_sample.index, label=context, name_override='', extra={c:None for c in range(3,9)}))
         for number, row in enumerate(members, 1):
             additions.append(OutputRow(target_sample.index, label=str(number), name_override=row.name,
-                                        volume=None if generated else row.volume, justification=reference + '. Работа не является типовой', extra={3:row.unit,7:None,8:None}))
+                                        volume=None if generated else row.volume, justification=row.model_reason or reference + '. Работа не является типовой', extra={3:row.unit,7:None,8:None}))
         from .source_blocks import place_block
         place_block(output, parents, additions, template_rows)
     return len(rows)-len(remaining), len(remaining)
@@ -200,13 +237,15 @@ def insert_source_rebar(output, source_rows, template_rows, rebar, reference):
 
 
 def first_floor_cover_scopes(rows):
-    """The slab over the basement belongs to floor 1 under the report boundary."""
+    """An explicit underground section takes precedence over floor conventions."""
     declarations = {}
     for row in rows:
         name = str(row.get('construction') or row.get('name') or '')
         if not re.search(r'плит|перекрыти', name, re.I):
             continue
         key = (str(row.get('section') or '').strip(), str(row.get('block') or '').strip())
+        if re.search(r'подземн|подвал', key[0], re.I):
+            continue
         first = bool(re.search(r'перекрыти\w*\s+(?:подвала|над\s+подвалом)|(?:плит\w*|перекрыти\w*)[^;]*?(?:первого|1[-\s]*го)\s+этажа', name, re.I))
         declarations.setdefault(key, set()).add(first)
     return {key for key, values in declarations.items() if values == {True}}

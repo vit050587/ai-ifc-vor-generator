@@ -38,7 +38,9 @@ logger = setup_logger(__name__)
 
 PERECHEN_XLSX = os.getenv("PERECHEN_KR_PATH", str(Path(__file__).resolve().parents[2] / "data" / "perechen_kr.xlsx"))
 OLLAMA_URL = load_config().ollama_url
-KB_MODEL = os.getenv("KB_LLM_MODEL", os.getenv("LLM_MODEL", load_config().model_ollama))
+_cfg = load_config()
+KB_MODEL = _cfg.works_model
+CUSTOMER_DOCUMENTS_MODEL = _cfg.customer_documents_model
 TREE_JSON = os.getenv("TREE_WORK_PATH", str(Path(__file__).resolve().parents[2] / "data" / "tree_work_compact.json"))
 CACHE_PATH = os.getenv("KB_CACHE_PATH", str(Path(__file__).resolve().parents[2] / "data" / "kb_cache.json"))
 CACHE_VERSION = 19
@@ -251,12 +253,13 @@ KB_TIMEOUT = int(os.getenv("KB_TIMEOUT", "180"))
 KB_THINK_TIMEOUT = int(os.getenv("KB_THINK_TIMEOUT", "900"))
 
 
-def _ask_llm(prompt: str, think: bool = False) -> Dict[str, Any]:
+def _ask_llm(prompt: str, think: bool = False, *, model: Optional[str] = None) -> Dict[str, Any]:
     """Запрос к модели подбора: лимит длины ответа, таймаут, повтор без format=json."""
     import ollama
     num_predict = KB_THINK_NUM_PREDICT if think else KB_NUM_PREDICT
     client = ollama.Client(host=OLLAMA_URL, timeout=KB_THINK_TIMEOUT if think else KB_TIMEOUT)
-    base = dict(model=KB_MODEL, messages=[{"role": "user", "content": prompt}],
+    model = model or KB_MODEL
+    base = dict(model=model, messages=[{"role": "user", "content": prompt}],
                 options={"temperature": 0, "num_predict": num_predict})
 
     def _parse(text: str) -> Dict[str, Any]:
@@ -292,7 +295,7 @@ def _ask_llm(prompt: str, think: bool = False) -> Dict[str, Any]:
         except Exception as exc:
             failure = str(exc)
             logger.warning(f"LLM-запрос не удался (json={use_json}): {exc}")
-    raise RuntimeError(f"Подбор не выполнен: модель {KB_MODEL} ({OLLAMA_URL}): {failure}")
+    raise RuntimeError(f"Подбор не выполнен: модель {model} ({OLLAMA_URL}): {failure}")
 
 
 def _ids(values: Any) -> set:
@@ -377,6 +380,11 @@ def filter_by_height(sub: Dict[str, Any], height: Optional[float]) -> Dict[str, 
 
 
 def element_thickness(el: Dict[str, Any]) -> Optional[float]:
+    if str(el.get("ifc_class") or "").startswith("IfcWall"):
+        from .works_final_selector import _element_thickness_mm
+        width = _element_thickness_mm({"element": el})
+        if width:
+            return width
     for src in (el.get("name"), el.get("material")):
         m = re.search(r"(\d{2,4})\s*мм", str(src or ""))
         if m:
@@ -392,7 +400,10 @@ def filter_by_thickness(sub: Dict[str, Any], thickness: Optional[float]) -> Dict
     for w in sub["works"]:
         ranged = [(r, _parse_range(_full_title(r), "толщин")) for r in w["rates"]]
         if sum(1 for r, g in ranged if g and not r["is_resource"]) >= 2:
-            kept = [r for r, g in ranged if g is None or _in_range(g, thickness)]
+            upper = min((g[1] for r,g in ranged if g and g[1] is not None
+                         and not r["is_resource"] and _in_range(g, thickness)), default=None)
+            kept = [r for r, g in ranged if g is None or (_in_range(g, thickness)
+                    and (r["is_resource"] or g[1] == upper))]
             if any(not r["is_resource"] for r in kept):
                 w = dict(w, rates=kept)
         works.append(w)
@@ -948,6 +959,19 @@ def pick_for_element(el: Dict[str, Any], part: str, subs: List[Dict[str, Any]],
                 if any(r["pressmark"].startswith("3.6-1-") for r in w["rates"]):
                     return {"status": "ok", "subsection": s, "works": [w],
                             "reason": "бетонная подготовка — по правилу: только 3.6-1-1 и бетон В7,5"}
+    if ("приям" in str(el.get("name") or "").lower() and _is_concrete(el)
+            and not is_precast(el) and el.get("ifc_class") in ("IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFooting")):
+        for sub in subs:
+            if "фундаментная плита" not in sub.get("title", "").lower():
+                continue
+            works = []
+            for work in sub["works"]:
+                rates = [r for r in work["rates"] if r["pressmark"] in ("3.6-72-3", "3.6-73-6")]
+                if rates:
+                    works.append(dict(work, rates=rates))
+            if any(r["pressmark"] == "3.6-73-6" for w in works for r in w["rates"]):
+                return dict(status="ok", subsection=sub, works=works,
+                            reason="Объём приямков включён в фундаментную плиту без отдельной опалубки")
     sig = _signature(el, part, height)
     cache = _load_cache()
     cached_reason = str(cache.get(sig, {}).get("reason", ""))

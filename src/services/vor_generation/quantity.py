@@ -42,17 +42,35 @@ class Quantity(float):
         return f'{self.expression} = {float(self):g}'
 
 
+def prepare_measures(rows):
+    """Use a stable sheet-local identity even for identical unnamed resources."""
+    result = []
+    for index, raw in enumerate(rows, 1):
+        row = dict(raw, measure_index=index)
+        if row.get('has_current') and row.get('volume_now') is None:
+            row['volume_was'] = None
+        if str(row.get('unit') or '').strip().lower().rstrip('.') in ('кг', 'kg'):
+            row['unit'] = 'т'
+            for key in ('volume_now', 'volume_was'):
+                if row.get(key) is not None:
+                    row[key] = float(row[key]) / 1000
+        result.append(row)
+    return result
+
+
 def source_quantity(value, row):
+    pos = row.get('pos') or row.get('parent_pos')
     location = ', '.join(str(v) for v in [
         f'стр. {row["page"]}' if row.get('page') is not None else '',
         f'лист {row["sheet"]}' if row.get('sheet') else '',
         row.get('section'), row.get('block'),
-        f'поз. {row["pos"]}' if row.get('pos') is not None else '',
+        f'поз. {pos}' if pos else '',
         row.get('name'),
+        f"№ разбора {row['measure_index']}" if row.get('measure_index') else '',
     ] if v)
     reference = ', '.join(str(v) for v in [
         f'стр. {row["page"]}' if row.get('page') is not None else '',
         f'лист {row["sheet"]}' if row.get('sheet') else '',
-        f'поз. {row["pos"]}' if row.get('pos') is not None else '',
+        f'поз. {pos}' if pos else '',
     ] if v) or location
     return Quantity(value, f'{float(value):g} [{reference}]', (location,))

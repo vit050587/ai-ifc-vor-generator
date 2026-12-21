@@ -1,8 +1,10 @@
 # session_manager.py
 import json
+import multiprocessing
 import os
 import shutil
 import threading
+import time
 import uuid
 import re
 from datetime import datetime
@@ -11,7 +13,7 @@ from collections import Counter
 import pandas as pd
 from werkzeug.utils import secure_filename
 from src.core.logger import setup_logger
-from src.services.zero_step import zero_step, IFC_CONSTANTS_FILENAME
+from src.services import ifc_worker
 from src.services.pdf_processor import process_pdf
 from src.services.ifc_project import ADDRESS_VERSION, extract_address, session_title
 from src.services.serializer import _make_glb_file
@@ -20,6 +22,9 @@ from src.services.group_excel import process_ifc_excel_ar, process_ifc_excel_mss
 from openpyxl import load_workbook
 
 logger = setup_logger(__name__)
+
+_IFC_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("IFC_MAX_PARALLEL", "3"))))
+_UPLOAD_BUFFER = 1024 * 1024
 
 # Имя JSON-файла с глобальными константами, найденными в файле ПОС
 # (сохраняется в корень сессии)
@@ -93,6 +98,46 @@ _DOC_PARSE_CONFIG = {
 }
 
 
+class _StateLock:
+    def __init__(self, flush):
+        self._lock = threading.RLock()
+        self._local = threading.local()
+        self._flush = flush
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._local.depth = getattr(self._local, 'depth', 0) + 1
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self._local.depth -= 1
+        flush = self._local.depth == 0 and getattr(self._local, 'pending', False)
+        if flush:
+            self._local.pending = False
+        self._lock.release()
+        if flush:
+            self._flush()
+
+    def defer_save(self):
+        if getattr(self._local, 'depth', 0):
+            self._local.pending = True
+            return True
+        return False
+
+
+class SessionBusy(RuntimeError):
+    pass
+
+
+def _document_name(name, kind, label):
+    from src.services.project_xml import stored_name
+    extensions = (".pdf",) if kind == "vor" else (".pdf", ".xml")
+    if os.path.splitext(name)[1].lower() not in extensions:
+        formats = "PDF" if kind == "vor" else "PDF или XML"
+        raise ValueError(f"Файл {label} должен быть в формате {formats}")
+    return stored_name(name, kind)
+
+
 class SessionManager:
     """Управление сессиями обработки IFC файлов"""
     
@@ -103,17 +148,32 @@ class SessionManager:
         self.perechen_xlsx = perechen_xlsx
         self.koefs_xlsx = koefs_xlsx
         self._sessions: Dict[str, Dict[str, Any]] = {}
-        self._state_lock = threading.RLock()
+        self._state_lock = _StateLock(self._flush_sessions)
+        self._save_lock = threading.Lock()
+        self._reserved = set()
+        self._progress_saved_at = {}
         self._glb_threads: Dict[str, threading.Thread] = {}
         self._load()
-        interrupted = False
+        self._encoded = {sid: self._encode(sid, session)
+                         for sid, session in self._sessions.items()}
+        self._pending_write = False
+        self.storage_error = False
+        interrupted = []
         for session in self._sessions.values():
+            if session.get('source_type') == 'ifc' and self._recover_ifc(session):
+                interrupted.append(session['session_id'])
+            if session.get('session_type') == 'comparison' and session.get('status') in ('models_processing', 'comparing'):
+                message = 'Обработка прервана перезапуском сервиса. Создайте новое сравнение.'
+                session.update(status='error', error='Сервис перезапущен', progress_message=message)
+                if isinstance(session.get('comparison'), dict):
+                    session['comparison'].update(status='error', error='Сервис перезапущен', message=message)
+                interrupted.append(session['session_id'])
             if session.get('session_type') == 'typical_vor_estimate' and session.get('status') == 'processing':
                 session.update(status='error', error='Обработка прервана перезапуском сервиса',
                                progress_message='Обработка прервана; восстановите сессию и повторите расчёт' if session.get('detected') else 'Обработка прервана; загрузите ВОР заново')
-                interrupted = True
+                interrupted.append(session['session_id'])
         if interrupted:
-            self._save()
+            self._save(*interrupted)
         
         os.makedirs(upload_folder, exist_ok=True)
         os.makedirs(output_folder, exist_ok=True)
@@ -123,53 +183,131 @@ class SessionManager:
     #  БАЗОВЫЕ МЕТОДЫ (load/save/update/get/delete)
     # =====================================================================
     
+    @staticmethod
+    def _recover_ifc(session):
+        message = 'Обработка прервана перезапуском сервиса'
+        changed = False
+        if session.get('status') in ('ifc_processing', 'check_model_processing', 'processing'):
+            session.update(status='error', error=message, progress_message=message)
+            changed = True
+        if session.get('glb_status') == 'creating':
+            session.update(glb_status='error', glb_error=message)
+            changed = True
+        for run in session.get('runs') or []:
+            if run.get('status') == 'processing':
+                run.update(status='error', error=message)
+                changed = True
+            if run.get('final_json_status') == 'building':
+                run.update(final_json_status='error', final_json_error=message)
+                changed = True
+        for prefix in ('pos', 'pz', 'vor', 'pd'):
+            if session.get(f'{prefix}_status') == f'{prefix}_processing':
+                session[f'{prefix}_status'] = f'{prefix}_error'
+                session[f'{prefix}_error'] = session[f'{prefix}_progress_message'] = message
+                changed = True
+        return changed
+
     def _load(self) -> None:
-        if os.path.exists(self.sessions_file):
-            try:
-                with open(self.sessions_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        self._sessions = {
-                            k: v for k, v in data.items() 
-                            if isinstance(v, dict) and "session_id" in v
-                        }
-                    else:
-                        self._sessions = {}
-            except json.JSONDecodeError as e:
-                logger.error(f"Ошибка парсинга JSON в файле сессий: {e}")
-                backup_path = f"{self.sessions_file}.backup.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                try:
-                    os.rename(self.sessions_file, backup_path)
-                except Exception:
-                    pass
-                self._sessions = {}
-            except Exception as e:
-                logger.error(f"Ошибка загрузки сессий: {e}")
-                self._sessions = {}
-    
-    def _save(self) -> None:
         try:
-            temp_file = f"{self.sessions_file}.tmp"
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump(self._sessions, f, ensure_ascii=False, indent=2, default=str)
-            
-            if os.name == 'nt':
-                if os.path.exists(self.sessions_file):
-                    os.remove(self.sessions_file)
-                os.rename(temp_file, self.sessions_file)
-            else:
-                os.replace(temp_file, self.sessions_file)
-                
-        except Exception as e:
-            logger.error(f"Ошибка сохранения sessions.json: {e}")
-    
+            stream = open(self.sessions_file, encoding='utf-8')
+        except FileNotFoundError:
+            return
+        with stream:
+            data = json.load(stream)
+        if not isinstance(data, dict) or any(
+            not sid or sid in ('.', '..') or os.path.basename(sid) != sid
+            or not isinstance(row, dict) or row.get('session_id') != sid
+            for sid, row in data.items()
+        ):
+            raise ValueError('Некорректный реестр сессий. Проверьте sessions.json')
+        self._sessions = data
+
+    @staticmethod
+    def _encode(sid, session):
+        # Immutable JSON members can be shared by concurrent snapshots.
+        return json.dumps({sid: session}, ensure_ascii=False, separators=(',', ':'), default=str)[1:-1].encode()
+
+    def _save(self, *changed) -> bool:
+        with self._state_lock:
+            if not changed:
+                self._encoded.clear()
+            for sid in changed:
+                self._encoded.pop(sid, None)
+            self._pending_write = True
+            return self._state_lock.defer_save()
+
+    def _write_snapshot(self, snapshot):
+        temp_file = f"{self.sessions_file}.tmp"
+        with open(temp_file, "wb") as stream:
+            stream.write(b'{')
+            for index, member in enumerate(snapshot):
+                if index:
+                    stream.write(b',')
+                stream.write(member)
+            stream.write(b'}')
+        os.replace(temp_file, self.sessions_file)
+
+    def _snapshot(self):
+        for sid, session in self._sessions.items():
+            if sid not in self._encoded:
+                self._encoded[sid] = self._encode(sid, session)
+        return {sid: self._encoded[sid] for sid in self._sessions}
+
+    def _persist(self, snapshot):
+        try:
+            self._write_snapshot(snapshot.values())
+        except OSError:
+            self.storage_error = True
+            raise
+        self.storage_error = False
+
+    def _commit(self, session_id, fields=None, *, remove=()):
+        """Publish critical changes only after replacing the registry on disk."""
+        with self._save_lock:
+            with self._state_lock:
+                if session_id not in self._sessions and (not fields or fields.get('session_id') != session_id):
+                    raise KeyError('Сессия не найдена')
+                staged = self._snapshot()
+                for sid in remove:
+                    staged.pop(sid, None)
+                if fields is not None:
+                    staged[session_id] = self._encode(session_id, {
+                        **self._sessions.get(session_id, {}), **fields})
+            self._persist(staged)
+            with self._state_lock:
+                for sid in remove:
+                    self._sessions.pop(sid, None)
+                    self._encoded.pop(sid, None)
+                    self._progress_saved_at.pop(sid, None)
+                if fields is not None:
+                    # Concurrent progress updates may have invalidated this entry.
+                    self._sessions.setdefault(session_id, {}).update(fields)
+                    self._encoded.pop(session_id, None)
+
+    def _flush_sessions(self) -> bool:
+        with self._save_lock:
+            try:
+                with self._state_lock:
+                    if not self._pending_write:
+                        return True
+                    snapshot = self._snapshot()
+                    self._pending_write = False
+                self._persist(snapshot)
+                return True
+            except Exception as e:
+                logger.error(f"Ошибка сохранения sessions.json: {e}")
+                with self._state_lock:
+                    self._pending_write = True
+                    self._progress_saved_at.clear()
+                return False
+
     def _update(self, session_id: str, **fields) -> None:
         with self._state_lock:
             if session_id in self._sessions:
                 protected_fields = {'session_id', 'created_at', 'ifc_file_path', 'pdf_file_path'}
                 fields = {k: v for k, v in fields.items() if k not in protected_fields or k not in self._sessions[session_id]}
                 self._sessions[session_id].update(fields)
-                self._save()
+                self._save(session_id)
     
     def _update_progress(self, session_id: str, progress: int, message: str) -> None:
         progress = max(0, min(100, progress))
@@ -177,7 +315,10 @@ class SessionManager:
             if session_id in self._sessions:
                 self._sessions[session_id]["progress"] = progress
                 self._sessions[session_id]["progress_message"] = message
-                self._save()
+                now = time.monotonic()
+                if progress == 100 or now - self._progress_saved_at.get(session_id, float('-inf')) >= 5:
+                    if self._save(session_id):
+                        self._progress_saved_at[session_id] = now
     
     def get(self, session_id: str) -> Optional[Dict[str, Any]]:
         if not session_id or not isinstance(session_id, str):
@@ -204,11 +345,8 @@ class SessionManager:
     def rename(self, session_id: str, title: str):
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
             raise ValueError("Название должно содержать от 1 до 200 символов")
-        with self._state_lock:
-            if session_id not in self._sessions:
-                raise KeyError("Сессия не найдена")
-            self._update(session_id, title=title.strip())
-            return self.get(session_id)
+        self._commit(session_id, dict(title=title.strip()))
+        return self.get(session_id)
 
     def _set_project_address(self, session_id, model):
         try:
@@ -247,34 +385,57 @@ class SessionManager:
             return False
             
         with self._state_lock:
-            s = self._sessions.pop(session_id, None)
-            if not s:
+            if session_id not in self._sessions:
                 return False
-            children = [sid for sid, child in self._sessions.items() if child.get("parent_session_id") == session_id]
-            self._save()
-        for child_id in children:
-            self.delete(child_id)
-        
-        session_dir = os.path.join(self.output_folder, session_id)
-        if os.path.isdir(session_dir):
-            try:
-                shutil.rmtree(session_dir, ignore_errors=True)
-            except Exception as e:
-                logger.error(f"Ошибка удаления директории сессии {session_id}: {e}")
-        
-        upload_session_dir = os.path.join(self.upload_folder, session_id)
-        if os.path.isdir(upload_session_dir):
-            try:
-                shutil.rmtree(upload_session_dir, ignore_errors=True)
-            except Exception:
-                pass
-                
-        return True
-    
+            ids = {session_id}
+            while True:
+                children = {sid for sid, s in self._sessions.items()
+                            if s.get('parent_session_id') in ids} - ids
+                if not children:
+                    break
+                ids.update(children)
+            for sid in ids:
+                s = self._sessions[sid]
+                if sid in self._reserved or (s.get('source_type') == 'ifc' and (
+                    s.get('status') in ('ifc_processing', 'check_model_processing', 'processing')
+                    or any(s.get(f'{k}_status') == f'{k}_processing' for k in ('pos', 'pz', 'pd', 'vor'))
+                    or any(r.get('final_json_status') == 'building' for r in s.get('runs') or [])
+                    or s.get('glb_status') == 'creating'
+                )):
+                    raise SessionBusy('Дождитесь завершения обработки проекта')
+            self._reserved.update(ids)
+        try:
+            self._commit(session_id, remove=ids)
+            for sid in ids:
+                for folder in (self.output_folder, self.upload_folder):
+                    try:
+                        shutil.rmtree(os.path.join(folder, sid))
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logger.exception('Не удалось удалить каталог сессии %s', sid)
+            return True
+        finally:
+            with self._state_lock:
+                self._reserved.difference_update(ids)
+
     def _decorate_files(self, session: Dict[str, Any]) -> None:
         sid = session.get("session_id")
         if session.get("project_address_version", 0) < ADDRESS_VERSION:
             session["project_address"] = None
+        if session.get('session_type') == 'typical_vor_estimate':
+            detected = session.get('detected') or {}
+            evidence = detected.get('project_evidence') or {}
+            address = evidence.get('address')
+            if not address and session.get('status') in ('completed', 'awaiting_input'):
+                from src.services.typical_vor_documents import vor_address
+                address = vor_address(os.path.join(self.output_folder, sid))
+                if address and detected:
+                    session['detected'] = {**detected, 'project_evidence': {**evidence, 'address': address}}
+            if address:
+                session['project_address'] = address['value']
+                if session.get('title') == session.get('ifc_file_name'):
+                    session['title'] = None
         session["title"] = session_title(session)
         
         current_run_id = session.get("current_run_id")
@@ -326,7 +487,11 @@ class SessionManager:
             if not s:
                 return
             entry = {"path": path, "filename": name, "size": os.path.getsize(path)}
-            files = [f for f in s.get("files", []) if f.get("filename") != name]
+            def keep(file):
+                previous = file.get('filename', '')
+                return previous != name and not (name == 'Смета_по_сформированному_перечню.xlsx'
+                                                and previous.startswith('Смета_периоды_') and previous.endswith('.xlsx'))
+            files = [f for f in s.get("files", []) if keep(f)]
             files.append(dict(entry))
             s["files"] = files
             # Файлы текущего запуска перекрывают файлы сессии в get()/file_path(),
@@ -335,11 +500,11 @@ class SessionManager:
             for run in s.get("runs", []):
                 if run.get("run_id") == current:
                     run_files = [f for f in run.get("files", [])
-                                 if f.get("filename") != name]
+                                 if keep(f)]
                     run_files.append(dict(entry))
                     run["files"] = run_files
                     break
-            self._save()
+            self._save(session_id)
     
     def _prepare_original_dir(self, session_dir: str) -> str:
         """Перемещает исходные файлы в original/ поддиректорию"""
@@ -407,7 +572,7 @@ class SessionManager:
     #  ОБРАБОТКА IFC
     # =====================================================================
     
-    def process_ifc(self, file, original_name: str, processing_type: str = "KR") -> Dict[str, Any]:
+    def process_ifc(self, file, original_name: str, processing_type: str = "KR", *, additional=()) -> Dict[str, Any]:
         if not file or not original_name:
             raise ValueError("Отсутствует файл или имя файла")
         
@@ -426,10 +591,18 @@ class SessionManager:
         ifc_filename = f"original_{safe_name}"
         ifc_path = os.path.join(session_dir, ifc_filename)
         
+        models = []
+        if additional:
+            ifc_path = os.path.join(session_dir, 'original_combined.ifc')
         try:
-            file.save(ifc_path)
-            if not os.path.exists(ifc_path) or os.path.getsize(ifc_path) == 0:
-                raise ValueError("Ошибка сохранения файла")
+            for i, upload in enumerate((file, *additional), 1):
+                # Only the working model should be discovered by legacy *.ifc readers.
+                path = os.path.join(session_dir, f'model_{i:03d}.ifc.source') if additional else ifc_path
+                upload.save(path, buffer_size=_UPLOAD_BUFFER)
+                if not os.path.getsize(path):
+                    raise ValueError("Ошибка сохранения файла")
+                models.append(dict(path=path, name=original_name if i == 1 else upload.filename))
+            original_name = ', '.join(m['name'] for m in models)
         except Exception as e:
             logger.error(f"Ошибка сохранения IFC файла: {e}")
             raise
@@ -442,6 +615,7 @@ class SessionManager:
             "processing_type": processing_type,
             "ifc_file_name": original_name,
             "ifc_file_path": ifc_path,
+            "uploaded_models": models if additional else [],
             "excel_file_name": None,
             "excel_file_path": None,
             "selected_rows": None,
@@ -458,9 +632,7 @@ class SessionManager:
             "has_results": False,
         }
         
-        with self._state_lock:
-            self._sessions[session_id] = session
-            self._save()
+        self._commit(session_id, session)
         
         thread = threading.Thread(
             target=self._process_ifc_bg,
@@ -476,143 +648,52 @@ class SessionManager:
             "message": f"IFC файл принят, начата обработка ({processing_type})",
         }
     
+    def _run_ifc_worker(self, session_id, ifc_path, processing_type):
+        # Never fork a threaded Gunicorn worker or send the model over IPC.
+        ctx = multiprocessing.get_context("spawn")
+        reader, writer = ctx.Pipe(duplex=False)
+        models = (self.get(session_id) or {}).get('uploaded_models')
+        args = (ifc_path, processing_type, writer) + ((models,) if models else ())
+        process = ctx.Process(target=ifc_worker.run, args=args,
+                              name=f"IFC-{session_id[:8]}", daemon=True)
+        with reader:
+            with writer:
+                process.start()
+            try:
+                while True:
+                    try:
+                        event, value = reader.recv()
+                    except EOFError:
+                        process.join()
+                        raise RuntimeError(f"Процесс IFC прерван, код {process.exitcode}") from None
+                    if event == 'done':
+                        break
+                    if event == 'error':
+                        raise RuntimeError(value)
+                    if event == 'progress':
+                        self._update_progress(session_id, *value)
+                    elif event == 'address':
+                        self._update(session_id, project_address=value, project_address_version=ADDRESS_VERSION)
+                    elif event == 'files':
+                        with self._state_lock:
+                            for name, label in value:
+                                self.register_file(session_id, os.path.join(self.output_folder, session_id, name), label)
+            finally:
+                process.join()
+                process.close()
+
     def _process_ifc_bg(self, session_id: str, ifc_path: str, processing_type: str = "KR") -> None:
         try:
-            self._update_progress(session_id, 5, "Проверка IFC файла...")
+            self._update_progress(session_id, 5, "Файл сохранён. Ожидание обработки IFC...")
             
-            if not os.path.exists(ifc_path):
+            if not os.path.exists(ifc_path) and not (self.get(session_id) or {}).get('uploaded_models'):
                 raise FileNotFoundError(f"IFC файл не найден: {ifc_path}")
             
             session_dir = os.path.join(self.output_folder, session_id)
             
-            self._update_progress(session_id, 10, f"Обработка IFC файла ({processing_type})...")
-
-            # Модель IFC открывается ОДИН раз на весь этап 0 и передаётся в
-            # выгрузку сырого дампа и в zero_step — на больших файлах это
-            # экономит повторные открытия (несколько секунд каждое).
-            import ifcopenshell
-            ifc_model = ifcopenshell.open(ifc_path)
-            self._set_project_address(session_id, ifc_model)
-
-            # Сохраняем в корень сессии XLSX/JSON со всеми элементами IFC и их
-            # параметрами в исходном виде (без нормализации).
-            # Файлы создаются в обоих режимах (КР и АР).
-            self._update_progress(
-                session_id, 15,
-                f"{processing_type}: выгрузка всех параметров элементов из IFC в корень сессии..."
-            )
-            try:
-                from src.services.ifc_raw_dump import (
-                    dump_ifc_elements_raw,
-                    RAW_DUMP_FILENAME,
-                    RAW_DUMP_JSON_FILENAME,
-                )
-                raw_dump_path = dump_ifc_elements_raw(ifc_path, session_dir, model=ifc_model)
-                if raw_dump_path and os.path.exists(raw_dump_path):
-                    with self._state_lock:
-                        if session_id in self._sessions:
-                            current_files = self._sessions[session_id].get("files", [])
-                            # XLSX-дамп
-                            current_files.append({
-                                "path": raw_dump_path,
-                                "filename": RAW_DUMP_FILENAME,
-                                "size": os.path.getsize(raw_dump_path),
-                            })
-                            # JSON-копия дампа
-                            json_dump_path = os.path.join(session_dir, RAW_DUMP_JSON_FILENAME)
-                            if os.path.isfile(json_dump_path):
-                                current_files.append({
-                                    "path": json_dump_path,
-                                    "filename": RAW_DUMP_JSON_FILENAME,
-                                    "size": os.path.getsize(json_dump_path),
-                                })
-                            self._sessions[session_id]["files"] = current_files
-                            self._save()
-                    logger.info(f"Сохранён файл сырых данных IFC в корень сессии: {raw_dump_path}")
-            except Exception as e:
-                import traceback
-                logger.warning(
-                    f"Не удалось выгрузить сырые параметры IFC ({processing_type}) для сессии {session_id}: {e}",
-                )
-                logger.debug(traceback.format_exc())
-
-            self._update_progress(session_id, 20, "Извлечение элементов из IFC...")
-            if processing_type == "ARCH":
-                # Режим «Архитектура»: собственный zero_step из
-                # src/services/architecture с набором ELEMENT_TYPES_ARCH
-                # (только архитектурные элементы, без конструктивных).
-                from src.services.architecture.zero_step import (
-                    zero_step as zero_step_arch,
-                )
-                zero_step_arch(
-                    ifc_path, output_folder=session_dir, write_full_data=False,
-                    processing_type=processing_type, model=ifc_model,
-                )
-            else:
-                zero_step(ifc_path, output_folder=session_dir, write_full_data=False,
-                          processing_type=processing_type, model=ifc_model)
-
-            # Глобальные константы, определённые по модели IFC
-            # (IFC_глобальные_константы.json в корне сессии), регистрируем
-            # в списке файлов сессии — доступны для скачивания.
-            try:
-                ifc_constants_path = os.path.join(session_dir, IFC_CONSTANTS_FILENAME)
-                if os.path.isfile(ifc_constants_path):
-                    with self._state_lock:
-                        if session_id in self._sessions:
-                            files = [
-                                f for f in self._sessions[session_id].get("files", [])
-                                if f.get("filename") != IFC_CONSTANTS_FILENAME
-                            ]
-                            files.append({
-                                "path": ifc_constants_path,
-                                "filename": IFC_CONSTANTS_FILENAME,
-                                "size": os.path.getsize(ifc_constants_path),
-                            })
-                            self._sessions[session_id]["files"] = files
-                            self._save()
-            except Exception as e:
-                logger.warning(
-                    f"Не удалось зарегистрировать {IFC_CONSTANTS_FILENAME} "
-                    f"для сессии {session_id}: {e}",
-                )
-
-            # Заполняем универсальный шаблон параметров подбора работ
-            # (data/selection_parameters.json) значениями из сырого дампа:
-            # Параметры_подбора_элементов.json в корне сессии. Аддитивный шаг —
-            # новый файл, существующие результаты не меняются.
-            self._build_selection_parameters_templates(session_id, session_dir)
-
-            # Формируем справочные JSON (ifc_elements_output.json,
-            # ifc_raw_elements_grouped.json) и ссылки на позиции цифрового
-            # сборника — это функциональность режима КР. В режиме АР подбор
-            # работ выполняется детерминированным алгоритмом, цифровой
-            # сборник не используется, поэтому справочники не строятся.
-            if processing_type == "KR":
-                try:
-                    from src.services.ifc_reference_builder import build_reference_from_ifc
-                    build_reference_from_ifc(ifc_path, session_dir, processing_type)
-                except Exception as e:
-                    logger.warning(f"Не удалось сформировать JSON-файлы справочника для IFC: {e}", exc_info=True)
-
-                # Добавляем справочные JSON в список файлов сессии, чтобы они были
-                # доступны для просмотра/скачивания сразу после обработки IFC.
-                with self._state_lock:
-                    if session_id in self._sessions:
-                        current_files = self._sessions[session_id].get("files", [])
-                        for src_name, display_name in [
-                            ("ifc_elements_output.json", "все элементы.json"),
-                            ("ifc_raw_elements_grouped.json", "группы элементов.json"),
-                        ]:
-                            src_path = os.path.join(session_dir, src_name)
-                            if os.path.isfile(src_path):
-                                current_files.append({
-                                    "path": src_path,
-                                    "filename": display_name,
-                                    "size": os.path.getsize(src_path),
-                                })
-                        self._sessions[session_id]["files"] = current_files
-                        self._save()
+            with _IFC_SLOTS:
+                self._update_progress(session_id, 10, f"Обработка IFC файла ({processing_type})...")
+                self._run_ifc_worker(session_id, ifc_path, processing_type)
 
             self._update_progress(session_id, 80, "Проверка результатов...")
             
@@ -655,7 +736,7 @@ class SessionManager:
                     self._sessions[session_id]["status"] = "ifc_processed"
                     self._sessions[session_id]["progress"] = 100
                     self._sessions[session_id]["progress_message"] = f"Обработка завершена ({processing_type}). Выберите строки."
-                    self._save()
+                    self._save(session_id)
 
             # В фоне строим ссылки на позиции цифрового сборника
             # (position_links.json) — чтобы кликабельные иконки 📎 в группах
@@ -706,7 +787,7 @@ class SessionManager:
             safe_name = secure_filename(item["name"]) or f"model_{item['index']:02d}.ifc"
             ifc_path = os.path.join(session_dir, f"{item['index']:02d}_{safe_name}")
             try:
-                item["file"].save(ifc_path)
+                item["file"].save(ifc_path, buffer_size=_UPLOAD_BUFFER)
                 if not os.path.exists(ifc_path) or os.path.getsize(ifc_path) == 0:
                     raise ValueError("Ошибка сохранения файла")
             except Exception:
@@ -725,6 +806,7 @@ class SessionManager:
             "processing_type": "KR",
             "ifc_file_name": ", ".join(item["name"] for item in saved_items),
             "ifc_file_path": saved_items[0]["path"],
+            "uploaded_models": saved_items,
             "excel_file_name": None,
             "excel_file_path": None,
             "selected_rows": None,
@@ -741,9 +823,7 @@ class SessionManager:
             "has_results": False,
         }
 
-        with self._state_lock:
-            self._sessions[session_id] = session
-            self._save()
+        self._commit(session_id, session)
 
         thread = threading.Thread(
             target=self._process_check_model_bg,
@@ -911,7 +991,7 @@ class SessionManager:
                     self._sessions[session_id]["has_results"] = True
                     self._sessions[session_id]["error"] = None
                     self._sessions[session_id]["check_model_report"] = report
-                    self._save()
+                    self._save(session_id)
         except Exception as exc:
             import traceback
             error_msg = f"{type(exc).__name__}: {exc}"
@@ -1000,7 +1080,7 @@ class SessionManager:
     
         with self._state_lock:
             self._sessions[session_id] = session
-            self._save()
+            self._save(session_id)
         
         thread = threading.Thread(
             target=self._process_pdf_bg,
@@ -1044,7 +1124,7 @@ class SessionManager:
                                 "size": os.path.getsize(legend_path),
                             })
                             self._sessions[session_id]["files"] = files
-                            self._save()
+                            self._save(session_id)
                     logger.info(
                         f"Ручная легенда сохранена в {legend_path} "
                         f"(элементов: {len((manual_legend or {}).get('items', []) or [])})"
@@ -1101,7 +1181,7 @@ class SessionManager:
                     self._sessions[session_id]["status"] = "ifc_processed"
                     self._sessions[session_id]["progress"] = 100
                     self._sessions[session_id]["progress_message"] = f"Обработка завершена ({processing_type}). Выберите строки."
-                    self._save()
+                    self._save(session_id)
 
             # В фоне строим ссылки на позиции цифрового сборника
             # (position_links.json). Только для КР: в АР цифровой сборник
@@ -1180,7 +1260,7 @@ class SessionManager:
                             "size": os.path.getsize(output_path),
                         })
                         self._sessions[session_id]["files"] = files
-                        self._save()
+                        self._save(session_id)
                 logger.info(
                     f"Сохранён файл шаблонов параметров подбора в корень сессии: {output_path}"
                 )
@@ -1257,7 +1337,7 @@ class SessionManager:
     # =====================================================================
 
     def upload_pos(self, session_id: str, file, original_name: str) -> Dict[str, Any]:
-        """Приём PDF-файла ПОС (проект организации строительства) для сессии.
+        """Приём PDF/XML-файла ПОС (проект организации строительства) для сессии.
 
         Файл сохраняется в папку сессии, запускается фоновый разбор глобальных
         констант (pd_parser.parse_pos_constants). Результат сохраняется в
@@ -1266,7 +1346,7 @@ class SessionManager:
         return self._upload_doc_constants(session_id, file, original_name, "pos")
 
     def upload_pz(self, session_id: str, file, original_name: str) -> Dict[str, Any]:
-        """Приём PDF-файла пояснительной записки (ПЗ) для сессии.
+        """Приём PDF/XML-файла пояснительной записки (ПЗ) для сессии.
 
         Разбирается тем же пайплайном, что и ПОС (pd_parser.parse_pos_constants,
         та же LLM): из документа извлекаются глобальные константы подбора работ.
@@ -1276,7 +1356,7 @@ class SessionManager:
 
     def _upload_doc_constants(self, session_id: str, file, original_name: str,
                               doc: str) -> Dict[str, Any]:
-        """Общий приём PDF-документа (ПОС/ПЗ) с глобальными константами (АР)."""
+        """Общий приём документа (ПОС/ПЗ) с глобальными константами (АР)."""
         cfg = _DOC_CONSTANTS_CONFIG[doc]
         label = cfg["label"]
         prefix = cfg["status_prefix"]
@@ -1289,16 +1369,13 @@ class SessionManager:
             )
         if not file or not original_name:
             raise ValueError("Отсутствует файл или имя файла")
-        if not str(original_name).lower().endswith(".pdf"):
-            raise ValueError(f"Файл {label} должен быть в формате PDF")
-
-        safe_name = secure_filename(original_name) or f"{prefix}.pdf"
+        safe_name = _document_name(original_name, doc, label)
         session_dir = os.path.join(self.output_folder, session_id)
         os.makedirs(session_dir, exist_ok=True)
         doc_path = os.path.join(session_dir, f"{cfg['saved_prefix']}{safe_name}")
 
         try:
-            file.save(doc_path)
+            file.save(doc_path, buffer_size=_UPLOAD_BUFFER)
             if not os.path.exists(doc_path) or os.path.getsize(doc_path) == 0:
                 raise ValueError(f"Ошибка сохранения файла {label}")
         except Exception as e:
@@ -1348,7 +1425,7 @@ class SessionManager:
 
     def _process_doc_constants_bg(self, session_id: str, doc_path: str,
                                   original_name: str, doc: str) -> None:
-        """Фоновый разбор PDF-документа (ПОС/ПЗ): глобальные константы → JSON."""
+        """Фоновый разбор документа (ПОС/ПЗ): глобальные константы → JSON."""
         cfg = _DOC_CONSTANTS_CONFIG[doc]
         label = cfg["label"]
         prefix = cfg["status_prefix"]
@@ -1359,7 +1436,7 @@ class SessionManager:
             app_cfg = load_config()
             parser_config = pd_parser.Config(
                 llm_base_url=app_cfg.ollama_url,
-                llm_model=app_cfg.model_ollama,
+                llm_model=app_cfg.documents_model,
             )
 
             def _progress(message: str) -> None:
@@ -1390,7 +1467,7 @@ class SessionManager:
                         "size": os.path.getsize(out_path),
                     })
                     self._sessions[session_id]["files"] = files
-                    self._save()
+                    self._save(session_id)
 
             # Обновляем константы шаблона параметров подбора: в раздел constants
             # Параметры_подбора_элементов.json должны попасть константы,
@@ -1449,7 +1526,7 @@ class SessionManager:
         return self._upload_parsed_doc(session_id, file, original_name, "vor")
 
     def upload_pd(self, session_id: str, file, original_name: str) -> Dict[str, Any]:
-        """Приём PDF-файла ПД (проектная документация) для сессии.
+        """Приём PDF/XML-файла ПД (проектная документация) для сессии.
 
         Разбирается только текстовая часть (графические/альбомные страницы
         пропускаются): извлекаются характеристики элементов (класс бетона,
@@ -1460,7 +1537,7 @@ class SessionManager:
 
     def _upload_parsed_doc(self, session_id: str, file, original_name: str,
                            doc: str) -> Dict[str, Any]:
-        """Общий приём PDF-документа ВОР/ПД (АР) с фоновым разбором текста/таблиц."""
+        """Общий приём документа ВОР/ПД (АР) с фоновым разбором текста/таблиц."""
         cfg = _DOC_PARSE_CONFIG[doc]
         label = cfg["label"]
         prefix = cfg["status_prefix"]
@@ -1473,16 +1550,13 @@ class SessionManager:
             )
         if not file or not original_name:
             raise ValueError("Отсутствует файл или имя файла")
-        if not str(original_name).lower().endswith(".pdf"):
-            raise ValueError(f"Файл {label} должен быть в формате PDF")
-
-        safe_name = secure_filename(original_name) or f"{prefix}.pdf"
+        safe_name = _document_name(original_name, doc, label)
         session_dir = os.path.join(self.output_folder, session_id)
         os.makedirs(session_dir, exist_ok=True)
         doc_path = os.path.join(session_dir, f"{cfg['saved_prefix']}{safe_name}")
 
         try:
-            file.save(doc_path)
+            file.save(doc_path, buffer_size=_UPLOAD_BUFFER)
             if not os.path.exists(doc_path) or os.path.getsize(doc_path) == 0:
                 raise ValueError(f"Ошибка сохранения файла {label}")
         except Exception as e:
@@ -1526,7 +1600,7 @@ class SessionManager:
 
     def _process_parsed_doc_bg(self, session_id: str, doc_path: str,
                                original_name: str, doc: str) -> None:
-        """Фоновый разбор PDF ВОР/ПД: текст/таблицы → JSON и XLSX в сессии."""
+        """Фоновый разбор ВОР/ПД: текст/таблицы → JSON и XLSX в сессии."""
         cfg = _DOC_PARSE_CONFIG[doc]
         label = cfg["label"]
         prefix = cfg["status_prefix"]
@@ -1538,7 +1612,7 @@ class SessionManager:
             app_cfg = load_config()
             parser_config = pd_parser.Config(
                 llm_base_url=app_cfg.ollama_url,
-                llm_model=app_cfg.model_ollama,
+                llm_model=app_cfg.documents_model,
             )
 
             def _progress(message: str) -> None:
@@ -1574,7 +1648,7 @@ class SessionManager:
                                 "size": os.path.getsize(path),
                             })
                     self._sessions[session_id]["files"] = files
-                    self._save()
+                    self._save(session_id)
 
             count = len(result.get("items") or [])
             self._update(
@@ -1784,7 +1858,75 @@ class SessionManager:
             f"{len(overrides_by_pos)} строк"
         )
 
-    def new_run(self, session_id: str, row_indices: List[int], 
+    @staticmethod
+    def _failed_ifc_run(s):
+        if not s or s.get('source_type') != 'ifc' or s.get('status') != 'error':
+            return None
+        return next((r for r in s.get('runs') or [] if r.get('run_id') == s.get('current_run_id')
+                     and r.get('status') == 'error' and r.get('selected_rows')), None)
+
+    @staticmethod
+    def interrupted_run(s):
+        run = SessionManager._failed_ifc_run(s)
+        return run if run and run.get('error') == 'Обработка прервана перезапуском сервиса' else None
+
+    def resume_run(self, session_id):
+        with self._state_lock:
+            if session_id in self._reserved:
+                raise SessionBusy('Проект занят')
+            self._reserved.add(session_id)
+        try:
+            s = self.get(session_id)
+            previous = self.interrupted_run(s)
+            if not previous:
+                raise SessionBusy('Нет прерванного запуска IFC')
+            run = dict(previous, status='processing', error=None)
+            number = run['run_number']
+            folder = os.path.join(self.output_folder, session_id, f'run_{number:03d}')
+            path = self._get_original_excel_path(session_id) or s.get('excel_file_path')
+            if not path or not os.path.isfile(path) or not os.path.isdir(folder):
+                raise ValueError('Не найден исходный Excel или каталог запуска')
+            stage = s.get('progress', 0)
+            checkpoint = None
+            if run['processing_type'] == 'AR' and stage >= 75:
+                from src.services.works_table_selector import WORKS_TABLES_JSON_FILENAME
+                from src.services.works_fetcher import WORKS_JSON_FILENAME
+                paths = [os.path.join(folder, f) for f in (WORKS_TABLES_JSON_FILENAME, WORKS_JSON_FILENAME,
+                                                         'filtered_elements.xlsx', 'filtered_elements_grouped_AR.json')]
+                if all(os.path.isfile(f) and os.path.getsize(f) for f in paths):
+                    checkpoint = paths[0]
+            excel = os.path.join(folder, os.path.basename(path))
+            if not checkpoint:
+                shutil.copy2(path, excel)
+            worker = threading.Thread(target=self._run_processing_pipeline_in_run, daemon=True,
+                args=(session_id, run['run_id'], number, folder, excel, run['selected_rows'],
+                      run.get('construction_types'), run.get('construction_materials'), run.get('building_height'),
+                      run['processing_type'], run.get('global_constants'), run.get('material_code_overrides')),
+                kwargs={'checkpoint': checkpoint, 'resume_stage': stage})
+            runs = [run if r is previous else r for r in s['runs']]
+            self._commit(session_id, dict(status='processing', runs=runs, error=None,
+                         progress=stage if checkpoint else 0, progress_message=f'Возобновление запуска {number}'))
+            try:
+                worker.start()
+            except Exception:
+                self._commit(session_id, {k:s.get(k) for k in ('status','runs','error','progress','progress_message')})
+                raise
+        finally:
+            with self._state_lock:
+                self._reserved.discard(session_id)
+
+    def new_run(self, session_id: str, row_indices: List[int], *args, **kwargs):
+        with self._state_lock:
+            if session_id in self._reserved:
+                raise SessionBusy('Проект занят')
+            self._reserved.add(session_id)
+        try:
+            return self._start_run(session_id, row_indices, *args, **kwargs)
+        finally:
+            with self._state_lock:
+                self._reserved.discard(session_id)
+
+    def _start_run(self, session_id: str, row_indices: List[int],
                 construction_types: Dict[int, str] = None,
                 construction_materials: Dict[int, str] = None,
                 building_height: float = None, 
@@ -1793,7 +1935,8 @@ class SessionManager:
                 global_constants: Dict[str, str] = None,
                 floor_height: float = None,
                 material_code_overrides: Dict[int, str] = None,
-                project_conditions: Dict[str, Any] = None) -> Dict[str, Any]:
+                project_conditions: Dict[str, Any] = None,
+                period: Optional[dict] = None) -> Dict[str, Any]:
         
         s = self.get(session_id)
         if not s:
@@ -1803,8 +1946,8 @@ class SessionManager:
         if processing_type not in ("KR", "AR", "ARCH"):
             processing_type = "KR"
         
-        if s["status"] not in ("ifc_processed", "selecting_rows", "completed"):
-            raise RuntimeError(f"Неверный статус сессии: {s['status']}")
+        if s["status"] not in ("ifc_processed", "selecting_rows", "completed") and not self._failed_ifc_run(s):
+            raise SessionBusy(f"Неверный статус сессии: {s['status']}")
         
         if not row_indices:
             raise ValueError("Необходимо выбрать хотя бы одну строку")
@@ -1825,11 +1968,78 @@ class SessionManager:
         logger.info(f"Новый запуск: сессия={session_id}, Excel={excel_path}, строк={len(row_indices)}, тип={processing_type}")
         
         run_id = str(uuid.uuid4())
-        runs = s.get('runs', [])
-        run_number = len(runs) + 1
+        period = {k: (s if period is None else period).get(k) for k in ('tsn_period_index', 'tsn_addition')}
+        runs = s.get('runs') or []
+        run_number = max((r.get('run_number', 0) for r in runs), default=0) + 1
         session_dir = os.path.join(self.output_folder, session_id)
         run_dir = os.path.join(session_dir, f'run_{run_number:03d}')
-        os.makedirs(run_dir, exist_ok=True)
+        while os.path.exists(run_dir):
+            run_number += 1
+            run_dir = os.path.join(session_dir, f'run_{run_number:03d}')
+        os.makedirs(run_dir, exist_ok=False)
+        try:
+            run_excel_path = self._prepare_run_files(s, session_dir, run_dir, excel_path, project_conditions)
+            run = {
+                **period,
+                "run_id": run_id,
+                "run_number": run_number,
+                "processing_type": processing_type,
+                "status": "processing",
+                "selected_rows": row_indices,
+                "construction_types": construction_types or {},
+                "construction_materials": construction_materials or {},
+                "building_height": building_height,
+                "floor_height": floor_height,
+                "grouped_data": grouped_data or {},
+                "global_constants": global_constants or {},
+                "material_code_overrides": material_code_overrides or {},
+                "files": [],
+                "created_at": datetime.utcnow().isoformat() + "Z",
+                "final_json_status": None,
+                "final_json_error": None,
+                "final_json_processing_type": None,
+            }
+
+            self._commit(session_id, dict(
+                current_run_id=run_id, runs=[*runs, run], status="processing",
+                progress=0, error=None, **period,
+                progress_message=f"Запуск {run_number} ({processing_type}): выбрано {len(row_indices)} строк"
+            ))
+        except Exception:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise
+
+        thread = threading.Thread(
+            target=self._run_processing_pipeline_in_run,
+            args=(session_id, run_id, run_number, run_dir, run_excel_path,
+                row_indices, construction_types or {}, construction_materials or {},
+                building_height, processing_type, global_constants or {},
+                material_code_overrides or {}),
+            daemon=True,
+            name=f"Pipeline-Run{run_number}-{session_id[:8]}"
+        )
+        try:
+            thread.start()
+        except Exception as exc:
+            with self._state_lock:
+                run.update(status='error', error=str(exc))
+                self._update(session_id, status=s['status'], error=str(exc),
+                             current_run_id=s.get('current_run_id'),
+                             **{k: s.get(k) for k in period})
+            raise
+
+        return {
+            "session_id": session_id,
+            "run_id": run_id,
+            "run_number": run_number,
+            "processing_type": processing_type,
+            "status": "processing",
+            "selected_rows": len(row_indices),
+            "message": f"Запуск {run_number} ({processing_type}): выбрано {len(row_indices)} строк, начата обработка"
+        }
+
+    @staticmethod
+    def _prepare_run_files(s, session_dir, run_dir, excel_path, project_conditions):
         if project_conditions is not None:
             with open(os.path.join(run_dir, "Параметры_проекта_ВОР.json"), "w", encoding="utf-8") as stream:
                 json.dump(project_conditions, stream, ensure_ascii=False)
@@ -1869,59 +2079,8 @@ class SessionManager:
                     shutil.copy2(context_path, os.path.join(run_dir, drawing_context_file))
                     break
 
-        run = {
-            "run_id": run_id,
-            "run_number": run_number,
-            "processing_type": processing_type,
-            "status": "processing",
-            "selected_rows": row_indices,
-            "construction_types": construction_types or {},
-            "construction_materials": construction_materials or {},
-            "building_height": building_height,
-            "floor_height": floor_height,
-            "grouped_data": grouped_data or {},
-            "global_constants": global_constants or {},
-            "material_code_overrides": material_code_overrides or {},
-            "files": [],
-            "created_at": datetime.utcnow().isoformat() + "Z",
-            "final_json_status": None,
-            "final_json_error": None,
-            "final_json_processing_type": None,
-        }
-        
-        runs.append(run)
-        
-        self._update(
-            session_id,
-            current_run_id=run_id,
-            runs=runs,
-            status="processing",
-            progress=0,
-            error=None,
-            progress_message=f"Запуск {run_number} ({processing_type}): выбрано {len(row_indices)} строк"
-        )
-        
-        thread = threading.Thread(
-            target=self._run_processing_pipeline_in_run,
-            args=(session_id, run_id, run_number, run_dir, run_excel_path, 
-                row_indices, construction_types or {}, construction_materials or {}, 
-                building_height, processing_type, global_constants or {},
-                material_code_overrides or {}),
-            daemon=True,
-            name=f"Pipeline-Run{run_number}-{session_id[:8]}"
-        )
-        thread.start()
-        
-        return {
-            "session_id": session_id,
-            "run_id": run_id,
-            "run_number": run_number,
-            "processing_type": processing_type,
-            "status": "processing",
-            "selected_rows": len(row_indices),
-            "message": f"Запуск {run_number} ({processing_type}): выбрано {len(row_indices)} строк, начата обработка"
-        }
-    
+        return run_excel_path
+
     def switch_run(self, session_id: str, run_id: str) -> Dict[str, Any]:
         s = self.get(session_id)
         if not s:
@@ -1933,7 +2092,7 @@ class SessionManager:
         if not target_run:
             raise ValueError(f"Запуск {run_id} не найден")
         
-        self._update(session_id, current_run_id=run_id)
+        self._commit(session_id, dict(current_run_id=run_id))
         
         return {
             "session_id": session_id,
@@ -1970,13 +2129,14 @@ class SessionManager:
                     global_constants: Dict[str, str] = None,
                     floor_height: float = None,
                     material_code_overrides: Dict[int, str] = None,
-                project_conditions: Dict[str, Any] = None) -> Dict[str, Any]:
+                    project_conditions: Dict[str, Any] = None,
+                    period: Optional[dict] = None) -> Dict[str, Any]:
         s = self.get(session_id)
         if not s:
             raise KeyError("Сессия не найдена")
         
-        if s["status"] not in ("ifc_processed", "selecting_rows"):
-            raise RuntimeError(f"Неверный статус сессии: {s['status']}")
+        if s["status"] not in ("ifc_processed", "selecting_rows") and not self._failed_ifc_run(s):
+            raise SessionBusy(f"Неверный статус сессии: {s['status']}")
         
         if not all_rows and not row_indices:
             raise ValueError("Необходимо выбрать хотя бы одну строку")
@@ -2005,7 +2165,7 @@ class SessionManager:
             row_types or {}, row_materials or {},
             building_height, grouped_data or {},
             processing_type, global_constants or {},
-            floor_height, material_code_overrides or {}, project_conditions
+            floor_height, material_code_overrides or {}, project_conditions, period
         )
     
     def _run_processing_pipeline_in_run(self, session_id: str, run_id: str, 
@@ -2016,11 +2176,19 @@ class SessionManager:
                                          building_height: float = None,
                                          processing_type: str = "KR",
                                          global_constants: Dict[str, str] = None,
-                                         material_code_overrides: Dict[int, str] = None) -> None:
-        try:
-            processing_type = processing_type.upper()
-            if processing_type not in ("KR", "AR", "ARCH"):
-                processing_type = "KR"
+                                         material_code_overrides: Dict[int, str] = None,
+                                         checkpoint=None, resume_stage=0) -> None:
+        processing_type = processing_type.upper()
+        if processing_type not in ("KR", "AR", "ARCH"):
+            processing_type = "KR"
+
+        with self._state_lock:
+            session = self._sessions.get(session_id, {})
+            run_config = next((r for r in session.get('runs', []) if r.get('run_id') == run_id), {})
+            period_index = run_config.get('tsn_period_index', session.get('tsn_period_index'))
+            period_addition = run_config.get('tsn_addition', session.get('tsn_addition'))
+
+        def prepare(excel_path, row_indices, global_constants):
             
             logger.info(f"Запуск пайплайна: run={run_number}, тип={processing_type}")
             
@@ -2335,7 +2503,6 @@ class SessionManager:
                     f"Запуск {run_number}: Формирование финального перечня работ..."
                 )
                 build_final_works_from_api(api_results, run_dir)
-                period_index = self._sessions.get(session_id, {}).get('tsn_period_index')
                 if period_index is not None:
                     from src.services.works_fetcher import prepare_estimate_period
                     prepare_estimate_period(run_dir, session_dir, period_index)
@@ -2438,7 +2605,6 @@ class SessionManager:
                     else:
                         from src.services.works_fetcher import fetch_and_save_works
 
-                    period_index = self._sessions.get(session_id, {}).get('tsn_period_index')
                     fetch_and_save_works(works_json_path, session_dir, run_dir, **({'period_index': period_index} if period_index is not None else {}))
                 except Exception as exc:
                     # The local selector may continue without this API; the
@@ -2449,6 +2615,16 @@ class SessionManager:
                         exc_info=True,
                     )
 
+                return works_json_path, works_fetch_error
+
+        try:
+            session_dir = os.path.join(self.output_folder, session_id)
+            prepared = (checkpoint, None) if checkpoint else prepare(excel_path, row_indices, global_constants)
+            finished = checkpoint and resume_stage >= 95 and all(
+                os.path.isfile(os.path.join(run_dir, 'Финальный_перечень_работ.' + ext))
+                for ext in ('json', 'xlsx'))
+            if processing_type in ('AR', 'ARCH') and not finished:
+                works_json_path, works_fetch_error = prepared
                 # АР: финальный подбор подходящих работ через LLM —
                 # для каждой группы элементов из работ-кандидатов цифрового
                 # сборника (Подобранные_работы.json) LLM выбирает нужные
@@ -2504,6 +2680,12 @@ class SessionManager:
                             tables_json_path=works_json_path,
                             works_json_path=works_fetcher_path,
                             run_dir=run_dir,
+                            **({'progress': lambda i, total: self._update_progress(
+                                session_id, 75 + 19*i//total,
+                                f"Запуск {run_number}: Подбор работ, группа {i+1} из {total}" if i < total else
+                                (f"Запуск {run_number}: Проверка коэффициентов АР и формирование перечня" if processing_type == 'ARCH' else
+                                f"Запуск {run_number}: Сохранение результатов. Расчёт объёмов и формирование Excel и JSON")
+                            )} if processing_type in ('AR', 'ARCH') else {}),
                         )
                     missing = [os.path.basename(path) for path in (final_json_path, final_xlsx_path)
                                if not os.path.isfile(path) or os.path.getsize(path) == 0]
@@ -2553,6 +2735,7 @@ class SessionManager:
                 logger.error(f"Ошибка при сборке финального JSON: {e}", exc_info=True)
             
             # Separate estimate export: source quantities and current-price totals are immutable.
+            estimate_warning = ''
             try:
                 from src.services.estimate_export import build as build_estimate
                 self._update_progress(session_id, 98, f"Запуск {run_number}: Сметная форма и проверка коэффициентов...")
@@ -2563,11 +2746,32 @@ class SessionManager:
                     if now - last_progress[0] >= 15:
                         last_progress[0] = now
                         self._update_progress(session_id, 98, f"Запуск {run_number}: Сметная форма и проверка коэффициентов: строка {index + 1} из {total}, {code}")
-                estimate = build_estimate(run_dir, project_name=ifc_file_name, project_address=(self.get(session_id) or {}).get('project_address') or '', progress=estimate_progress)
-                self.register_file(session_id, os.path.join(run_dir, 'Смета_по_сформированному_перечню.xlsx'))
+                session = self.get(session_id) or {}
+                if session.get('source_type') == 'ifc':
+                    from pathlib import Path
+                    from src.services.typical_vor_documents import detect
+                    from src.services.estimate_conditions import apply_conditions
+                    documents = {k: session[k + '_file_path'] for k in ('pos', 'pz', 'pd')
+                                 if session.get(k + '_file_path') and Path(session[k + '_file_path']).is_file()}
+                    if documents:
+                        path = Path(run_dir) / 'Параметры_проекта_ВОР.json'
+                        params = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+                        found = detect(Path(session_dir) / 'model.ifc', documents, session_dir, analyze_conditions=True)
+                        explicit = [k for k, v in params.items() if v and k not in params.get('sources', {})]
+                        apply_conditions(params, found['project_evidence'], explicit)
+                        path.write_text(json.dumps(params, ensure_ascii=False), encoding='utf-8')
+                    from src.services.estimate_export import build_periods
+                    estimate = build_periods(
+                        run_dir, period_index, addition=period_addition, project_name=ifc_file_name,
+                        project_address=session.get('project_address') or '', document_paths=documents,
+                        progress=lambda step, total, message: self._update_progress(session_id, 99, message))
+                else:
+                    estimate = build_estimate(run_dir, project_name=ifc_file_name,
+                                              project_address=session.get('project_address') or '', progress=estimate_progress)
                 if estimate['warnings']:
                     logger.warning("Сметная форма: %s предупреждений", len(estimate['warnings']))
             except Exception as exc:
+                estimate_warning = '. Не удалось сформировать смету за оба периода' if period_index is not None and session.get('source_type') == 'ifc' else '. Не удалось сформировать смету'
                 logger.error("Не удалось сформировать сметную форму: %s", exc, exc_info=True)
 
             # =====================================================================
@@ -2708,8 +2912,8 @@ class SessionManager:
                     self._sessions[session_id]['error'] = None
                     self._sessions[session_id]['has_results'] = True
                     self._sessions[session_id]['progress'] = 100
-                    self._sessions[session_id]['progress_message'] = f"Запуск {run_number} ({processing_type}) завершён"
-                    self._save()
+                    self._sessions[session_id]['progress_message'] = f"Запуск {run_number} ({processing_type}) завершён{estimate_warning}"
+                    self._save(session_id)
             
         except Exception as e:
             import traceback
@@ -2728,7 +2932,7 @@ class SessionManager:
                     self._sessions[session_id]['status'] = 'error'
                     self._sessions[session_id]['error'] = error_msg
                     self._sessions[session_id]['progress_message'] = f'Запуск {run_number}: {error_msg}'
-                    self._save()
+                    self._save(session_id)
     
     # =====================================================================
     #  СБОРКА ФИНАЛЬНОГО JSON (по номеру запуска)
@@ -2821,7 +3025,7 @@ class SessionManager:
                         run['final_json_processing_type'] = processing_type
                         break
                 self._sessions[session_id]['runs'] = runs
-                self._save()
+                self._save(session_id)
         
         # Запускаем сборку в фоне
         thread = threading.Thread(
@@ -3034,38 +3238,37 @@ class SessionManager:
         if s.get("source_type") != "ifc":
             raise ValueError("3D модель доступна только для IFC файлов")
 
-        # Файл уже готов
-        existing = self._find_glb_path(session_id)
-        if existing:
-            return {
-                "status": "ready",
-                "filename": "3Dmodel.glb",
-                "size": os.path.getsize(existing),
-                "download_url": f"/ifc-vor/api/session/{session_id}/download/3Dmodel.glb",
-            }
+        with self._state_lock:
+            thread = self._glb_threads.get(session_id)
+            if thread is not None and thread.is_alive():
+                return {"status": "creating", "filename": "3Dmodel.glb"}
 
-        # Генерация уже идёт
-        thread = self._glb_threads.get(session_id)
-        if thread is not None and thread.is_alive():
-            return {"status": "creating", "filename": "3Dmodel.glb"}
+            existing = self._find_glb_path(session_id)
+            if existing:
+                return {
+                    "status": "ready",
+                    "filename": "3Dmodel.glb",
+                    "size": os.path.getsize(existing),
+                    "download_url": f"/ifc-vor/api/session/{session_id}/download/3Dmodel.glb",
+                }
 
-        ifc_path = self._get_ifc_path(session_id)
-        if not ifc_path:
-            raise RuntimeError("Исходный IFC файл не найден")
+            ifc_path = self._get_ifc_path(session_id)
+            if not ifc_path:
+                raise RuntimeError("Исходный IFC файл не найден")
 
-        session_dir = os.path.join(self.output_folder, session_id)
-        os.makedirs(session_dir, exist_ok=True)
+            session_dir = os.path.join(self.output_folder, session_id)
+            os.makedirs(session_dir, exist_ok=True)
 
-        self._update(session_id, glb_status="creating", glb_error=None)
+            self._update(session_id, glb_status="creating", glb_error=None)
 
-        bg_thread = threading.Thread(
-            target=self._generate_3d_model_bg,
-            args=(session_id, ifc_path, session_dir),
-            daemon=True,
-            name=f"GLB-Generation-{session_id[:8]}"
-        )
-        self._glb_threads[session_id] = bg_thread
-        bg_thread.start()
+            bg_thread = threading.Thread(
+                target=self._generate_3d_model_bg,
+                args=(session_id, ifc_path, session_dir),
+                daemon=True,
+                name=f"GLB-Generation-{session_id[:8]}"
+            )
+            self._glb_threads[session_id] = bg_thread
+            bg_thread.start()
 
         return {"status": "creating", "filename": "3Dmodel.glb"}
 
@@ -3074,6 +3277,11 @@ class SessionManager:
         s = self.get(session_id)
         if not s:
             raise KeyError("Сессия не найдена")
+
+        with self._state_lock:
+            thread = self._glb_threads.get(session_id)
+            if thread is not None and thread.is_alive():
+                return {"status": "creating", "filename": "3Dmodel.glb"}
 
         existing = self._find_glb_path(session_id)
         if existing:
@@ -3112,7 +3320,7 @@ class SessionManager:
                     self._sessions[session_id]["files"] = files
                     self._sessions[session_id]["glb_status"] = "ready"
                     self._sessions[session_id]["glb_error"] = None
-                    self._save()
+                    self._save(session_id)
             logger.info(f"3D модель успешно создана для сессии {session_id}")
         except Exception as e:
             import traceback
@@ -3121,4 +3329,5 @@ class SessionManager:
             )
             self._update(session_id, glb_status="error", glb_error=str(e))
         finally:
-            self._glb_threads.pop(session_id, None)
+            with self._state_lock:
+                self._glb_threads.pop(session_id, None)

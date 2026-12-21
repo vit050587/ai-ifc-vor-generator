@@ -79,6 +79,7 @@ class RebarRow:
     source_context: str = ""
     cross_section: str = ""
     external_scope: str = ""
+    discrepancy: str = ""
 
 
 @dataclass
@@ -220,30 +221,46 @@ def rebar_label(diameter: Optional[int], rebar_class: Optional[str]) -> str:
     return "Арматура"
 
 
-def row_components(rows: List[dict]) -> Dict[Tuple[str, str, str], str]:
-    """Подтип лестничной строки ВОР заказчика: ``(раздел, блок, позиция) → flight|landing``.
-
-    У заказчика объёмы маршей и площадок идут отдельными строками
-    («Лестничные марши подвала …», «Лестничные площадки подвала …»), а
-    сопутствующие строки («Опалубка», «Арматура класса …») подтипа не содержат.
-    Такие строки наследуют подтип от ближайшей предыдущей строки с явным
-    подтипом в пределах раздела и блока.
-    """
-    result: Dict[Tuple[str, str, str], str] = {}
-    current: Dict[Tuple[str, str], str] = {}
+def row_components(rows: List[dict]) -> Dict[int, str]:
+    """Resolve each physical line before position numbers restart in another block."""
+    result = {}
+    current = ''
+    previous = None
     for row in rows:
-        section = str(row.get("section") or "").strip()
-        block = str(row.get("block") or "").strip()
-        key = (section, block)
-        component = mapping.stair_component(str(row.get("name") or ""))
-        if not component and mapping.detect_kind(str(row.get('name') or '')) in ('stair', 'precast'):
-            component = 'combined'
+        key = tuple(row.get(field) for field in ('part', 'section', 'block', 'construction'))
+        if key != previous:
+            current = ''
+            previous = key
+        name = row.get('name') or ''
+        component = mapping.stair_component(name)
         if component:
-            current[key] = component
-        else:
-            component = current.get(key, "")
-        result[(section, block, str(row.get("pos") or "").strip())] = component
+            current = component
+        elif mapping.detect_kind(name) in ('stair', 'precast'):
+            current = 'combined'
+        result[id(row)] = current
     return result
+
+
+def rebar_warning(rows, index):
+    """Explain a discrepancy within one source work, including page breaks."""
+    def number(value):
+        return f'{value:.12g}'.replace('.', ',')
+
+    parent = rows[index]
+    declared, total = parent['volume_now'], parent['diameter_total']
+    children = rows[index+1:index+1+parent.get('diameter_count', 0)]
+    if (any(c.get('parent_pos') != parent.get('pos') or c.get('rebar_parent') != parent.get('name')
+            or c.get('volume_now') is None for c in children)
+            or abs(sum(c['volume_now'] for c in children) - total) > 1e-8):
+        children = []
+    pages = ', '.join(dict.fromkeys(str(c['page']) for c in [parent, *children] if c.get('page')))
+    section = re.sub(r'^(?=\d+\. )', 'раздел ', parent.get('section') or '')
+    scope = ', '.join(v.strip().rstrip('.') for v in (parent.get('block'), section, parent.get('name')) if v)
+    terms = ' + '.join(f"{number(c['volume_now'])} т ({c['name']})" for c in children)
+    location = f' (стр. {pages})' if pages else ''
+    return (f"Проверьте поз. {parent.get('pos')} в ВОР проекта{location}. {scope}. "
+            f"Указано {number(declared)} т. По диаметрам {terms + ' = ' if terms else ''}{number(total)} т. "
+            f"Разница {number(abs(declared-total)*1000)} кг.")
 
 
 def extract_rebar(rows: List[dict]) -> RebarData:
@@ -260,6 +277,8 @@ def extract_rebar(rows: List[dict]) -> RebarData:
     (из наименований строк блока — «… толщиной 1000мм …») — она используется
     для точного отнесения арматуры к геометрическим блокам типового ВОР.
     """
+    from .quantity import prepare_measures
+    rows = prepare_measures(rows)
     data = RebarData()
     from .customer_scope import first_floor_cover_scopes
     first_floor = first_floor_cover_scopes(rows)
@@ -273,14 +292,20 @@ def extract_rebar(rows: List[dict]) -> RebarData:
     section_labels = {}
     declared_specs = {}
     declared_sections = {}
+    vertical_kinds = {}
     for row in rows:
+        scope = (str(row.get('section') or '').strip(), str(row.get('block') or '').strip())
+        if 'вертикальные несущие конструкции' in scope[0].lower():
+            kind = mapping.detect_kind(row.get('name') or '')
+            if kind in ('wall', 'column'):
+                vertical_kinds.setdefault(scope, set()).add(kind)
         name = str(row.get('name') or '')
-        values = mapping.thickness_values(name)
-        if values and 'подготовк' not in name.lower():
-            key = (str(row.get("section") or "").strip(),
-                   str(row.get("block") or "").strip())
-            thickness_map[key] = values[0] if len(values) == 1 else None
-        if 'подготовк' not in name.lower():
+        if mapping.structural_dimensions(name):
+            values = mapping.thickness_values(name)
+            if values:
+                key = (str(row.get("section") or "").strip(),
+                       str(row.get("block") or "").strip())
+                thickness_map[key] = values[0] if len(values) == 1 else None
             key = (str(row.get('section') or '').strip(), str(row.get('block') or '').strip())
             spec = parse(name)
             if spec:
@@ -318,14 +343,15 @@ def extract_rebar(rows: List[dict]) -> RebarData:
     parents_with_children = set()
     for row in rows:
         pos = str(row.get("pos") or "").strip()
-        if "." in pos:
+        if "." in pos and _is_unit(row.get("unit") or "", _TON_UNITS):
             parents_with_children.add((str(row.get("section") or "").strip(),
                                        str(row.get("block") or "").strip(),
                                        pos.split(".", 1)[0]))
 
     last_class_by_section: Dict[str, str] = {}
+    discrepancy = ""
 
-    for row in rows:
+    for index, row in enumerate(rows):
         name = str(row.get("name") or "").strip()
         unit = row.get("unit") or ""
         if not _is_unit(unit, _TON_UNITS):
@@ -335,7 +361,14 @@ def extract_rebar(rows: List[dict]) -> RebarData:
         block = str(row.get("block") or "").strip()
         parent_pos = pos.split(".", 1)[0] if "." in pos else None
         parent_key = (section, block, parent_pos) if parent_pos is not None else None
-        is_rebar = mapping.is_rebar_text(name) or (parent_key is not None
+        if not row.get('rebar_parent'):
+            discrepancy = ""
+        if row.get('has_diameters'):
+            declared, details = row.get('volume_now'), row.get('diameter_total')
+            if declared is not None and details is not None and abs(declared - details) > .005 * (1 + row.get('diameter_count', 0)) + 1e-9:
+                discrepancy = rebar_warning(rows, index)
+            continue
+        is_rebar = row.get('rebar_parent') or mapping.is_rebar_text(name) or (parent_key is not None
                                                    and parent_key in rebar_parents)
         if not is_rebar:
             continue
@@ -345,13 +378,15 @@ def extract_rebar(rows: List[dict]) -> RebarData:
         volume = source_quantity(volume, row)
 
         diameter, rebar_class = mapping.parse_rebar_spec(name)
-        group = name
+        group = row.get('rebar_parent') or name
+        if row.get('rebar_parent'):
+            rebar_class = rebar_class or mapping.parse_rebar_spec(group)[1]
         if parent_key is not None and parent_key in rebar_parents:
             parent_class, parent_name = rebar_parents[parent_key]
-            group = parent_name
+            group = parent_name if not row.get('rebar_parent') else group
             if rebar_class is None:
                 rebar_class = parent_class
-        if rebar_class is None:
+        if rebar_class is None and not row.get('rebar_parent'):
             rebar_class = last_class_by_section.get(section)
         if mapping.is_rebar_text(name) and rebar_class and diameter is None:
             last_class_by_section[section] = rebar_class
@@ -363,15 +398,29 @@ def extract_rebar(rows: List[dict]) -> RebarData:
         thickness = row.get('geometry_values', ())
         thickness = thickness[0] if len(thickness)==1 else None if row.get('normalized_scope') else thickness_map.get((section, block))
         scope_section = f'{section} / {block}' if mapping.detect_kind(block) == 'crane_foundation' else section
+        source_kind = None if row.get("external_scope") else (
+            row.get("construction_kind") or mapping.detect_kind(row.get('rebar_parent'))
+            or mapping.detect_kind(row.get('construction')))
+        candidates = vertical_kinds.get((section, block), set())
+        if not source_kind and len(candidates) == 1 and not row.get('external_scope'):
+            source_kind = next(iter(candidates))
+        spec = row.get('thickness_spec') if row.get('normalized_scope') else thickness_specs.get((section,block))
+        cross_section = (_section_label(row.get('construction') or block) or '') if row.get('normalized_scope') else section_labels.get((section,block),'')
+        if row.get('rebar_parent'):
+            if source_kind in ('column', 'beam'):
+                thickness = spec = None
+            else:
+                cross_section = ''
         data.rows.append(RebarRow(section=scope_section, name=name, diameter=diameter,
                                   rebar_class=rebar_class, volume=volume,
-                                  group=group, thickness=thickness,
-                                  component=components.get((section, block, pos), ""),
-                                  source_kind=None if row.get("external_scope") else row.get("construction_kind"), source_part="above" if (section, block) in first_floor else row.get("building_part"),
+                                  group=group, thickness=thickness, discrepancy=discrepancy,
+                                  component=mapping.stair_component(group) or components.get(id(row), ""),
+                                  source_kind=source_kind,
+                                  source_part="above" if (section, block) in first_floor else row.get("building_part") or mapping.detect_part(row.get('part')) or mapping.detect_part(section),
                                   normalized_scope=row.get("normalized_scope", False),
-                                  thickness_spec=row.get('thickness_spec') if row.get('normalized_scope') else thickness_specs.get((section,block)),
+                                  thickness_spec=spec,
                                   source_context=' / '.join(dict.fromkeys(filter(None, [section, block, row.get('construction')]))),
-                                  cross_section=(_section_label(row.get('construction') or block) or '') if row.get('normalized_scope') else section_labels.get((section,block),''),
+                                  cross_section=cross_section,
                                   external_scope=row.get('external_scope') or ''))
         data.by_section[section] = data.by_section.get(section, 0.0) + volume
         key = (diameter, rebar_class or "")
@@ -568,7 +617,7 @@ def load_documents(paths: Dict[str, str], use_llm: bool = True,
     from src.services import doc_pdf_parser
 
     cfg = load_config()
-    llm_config = pd_parser.Config(llm_base_url=cfg.ollama_url, llm_model=cfg.model_ollama)
+    llm_config = pd_parser.Config(llm_base_url=cfg.ollama_url, llm_model=cfg.documents_model)
 
     for kind in ("pos", "pz", "pd"):
         path = paths.get(kind)

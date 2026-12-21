@@ -1404,7 +1404,8 @@ def warm_formwork_surface_cache(model, elements=None, formwork=True):
                     # second engine call when the perimeter/depth QTO is absent.
                     result['_bbox_native'] = tuple(np.ptp(world_vertices, axis=0) / unit_scale)
                     cache[shape.id] = result
-            reuse_mesh(by_id[shape.id], local_vertices, shape.geometry.faces)
+            reuse_mesh(by_id[shape.id], local_vertices, shape.geometry.faces,
+                       getattr(shape.geometry, 'item_ids', ()) if by_id[shape.id].is_a('IfcSlab') else ())
             count += 1
             now = time.perf_counter()
             if now - last_progress >= 10:
@@ -1793,6 +1794,33 @@ def _collect_element_data(element, compute_bbox_qto=True, compute_dimensions=Fal
 #  ГЛАВНАЯ ФУНКЦИЯ
 # =====================================================================
 
+def _proxy_flight(element):
+    import re
+    label = f"{element.Name} {element.ObjectType}"
+    if re.search('марш', label, re.I) and re.search('сборн', label, re.I):
+        return 'Сборный лестничный марш'
+    if not re.search('обобщенн|generic model', label, re.I):
+        return ''
+    import ifcopenshell.geom
+    from ifcopenshell.util.shape import get_vertices, get_faces
+    try:
+        shape = ifcopenshell.geom.create_shape(ifcopenshell.geom.settings(), element)
+        triangles = get_vertices(shape.geometry)[get_faces(shape.geometry)]
+        normals = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
+        top = triangles[(normals[:,2] > 0) & (np.abs(normals[:,:2]).sum(axis=1) < 1e-6)]
+        levels = np.unique(np.round(top[:,0,2], 3))
+        if len(levels) < 4 or not (0.1 <= np.diff(levels).min() <= np.diff(levels).max() <= 0.22):
+            return ''
+        centers = np.array([t[:,:,:2].mean(axis=(0,1)) for t in
+                            (top[np.round(top[:,0,2], 3) == z] for z in levels)])
+        runs = np.diff(centers, axis=0)
+        if np.allclose(runs, runs[0], atol=.02) and .20 <= np.linalg.norm(runs[0]) <= .45:
+            return 'Лестничный марш по геометрии'
+    except (RuntimeError, ValueError, IndexError, AttributeError):
+        pass
+    return ''
+
+
 def dump_ifc_elements_raw(
     ifc_file: str,
     output_folder: str,
@@ -1802,6 +1830,7 @@ def dump_ifc_elements_raw(
     dimension_classes=None,
     opening_ends: bool = False,
     formwork: bool = True,
+    sources=None,
 ) -> str:
     """Сохраняет XLSX со всеми элементами IFC и их сырыми параметрами.
 
@@ -1856,13 +1885,18 @@ def dump_ifc_elements_raw(
 
     warm_formwork_surface_cache(model, elements, formwork=formwork)
 
-    # В режимах ЦС/ИИ вырезы (IfcOpeningElement) и прокси-элементы
-    # (IfcBuildingElementProxy) не нужны в сыром дампе.
+    # Среди прокси встречаются сборные марши и безымянные лестницы.
+    flights = {}
+    if "IfcBuildingElementProxy" in (exclude_classes or ()):
+        for el in elements:
+            if el.is_a("IfcBuildingElementProxy") and (role := _proxy_flight(el)):
+                flights[el.GlobalId] = role
+    # Ступенчатая геометрия сама по себе не доказывает сборное исполнение.
     # Важно: ifcopenshell entity_instance.is_a() принимает только одну строку
     # с именем типа, поэтому проверяем каждый класс отдельно.
     excluded = tuple(exclude_classes or ())
     if excluded:
-        elements = [el for el in elements if not any(el.is_a(c) for c in excluded)]
+        elements = [el for el in elements if el.GlobalId in flights or not any(el.is_a(c) for c in excluded)]
         logger.info(f"Элементов после исключения {', '.join(excluded)}: {len(elements)}")
 
     if not elements:
@@ -1890,6 +1924,10 @@ def dump_ifc_elements_raw(
             opening_ends=opening_ends,
             formwork=formwork,
         )
+        if element.GlobalId in flights:
+            row['Признак марша IFC'] = flights[element.GlobalId]
+        if sources:
+            row['Исходный IFC'] = sources[element.GlobalId]
         rows.append(row)
         # Накапливаем колонки в порядке первого появления.
         for key in row.keys():

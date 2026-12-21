@@ -27,6 +27,7 @@ class ComparisonManager:
         self.root = Path(sessions.output_folder)
         self.lock = sessions._state_lock
         self.jobs = {}
+        migrated_states = []
         with self.lock:
             for sid, session in sessions._sessions.items():
                 if session.get('session_type') == 'comparison':
@@ -58,7 +59,7 @@ class ComparisonManager:
                     job.setdefault('created_at', created)
                     self.jobs[sid] = job
                     self._update(sid)
-                    (new_dir / 'state.json').rename(new_dir / 'legacy-comparison-state.json')
+                    migrated_states.append(new_dir)
                 except (ValueError, KeyError, OSError):
                     logger.exception('Cannot import comparison state %s', path)
             if legacy.is_dir() and not any(legacy.iterdir()):
@@ -66,7 +67,14 @@ class ComparisonManager:
             for sid, job in list(self.jobs.items()):
                 if job['status'] in self.ACTIVE:
                     job.update(status='error', message='Обработка прервана перезапуском сервиса. Создайте новое сравнение.', error='Сервис перезапущен')
-                self._update(sid)
+                self._update(sid, _persist=False)
+            if self.jobs:
+                self.sessions._save(*self.jobs, *(child for job in self.jobs.values() for child in job.get('sessions', [])))
+        for directory in migrated_states:
+            try:
+                (directory / 'state.json').rename(directory / 'legacy-comparison-state.json')
+            except OSError:
+                logger.exception('Cannot archive comparison state in %s', directory)
 
     def _write(self, job_id, name, payload):
         path = self.root / job_id / name
@@ -97,7 +105,7 @@ class ComparisonManager:
         if changed:self._write(job_id,'models.json',models)
         return models,changed
 
-    def _update(self, job_id, **fields):
+    def _update(self, job_id, *, _persist=True, **fields):
         with self.lock:
             job = self.jobs[job_id]
             # A deleted session must not be recreated by a background worker.
@@ -121,7 +129,8 @@ class ComparisonManager:
                 if child:
                     child['parent_session_id'] = job_id
             job['_registered'] = True
-            self.sessions._save()
+            if _persist:
+                self.sessions._save(job_id, *job.get('sessions', []))
 
     def _get_files_to_save(self, job: dict, job_id) -> list[dict]:
         files = []
@@ -141,22 +150,22 @@ class ComparisonManager:
             if job_id not in self.jobs or job_id not in self.sessions._sessions:
                 raise KeyError('Сравнение не найдено')
             job = copy.deepcopy(self.jobs[job_id])
-            job['has_matching_diagnostics'] = (self.root / job_id / 'semantic_match_diagnostics.jsonl').is_file()
-            job['input_exports'] = [name for name in EXPORT_FILES if (self.root/job_id/name).is_file() or (self.root/job_id/('models.json' if name=='generated_vor.xlsx' else 'estimates.json')).is_file()]
-            job['reuse_estimates'] = (self.root / job_id / 'estimates.json').is_file()
-            job['can_retry'] = (self.root / job_id / 'models.json').is_file() and (job['reuse_estimates'] or (bool(job.get('estimates')) and all(Path(f['path']).is_file() for f in job['estimates'])))
-            if job.get('mode') == 'AR' and job.get('sessions') and job['status'] in ('models_ready','completed','error'):
-                from .works_table_selector import get_constants_schema
-                from .comparison_documents import resolve_constants, material_choices
-                job['parameter_schema'] = get_constants_schema()
-                if not job.get('parameter_preview') or any('material_choices' not in m for m in job['parameter_preview']):
-                    preview = []
-                    for sid, source in zip(job['sessions'], job['sources']):
-                        _, rows = resolve_constants(job.get('documents', {}), self.root / sid, job['parameter_schema'])
-                        _, model_rows = resolve_constants({}, self.root / sid, job['parameter_schema'])
-                        preview.append({'session_id':sid,'source_file':source['name'],'constants':rows,'model_constants':model_rows, 'material_choices':material_choices(self.sessions, sid)})
-                    job['parameter_preview'] = preview
-            return job
+        job['has_matching_diagnostics'] = (self.root / job_id / 'semantic_match_diagnostics.jsonl').is_file()
+        job['input_exports'] = [name for name in EXPORT_FILES if (self.root/job_id/name).is_file() or (self.root/job_id/('models.json' if name=='generated_vor.xlsx' else 'estimates.json')).is_file()]
+        job['reuse_estimates'] = (self.root / job_id / 'estimates.json').is_file()
+        job['can_retry'] = (self.root / job_id / 'models.json').is_file() and (job['reuse_estimates'] or (bool(job.get('estimates')) and all(Path(f['path']).is_file() for f in job['estimates'])))
+        if job.get('mode') == 'AR' and job.get('sessions') and job['status'] in ('models_ready','completed','error'):
+            from .works_table_selector import get_constants_schema
+            from .comparison_documents import resolve_constants, material_choices
+            job['parameter_schema'] = get_constants_schema()
+            if not job.get('parameter_preview') or any('material_choices' not in m for m in job['parameter_preview']):
+                preview = []
+                for sid, source in zip(job['sessions'], job['sources']):
+                    _, rows = resolve_constants(job.get('documents', {}), self.root / sid, job['parameter_schema'])
+                    _, model_rows = resolve_constants({}, self.root / sid, job['parameter_schema'])
+                    preview.append({'session_id':sid,'source_file':source['name'],'constants':rows,'model_constants':model_rows, 'material_choices':material_choices(self.sessions, sid)})
+                job['parameter_preview'] = preview
+        return job
 
     def list(self):
         with self.lock:
@@ -165,7 +174,8 @@ class ComparisonManager:
     def _save_files(self, job_id, files, prefix):
         saved = []
         for index, file in enumerate(files):
-            name = secure_filename(file.filename) or 'file'
+            from .project_xml import stored_name
+            name = stored_name(file.filename, prefix) if prefix in ('pos','pz','pd') else secure_filename(file.filename) or 'file'
             path = self.root / job_id / f'{prefix}_{index}_{name}'
             file.save(path)
             saved.append({'name': file.filename, 'path': str(path)})
@@ -181,8 +191,8 @@ class ComparisonManager:
         documents = {kind: file for kind, file in (documents or {}).items() if file and file.filename}
         if documents and mode != 'AR':
             raise ValueError('ПОС, ПЗ, ВОР и ПД доступны только в режиме ИИ')
-        if any(kind not in ('pos','pz','vor','pd') or Path(file.filename).suffix.lower() != '.pdf' for kind,file in documents.items()):
-            raise ValueError('ПОС, ПЗ, ВОР и ПД должны быть PDF-файлами')
+        if any(kind not in ('pos','pz','vor','pd') or Path(file.filename).suffix.lower() not in (('.pdf',) if kind == 'vor' else ('.pdf', '.xml')) for kind,file in documents.items()):
+            raise ValueError('ПОС, ПЗ и ПД принимаются в PDF или XML, ВОР в PDF')
         job_id = str(uuid.uuid4())
         (self.root / job_id).mkdir()
         sources = self._save_files(job_id, files, 'model')
@@ -234,7 +244,7 @@ class ComparisonManager:
         from src.core.config import load_config
         from .comparison_documents import DOC_FILENAMES
         cfg = load_config()
-        config = pd_parser.Config(llm_base_url=cfg.ollama_url, llm_model=cfg.model_ollama)
+        config = pd_parser.Config(llm_base_url=cfg.ollama_url, llm_model=cfg.documents_model)
         for kind, document in documents.items():
             if document.get('status') == 'completed' and document.get('result') is not None:
                 continue
@@ -375,7 +385,7 @@ class ComparisonManager:
                     from .works_table_selector import get_constants_schema
                     child_dir = self.root / session_id
                     for kind, document in documents.items():
-                        shutil.copy2(document['path'], child_dir / f'{kind}_source.pdf')
+                        shutil.copy2(document['path'], child_dir / (kind + '_source' + Path(document['name']).suffix.lower()))
                         (child_dir / DOC_FILENAMES[kind]).write_text(json.dumps(document['result'], ensure_ascii=False), encoding='utf-8')
                     if 'pd_full' in job:
                         self._write(session_id, 'pd_full.json', job['pd_full'])

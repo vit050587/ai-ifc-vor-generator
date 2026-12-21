@@ -86,11 +86,46 @@ def adjustments(scope, base, pool, element):
     return []
 
 
+def technology_issue(scope, work):
+    title = str(work.get('title') or '')
+    source = str(scope.get('evidence') or scope.get('name') or '')
+    if has(title, 'вакуумирован') and (not has(source, 'вакуумирован') or has(source, 'без вакуумирован')):
+        return 'Вакуумирование бетона не подтверждено. Уточнить технологию пола.'
+    if re.search(r'треть[ея] шпа[тк]л', title, re.I):
+        if scope.get('role') == 'junction' or re.search(r'шпа[тк]л[её]в\w* шв', source, re.I):
+            return 'Заделка швов не подтверждает третий сплошной слой. Проверить состав основной работы.'
+        if not re.search(r'(?:треть|добавочн|дополнительн)\w* (?:сплошн\w* )?шпа[тк]л|'
+                         r'шпа[тк]л[^.;]{0,40}(?:третий|дополнительный|добавочный) слой', source, re.I) and layer_count(source) != 3:
+            return 'Не подтверждено дополнительное сплошное шпатлевание. Проверить состав основной отделки.'
+
+
 def compatible(scope, work, pool, element):
     source, title = scope['evidence'], str(work.get('title') or '')
     if is_adjustment(work):
         return False
     kind = scope.get('kind')
+    material = str(element.get('material') or '')
+    if element.get('ifc_class') == 'IfcDoor':
+        description = source + ' ' + str(element.get('name') or '')
+        if any(has(title, word) and not has(description, word) for word in ('шкаф', 'антресол')):
+            return False
+    if element.get('ifc_class') == 'IfcDoor' and has(title, 'противопожар'):
+        ratings = [str(v).strip() for k,v in (element.get('row') or {}).items() if k.endswith('FireRating')]
+        if any(re.fullmatch(r'EI?[SW]*\s*0+', value, re.I) for value in ratings):
+            return False
+    if scope.get('role') == 'plaster' and has(title, 'оштукатуриван'):
+        for grade in ('улучшенн', 'высококачественн', 'прост'):
+            if has(title, grade) and not has(source, grade):
+                if grade != 'прост' or has(source, 'улучшенн', 'высококачественн'):
+                    return False
+    if has(source, 'керамогранит') and has(material, 'плиточный клей') and has(title, 'на цементном растворе'):
+        return False
+    if has(source, 'цементно-песчан') and has(title, 'цементно-известков'):
+        return False
+    if has(title, 'из древесных материалов') and has(source, 'гипсокартон') and not has(source, 'дерев', 'древес', 'мдф', 'дсп'):
+        return False
+    if technology_issue(scope, work):
+        return False
     wall_rate, ceiling_rate = has(title, 'стен'), has(title, 'потолк', 'потолоч')
     if kind == 'wall' and ceiling_rate and not wall_rate:
         return False
@@ -166,3 +201,129 @@ def compatible(scope, work, pool, element):
     if depth and included and has(source, 'стяжк') and depth != included:
         return bool(depth > included and adjustments(scope, work, pool, element))
     return True
+
+
+def fire_door_rate(element):
+    if element.get('ifc_class') != 'IfcDoor' or not has(str(element.get('material') or '').lower(), 'сталь', 'стальн', 'металл'):
+        return None
+    row = element.get('row') or {}
+    if not any(re.fullmatch(r'EI[SW]*\s*[1-9]\d*', str(v).strip(), re.I)
+               for k, v in row.items() if k.split('::')[-1] == 'FireRating'):
+        return None
+    operations = {str(v).upper() for k,v in row.items() if k.endswith('OperationType')}
+    if any(v.startswith('SINGLE_SWING_') for v in operations) and not any('DOUBLE' in v for v in operations):
+        return '3.9-74-1'
+
+
+def resolve_fire_doors(entries, payloads, tables):
+    from .ai_selection import apply_quantity
+    from .works_final_selector import _build_work_row
+    table = next((t for t in tables if t.get('code') == '3.9-74'), None)
+    if not table:
+        return
+    for entry in entries:
+        indices = entry.get('source_indices') or []
+        if not indices or not fire_door_rate(entry['element']):
+            continue
+        codes = {fire_door_rate(payloads[i]['element']) for i in indices}
+        if len(codes) != 1 or None in codes:
+            continue
+        rate = next((w for w in table['works'] if w['pressmark'] in codes and not w.get('deleted')), None)
+        if not rate or any(w.get('pressmark') in codes for w in entry['selected_works']):
+            continue
+        for work in entry['selected_works']:
+            if work.get('pressmark') != '3.9-36-1' or work.get('quantity', {}).get('mass_t'):
+                continue
+            reason = 'IFC: однопольная металлическая дверь с пределом огнестойкости EI. Измеритель — дверные блоки.'
+            payload = payloads[indices[0]]
+            op = work['architecture_operation']
+            work.update(_build_work_row(payload, table, rate, reason, False, quantity={}))
+            op.update(table=table['code'], quantity_basis='count')
+            for key in ('_price_detail','_price_period_id','tsn_coeffs','tsn_coefficients_check'):
+                work.pop(key, None)
+            work.update(assumptions=[], okeiValue=rate.get('okeiValue'))
+            apply_quantity(work, payload, entry['group_quantity'], len(indices))
+            for decision in entry.get('component_decisions', []):
+                if decision.get('component_id') == op.get('id'):
+                    decision.update(pressmark=rate['pressmark'], reason=reason, quantity_basis='count', assumptions=[])
+
+
+def _door_checks(element, records):
+    from .document_context import element_marks, _marks
+    row = element.get('row') or {}
+    name = str(element.get('name') or '')
+    marks = element_marks(row, name)
+    matched = [r for r in records if marks & _marks(r['name'])]
+    possible = False
+    if not matched and has(name, 'выход на кровлю', 'люк'):
+        matched = [r for r in records if has(r['name'], 'люк выхода на кровлю')]
+        if len(matched) != 1:
+            return []
+        possible = True
+    notes = []
+    rating = next((str(v) for k,v in row.items() if k.split('::')[-1] == 'FireRating'), '')
+    for record in matched:
+        text = record['name']
+        source = f"{record['source']} стр. {record.get('page') or '—'}"
+        if possible:
+            source += ' (возможное соответствие, проверить марку люка)'
+        size = re.search(r'(?<!\d)(\d{1,2}\s?\d{2,3})\s*[xх×]\s*(\d{1,2}\s?\d{2,3})(?!\d)', text)
+        if size and row.get('OverallWidth') and row.get('OverallHeight'):
+            try:
+                scale = float(row['АР_Масштаб_длины_IFC_в_метры']) * 1000
+                actual = [round(float(row[k]) * scale) for k in ('OverallWidth','OverallHeight')]
+            except (KeyError, ValueError, TypeError, OverflowError):
+                continue
+            doc = [int(''.join(n.split())) for n in size.groups()]
+            if actual != doc:
+                notes.append(f'Сверить габариты изделия и проёма. IFC {actual[0]}×{actual[1]} мм, {source} {doc[0]}×{doc[1]} мм.')
+        fire = re.search(r'\bEI[SW]*\s*\d+', text, re.I)
+        if fire and rating and fire[0].upper().replace(' ','') != rating.upper().replace(' ',''):
+            notes.append(f'Проверить огнестойкость. IFC {rating}, {source} {fire[0]}.')
+    return notes
+
+
+def validate_operations(folder, entries, payloads):
+    """Apply the same technology checks when reusing an earlier selection."""
+    from pathlib import Path
+    from .document_context import load
+    from .works_final_selector import _build_work_row
+    from .component_selection import unresolved_rows
+    records = None
+    for entry in entries:
+        indices = entry.get('source_indices') or []
+        for work in entry.get('selected_works') or []:
+            op = work.get('architecture_operation') or {}
+            if not work.get('pressmark') or not indices:
+                continue
+            issue = technology_issue(op, work)
+            if issue:
+                payload = dict(payloads[indices[0]], architecture_components=[op])
+                rows, _ = unresolved_rows(payload, _build_work_row, issue)
+                # Preserve the measured finish in the work list, without pricing a third coat.
+                if op.get('quantity_basis') == 'area' and (work.get('quantity') or {}).get('area_m2'):
+                    from .ai_selection import apply_quantity
+                    rows[0]['architecture_operation']['quantity_basis'] = 'area'
+                    rows[0]['unit_of_measure'] = 'м2'
+                    apply_quantity(rows[0], payload, work['quantity'], len(indices))
+                rows[0]['architecture_operation']['table'] = ''
+                work.clear()
+                work.update(rows[0], quantity_note=issue)
+                for decision in entry.get('component_decisions') or []:
+                    if decision.get('component_id') == op.get('id'):
+                        decision.update(decision='unresolved', pressmark=None, reason=issue, assumptions=[])
+                continue
+            if work['pressmark'] == '3.9-36-1':
+                if records is None:
+                    records = load(folder)[0] or load(Path(folder).parent)[0]
+                notes = [note for i in indices for note in _door_checks(payloads[i]['element'], records)]
+                if notes:
+                    work['assumptions'] = list(dict.fromkeys([*(work.get('assumptions') or []), *notes]))
+                    work['measurement_warning'] = ' '.join(dict.fromkeys(notes))
+            if work['pressmark'] in ('3.11-7-2','3.12-18-1'):
+                # Grain size (фракция 20–40 мм) is not a thickness interval.
+                text = re.sub(r'фракци\w*\s*\d+\s*[-–—]\s*\d+\s*мм', '', str(op.get('name')), flags=re.I)
+                if re.search(r'\d+\s*[-–—]\s*\d+\s*мм', text) and op.get('quantity_basis') != 'element':
+                    work.update(quantity={}, quantityStatus='missing_data', export_quantity=None,
+                                quantity_note='Переменная толщина засыпки. Требуется объём слоя или распределение толщин.')
+                    op['quantity_basis'] = 'unknown'

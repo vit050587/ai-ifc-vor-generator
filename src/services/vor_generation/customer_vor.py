@@ -123,11 +123,15 @@ class CustomerRow:
     orientation: Optional[str] = None  # horizontal|vertical (для гидроизоляции)
     component: str = ""              # подтип лестницы: flight (марш)|landing (площадка)
     tokens: frozenset = frozenset()
+    missing_total: bool = False
+    control_total: Optional[float] = None
     normalized_scope: bool = False
     source_context: str = ""
     target_subsection: Optional[str] = None
+    model_reason: str = ""
     external_scope: str = ""
     construction_method: str = ""
+    position: str = ""
 
 
 def _pick(row: dict) -> Optional[float]:
@@ -204,7 +208,7 @@ def _detect_kind(name: str, section: str) -> Optional[str]:
     low = (name or "").lower()
     if any(w in low for w in _SEAM_WORDS) or _has_token(low, _SEAM_TOKENS):
         return "seam"
-    kind = mapping.detect_kind(name)
+    kind = mapping.detect_kind(re.split(r'\s+с\s+отм\.', name, flags=re.I)[0])
     if kind:
         return kind
     if any(w in low for w in _INSULATION_WORDS):
@@ -293,7 +297,7 @@ def _block_thickness_map(rows: List[dict]) -> Dict[Tuple[str, str], int]:
     for row in rows:
         name = str(row.get('name') or '')
         values = mapping.thickness_values(name)
-        if values and 'подготовк' not in name.lower():
+        if values and mapping.structural_dimensions(name):
             key = (str(row.get("section") or "").strip(),
                    str(row.get("block") or "").strip())
             declarations.setdefault(key, set()).add(tuple(values))
@@ -310,6 +314,8 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
     ``N.k``), пропускаются — их объём уже распределён по дочерним строкам
     (иначе объёмы считались бы дважды).
     """
+    from .quantity import prepare_measures
+    rows = prepare_measures(rows)
     from .customer_scope import first_floor_cover_scopes
     first_floor = first_floor_cover_scopes(rows)
     thickness_map = _block_thickness_map(rows)
@@ -320,7 +326,7 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
         if "." in pos:
             key = (str(row.get("section") or "").strip(),
                    str(row.get("block") or "").strip(),
-                   pos.split(".", 1)[0])
+                   pos.split(".", 1)[0], _unit_family(row.get("unit") or ""))
             parents_with_children.add(key)
 
     result: List[CustomerRow] = []
@@ -328,12 +334,18 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
         name = str(row.get("name") or "").strip()
         unit = str(row.get("unit") or "").strip()
         volume = _pick(row)
-        if volume is None:
+        missing_total = volume is None and row.get('has_current') and bool(
+            row.get('pos') and re.search(r'в том числе', name, re.I) and
+            (_unit_family(unit) == 'm3' and 'бетонирован' in name.lower()
+             or _unit_family(unit) == 't' and 'металлоконструкц' in name.lower()))
+        if volume is None and not missing_total:
             continue
         pos = str(row.get("pos") or "").strip()
         section = str(row.get("section") or "").strip()
         block = str(row.get("block") or "").strip()
-        if pos and "." not in pos and (section, block, pos) in parents_with_children:
+        if row.get('has_diameters'):
+            continue
+        if pos and "." not in pos and (section, block, pos, _unit_family(unit)) in parents_with_children:
             continue
 
         low_section = section.lower()
@@ -342,6 +354,9 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
 
         diameter, rebar_class = mapping.parse_rebar_spec(name)
         category = _detect_category(name, unit)
+        if row.get('rebar_parent'):
+            category = 'rebar'
+            rebar_class = rebar_class or mapping.parse_rebar_spec(row['rebar_parent'])[1]
         from .thickness import label as thickness_label
         geometry = row.get("geometry_values", ())
         spec = row.get("thickness_spec")
@@ -350,22 +365,23 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
             # Соседняя опалубка/арматура наследует только единственную явно
             # указанную толщину в том же исходном блоке, без привязки к IFC.
             thickness = thickness_map.get((section, block))
-        quantity = documents.source_quantity(volume, row)
+        quantity = 0 if missing_total else documents.source_quantity(volume, row)
         from .precast_quantities import count_factor
         factor = count_factor(unit)
-        if factor is not None:
+        if factor is not None and factor != 1:
             quantity = quantity * factor
-        kind = row.get("construction_kind") if row.get("normalized_scope") else _detect_kind(name, f'{section} {block}')
+        kind = row.get("construction_kind") if row.get("normalized_scope") else _detect_kind(
+            row.get('rebar_parent') or name, ' '.join(filter(None, (section, block, row.get('construction')))))
         if mapping.detect_kind(row.get('construction')) == 'seam' or mapping.detect_kind(section) == 'seam':
             kind = 'seam'
         result.append(CustomerRow(
-            section=section,
+            section=section, position=pos, missing_total=bool(missing_total),
             block=block,
             name=name,
             unit=unit,
             volume=quantity,
             unit_family=_unit_family(unit),
-            part="above" if (section, block) in first_floor else row.get("building_part") if row.get("normalized_scope") else _detect_part(section, block),
+            part="above" if (section, block) in first_floor else row.get("building_part") if row.get("normalized_scope") else mapping.detect_part(row.get('part')) or _detect_part(section, block),
             kind=kind,
             category=category,
             grade=mapping.parse_concrete_grade(name),
@@ -376,7 +392,7 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
             thickness_spec=spec,
             section_label=_section_label(name),
             orientation=_detect_orientation(section, block, name),
-            component=(mapping.stair_component(row.get("construction")) or ("flight" if row.get("construction_kind")=="precast" else "")) if row.get("normalized_scope") and row.get("construction_kind") in ("stair", "precast") else components.get((section, block, pos), ""),
+            component=(mapping.stair_component(row.get("construction")) or ("flight" if row.get("construction_kind")=="precast" else "")) if row.get("normalized_scope") and row.get("construction_kind") in ("stair", "precast") else components.get(id(row), ""),
             tokens=frozenset(documents.tokens(name)),
             normalized_scope=row.get("normalized_scope", False),
             source_context=" / ".join(dict.fromkeys(filter(None,[section,block,row.get("construction")]))),
@@ -388,7 +404,11 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
             result[-1].category = 'insulation'
             result[-1].orientation = 'horizontal'
             result[-1].part = result[-1].part or 'underground'
-        if result[-1].kind != 'seam' and 'термовкладыш' not in name.lower() and re.search('теплоизоляц|утеплен|пенополист', name, re.I):
+        if ('термовкладыш' in name.lower() and re.search('пенополист|утеплит', name, re.I)
+                and re.search('стен|вертикальн', name, re.I) and result[-1].part == 'underground'):
+            result[-1].kind = result[-1].category = 'insulation'
+            result[-1].orientation = 'vertical'
+        elif result[-1].kind != 'seam' and 'термовкладыш' not in name.lower() and re.search('теплоизоляц|утеплен|пенополист', name, re.I):
             result[-1].kind = 'insulation'
             result[-1].category = 'insulation'
 
@@ -404,9 +424,15 @@ def collect_rows(rows: List[dict]) -> List[CustomerRow]:
 
 def _in_scope(row: CustomerRow, kind: Optional[str], part: Optional[str], subsection=None) -> bool:
     """Относится ли строка заказчика к подразделу типового ВОР (kind + part)."""
-    if row.normalized_scope and (row.external_scope or subsection is not None and row.target_subsection != subsection):
+    if kind == 'pile' and subsection and row.target_subsection != subsection:
+        return False
+    if row.external_scope or row.normalized_scope and subsection is not None and row.target_subsection != subsection:
+        return False
+    if row.target_subsection and subsection and row.target_subsection != subsection:
         return False
     if row.normalized_scope and part and row.part != part:
+        return False
+    if part and row.part is None and kind in ('slab', 'wall', 'column', 'beam', 'stair'):
         return False
     if part and row.part and row.part != part:
         return False
@@ -599,11 +625,14 @@ def _fill_work(row: template.TemplateRow, group_rows: List[CustomerRow],
     family = _unit_family(row.unit)
     if 'подготовк' in row.name.lower() and 'бетон' in row.name.lower():
         # Revised wording must never borrow the main foundation concrete.
-        total = _pick_total(group_rows, {'preparation'}, family or 'm3', fallback_rows, share)
+        thickness_mm = _thickness(row.name)
+        matching = [r for r in group_rows if not thickness_mm or r.thickness in (None, thickness_mm)]
+        fallback = [r for r in fallback_rows if not thickness_mm or r.thickness in (None, thickness_mm)]
+        total = _pick_total(matching, {'preparation'}, family or 'm3', fallback, share)
         return (round(total, 5), ctx.ref_vor) if total is not None else (None, None)
     orientation = _context_orientation(row.subsection)
 
-    if qk in ('concrete','formwork') and any(r.normalized_scope for r in group_rows+fallback_rows):
+    if qk in ('concrete', 'formwork'):
         category = 'concrete' if qk == 'concrete' else 'formwork'
         total = _pick_total(group_rows, {category}, family or ('m3' if qk=='concrete' else 'm2'), fallback_rows, share)
         return (round(total,2),ctx.ref_vor) if total is not None else (None,None)
@@ -619,16 +648,12 @@ def _fill_work(row: template.TemplateRow, group_rows: List[CustomerRow],
     if total is None:
         # Опалубка и бетонирование надёжно определяются видом работы; остальные
         # работы сопоставляются по наименованию с наименованиями заказчика.
-        if qk == "formwork":
-            total = _pick_total(group_rows, {"formwork"}, family, fallback_rows, share)
-        elif family == 'pcs' and kind and kind.startswith('precast'):
+        if family == 'pcs' and kind and kind.startswith('precast'):
             from .precast_quantities import select_variant
             total = _pick_total(select_variant(group_rows, row.name), {'count'}, family,
                                 select_variant(fallback_rows, row.name), share)
-        elif qk == "concrete":
-            total = _pick_total(group_rows, {"concrete"}, family or "m3", fallback_rows, share)
 
-    if total is None:
+    if total is None and family:
         # Для штучных работ («Установка сборных … маршей») «ведущее» слово
         # слишком общее («сборных»), поэтому применяется строгое сопоставление.
         lead = qk != "count"
@@ -695,6 +720,9 @@ def _fill_resource(row: template.TemplateRow, group_rows: List[CustomerRow],
                                              thickness=t, component=component)
         return (round(total, 5), ctx.ref_vor) if total > 0 else (None, None)
 
+    # Concrete is already allocated by grade. “Плиты” alone cannot match mineral wool to floor slabs.
+    group_rows = [r for r in group_rows if r.category not in ('concrete', 'preparation')]
+    fallback_rows = [r for r in fallback_rows if r.category not in ('concrete', 'preparation')]
     orientation = _context_orientation(row.subsection)
     total = _sum_by_name(group_rows, row.name, family, lead=True, lead_limit=2,
                          orientation=orientation)
@@ -1115,7 +1143,9 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
     from .stair_grouping import adapt_template
     trows = adapt_template(trows, rows)
     from .customer_scope import assign_subsections
-    rows = assign_subsections(rows, trows)
+    from . import source_totals
+    all_rows = assign_subsections(rows, trows)
+    rows, batches = source_totals.split(all_rows, trows)
     by_index = {r.index: r for r in trows}
     pos_by_index = {r.index: k for k, r in enumerate(trows)}
 
@@ -1162,20 +1192,32 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
                 ungrouped = [r for r in ungrouped if r.category != 'rebar']
 
             normalized = any(r.normalized_scope for r in scope)
+            walls = row.element_kind == 'wall' and row.geometry == 'thickness'
+            if walls and groups:
+                from .source_totals import wall_band, wall_order
+                bands = {}
+                for label, members in groups.items():
+                    title = wall_band(float(label)) if label.isdigit() else f'Стены толщиной {label} мм'
+                    bands.setdefault(title, []).extend(members)
+                groups = bands
             if groups and ungrouped:
                 groups[""] = ungrouped
                 ungrouped = []
             if groups:
                 total_concrete = _concrete_total(scope)
-                for label in sorted(groups, key=_geometry_sort):
+                for label in sorted(groups, key=wall_order if walls else _geometry_sort):
                     group = groups[label]
                     group_concrete = _concrete_total(group)
                     share = 1.0
-                    thickness = _geometry_int(label) if row.geometry == "thickness" else None
-                    output.append(template.OutputRow(
-                        src_index=row.index,
-                        label=_block_header(index, row.element_kind, part, label,
-                                            _block_text(row), row.geometry)))
+                    thickness = _geometry_int(label) if not walls and row.geometry == "thickness" else None
+                    header = label if walls and label else _block_header(index, row.element_kind, part, label, _block_text(row), row.geometry)
+                    if row.element_kind == 'foundation_slab':
+                        concrete = [r for r in group if r.category == 'concrete']
+                        if concrete and all(re.search(r'фундамент\w* под лифт', r.name, re.I) for r in concrete):
+                            header += ' (под лифты)'
+                        elif concrete and all('по грунту' in r.source_context.lower() for r in concrete):
+                            header = 'Плита по грунту' + (f' толщиной {label} мм' if label else '')
+                    output.append(template.OutputRow(src_index=row.index, label=header))
                     from .customer_scope import scoped_rebar
                     group_ctx = _Context(scoped_rebar(rebar, group), ctx.ref_vor) if normalized else ctx
                     for out_row in _fill_rows(children, group, ungrouped, group_ctx,
@@ -1227,6 +1269,13 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
                 i += 1
             part = group[0].part if group[0].part in ("underground", "above") else None
             scope = [r for r in rows if _in_scope(r, group[0].element_kind, part, group[0].subsection)]
+            if group[0].element_kind == 'pile' and 'забивн' in group[0].subsection.lower():
+                piles = [r for r in scope if r.category == 'count' and mapping.driven_pile(r.name)]
+                if piles:
+                    output.append(template.OutputRow(group[0].index, label='3', name_override='Сваи забивные железобетонные',
+                        volume=sum(r.volume for r in piles), justification=ctx.ref_vor + '. ' + ', '.join(dict.fromkeys(r.name for r in piles)),
+                        extra={3:'шт.', 7:None, 8:None}))
+                    scope = [r for r in scope if r not in piles]
             if group[0].element_kind == 'beam' and scope:
                 groups, common = _geometry_groups(scope, 'section')
                 if common:
@@ -1265,21 +1314,30 @@ def build_customer_vor(vor_path: str, output_path: str, template_path: str = Non
     from .customer_scope import preserve_remaining, fill_product_counts
     fill_product_counts(output, rows, trows, ctx.ref_vor)
     filled = sum(item.volume is not None for item in output)
-    from .source_rebar import copy_rebar, shared_heading
+    from .source_rebar import copy_rebar, shared_key
     pending_rebar = copy_rebar(output, trows, rebar, ctx.ref_vor, shared_scopes=shared_rebar_scopes)
     from .customer_scope import copy_embedded
     copy_embedded(output, rows, trows, ctx.ref_vor)
     from .source_auxiliary import copy_auxiliary
     copy_auxiliary(output, rows, trows, ctx.ref_vor)
-    mapped_sources, preserved_sources = preserve_remaining(output, [r for r in rows if r.category != 'rebar'], trows, ctx.ref_vor)
+    source_totals.write(output, trows, batches, ctx.ref_vor)
+    from .source_totals import grouped_vertical
+    from dataclasses import replace
+    totals = {id(parent): sum(float(c.volume) for c in children)
+              for items in batches[2].values() for parent, children in items
+              if parent.unit_family == 'm3' and (grouped_vertical(parent) or source_totals.parapet_target(trows, items))}
+    rows = [replace(r, control_total=totals[id(r)]) if id(r) in totals else r for r in all_rows]
+    mapped_sources, preserved_sources = preserve_remaining(output, [r for r in rows if r.category != 'rebar' and r.control_total is None], trows, ctx.ref_vor)
     filled = sum(item.volume is not None for item in output)
     _say(progress, "Запись ВОР заказчика по типовому шаблону")
+    from .allocation import control_rows
     from .stair_report import customer_records
     template.render_template(output, path=template_path, sheet_name=sheet_name,
-                             output_path=output_path, stair_rows=customer_records(rows))
+                             output_path=output_path, stair_rows=customer_records(rows),
+                             allocation_rows=control_rows(raw, rows, rebar.rows))
 
     stats = {
-        "shared_rebar_scopes": sorted({shared_heading(r) for r in pending_rebar}),
+        "shared_rebar_scopes": sorted({shared_key(r) for r in pending_rebar}),
         "rows": len(output),
         "filled": filled,
         "customer_rows": len(rows),

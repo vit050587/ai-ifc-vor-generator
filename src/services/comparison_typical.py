@@ -8,7 +8,7 @@ from openpyxl import load_workbook
 from .works_comparison.units import normalize_positions
 from .vor_generation.quantity import source_summary
 
-VERSION = 33
+VERSION = 35
 FILES = ('typical_generated.xlsx', 'typical_customer.xlsx')
 NATIVE_FILES = ('Сформированный_ВОР.xlsx', 'ВОР_заказчика.xlsx')
 
@@ -113,6 +113,18 @@ def scope(row):
     return tuple(norm(row.get(k)) for k in ('part', 'section', 'subsection', 'elementGroup'))
 
 
+def _layer_role(work):
+    from .vor_generation.mapping import preparation
+    name = norm(work)
+    if preparation(name):
+        return 'керамзитобетон' if 'керамзит' in name else 'подбетонка'
+    if 'стяжк' in name and re.search('цпс|цементно.песчан', name):
+        grade = re.search(r'\b[мm]\s*(\d{2,3})\b', name)
+        if grade:
+            return 'стяжка цпс м' + grade[1]
+    return None
+
+
 def identity(row):
     # Resource numbering changes as diameters/grades are inserted; its name and owning work do not.
     def work_key(value):
@@ -122,6 +134,15 @@ def identity(row):
             return 'армирование:'+rebar_bucket(value)
         return norm(re.sub(r'\bt\s*=\s*(?:\d+(?:[.,]\d+)?|не указана)?\s*мм', 't= мм', str(value or ''), flags=re.I))
     return (row.get('kind', 'work'), work_key(row.get('parentWork')), work_key(row.get('work')), norm(row.get('unit')))
+
+
+def crane_plate_thickness(group):
+    from .vor_generation import mapping
+    values = mapping.thickness_values(group)
+    if values:
+        return values
+    found = re.search(r'(?:^|[\s_:])(\d{2,4})\s*мм\b', norm(group))
+    return (int(found[1]),) if found else ()
 
 
 def group_aliases(generated, customer):
@@ -159,10 +180,7 @@ def group_aliases(generated, customer):
         if len(gkeys) != 1 or len(ckeys) != 1:
             continue
         gkey, ckey = next(iter(gkeys)), next(iter(ckeys))
-        model_thickness = mapping.thickness_values(gkey[-1])
-        if not model_thickness:
-            found = re.search(r'(?:^|[\s_:])(\d{2,4})\s*мм\b', gkey[-1])
-            model_thickness = (int(found[1]),) if found else ()
+        model_thickness = crane_plate_thickness(gkey[-1])
         if len(model_thickness) == 1 and mapping.thickness_values(ckey[-1]) == tuple(model_thickness):
             aliases[ckey] = gkey
             continue
@@ -188,6 +206,31 @@ def group_aliases(generated, customer):
     return aliases
 
 
+def _pair_concrete(pairs):
+    # Сначала точные пары, затем единственный остаток с каждой стороны одной работы.
+    from .vor_generation.mapping import classify_resource, parse_concrete_grade
+    buckets = defaultdict(lambda: [[], []])
+    for i, (g, c) in enumerate(pairs):
+        if g and c:
+            continue
+        row = g or c
+        if (row.get('kind') != 'resource' or not row.get('parentWork') or row.get('quantity') is None
+                or classify_resource(row['work']) != 'concrete'):
+            continue
+        grade = parse_concrete_grade(row['work'])
+        if not grade:
+            continue
+        key = (scope(row), norm(row['parentWork']), norm(row.get('unit')), str(row.get('code')).split('.')[0], grade)
+        buckets[key][int(g is None)].append(i)
+    remove = set()
+    for ours, theirs in buckets.values():
+        if len(ours) == len(theirs) == 1:
+            i, j = ours[0], theirs[0]
+            pairs[i] = (pairs[i][0], pairs[j][1])
+            remove.add(j)
+    return [pair for i, pair in enumerate(pairs) if i not in remove]
+
+
 def compare_rows(generated, customer):
     aliases = group_aliases(generated, customer)
     from .vor_generation.foundation_matching import operation_links, operation_identity
@@ -203,6 +246,9 @@ def compare_rows(generated, customer):
             key = scope(row)
             if side == 'generated':
                 key = object_links.get(key, key)
+            elif id(row) in foundation_links and foundation_links[id(row)] not in object_links:
+                # A common formwork group need not own the slab's concrete and its resources.
+                key = foundation_links[id(row)]
 
             groups.setdefault(key, {'generated': [], 'customer': []})[side].append(row)
     tree = OrderedDict()
@@ -240,6 +286,17 @@ def compare_rows(generated, customer):
             index = (compatible[0] if compatible else candidates[0] if candidates and not empty_variant else None) if not multiple_objects else None
             if index is not None:
                 candidates.remove(index)
+            if index is None and not empty_variant and row.get('quantity') is not None:
+                role = _layer_role(row.get('work'))
+                if role and row.get('kind') == 'work':
+                    def preparations(side):
+                        return [i for i, item in enumerate(members[side]) if item.get('kind') == 'work'
+                                and item.get('unit') == row.get('unit') and item.get('quantity') is not None
+                                and _layer_role(item.get('work')) == role]
+                    targets = preparations('customer')
+                    if len(targets) == len(preparations('generated')) == 1 and targets[0] not in used:
+                        index = targets[0]
+                        lookup[identity(members['customer'][index])].remove(index)
             if index is None and not empty_variant:
                 fallback = [i for i,candidate in enumerate(members['customer'])
                             if i not in used and (id(candidate) in foundation_links or key in object_targets)
@@ -276,7 +333,7 @@ def compare_rows(generated, customer):
                     pairs.insert(last + 1, (None, row)); last += 1
             else:
                 pairs.insert(last + 1, (None, row)); last += 1
-        for g, c in pairs:
+        for g, c in _pair_concrete(pairs):
             source = g or c
             if source.get('isSeparator'):
                 result.append({**source, 'generatedWork': '', 'customerWork': '', 'status': 'separator', 'detail': {}})
@@ -335,6 +392,10 @@ def compare_rows(generated, customer):
                            'generatedVolumeSource': source_summary((g or {}).get('reason', '')),
                            'customerVolumeSource': source_summary((c or {}).get('reason', '')),
                            'status': status, 'comparisonConfidence': 'Единственная одинаковая работа; параметры фундамента сравниваются отдельно' if foundation_link else 'Одинаковая работа; единственная группа фундамента башенного крана' if crane_alias else 'Одинаковая работа в одной группе' if g and c else 'Пара отсутствует', 'detail': {}})
+            if g and c and g.get('kind') == 'resource' and g['work'] != c['work']:
+                from .vor_generation.mapping import classify_resource
+                if classify_resource(g['work']) == classify_resource(c['work']) == 'concrete':
+                    result[-1]['work'] = f"{c['work']} (проект), {g['work']} (экспертиза)"
             if g and c and (('; Ресурс:' in c['work'] and '; Ресурс:' not in g['work']) or
                     ('вилатерм' in norm(g.get('work')) and re.search(r'\bd\s*мм', norm(g.get('work'))) and re.search(r'\bd\s*\d+(?:[.,]\d+)?\s*мм', norm(c.get('work'))))):
                 result[-1]['work'] = c['work']

@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 from src.core.cache_manager import CacheManager
+from src.core.config import load_config
 
 import fitz
 import httpx
@@ -29,7 +30,7 @@ memory = CacheManager.memory
 @dataclass(frozen=True)
 class Config:
     llm_base_url: str = field(default_factory=lambda: os.getenv("LLM_BASE_URL", "http://localhost:11434"))
-    llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", "gemma3:27b"))
+    llm_model: str = field(default_factory=lambda: load_config().documents_model)
     llm_api_key: str = field(default_factory=lambda: os.getenv("LLM_API_KEY", "ollama"))
     llm_timeout: float = field(default_factory=lambda: float(os.getenv("LLM_TIMEOUT", "300")))
     llm_temperature: float = field(default_factory=lambda: float(os.getenv("LLM_TEMPERATURE", "0")))
@@ -37,6 +38,7 @@ class Config:
     llm_parallel: int = field(default_factory=lambda: max(1, int(os.getenv("LLM_PARALLEL", "1"))))
     retrieval_top_k: int = field(default_factory=lambda: int(os.getenv("RETRIEVAL_TOP_K", "6")))
     registry_path: str = field(default_factory=lambda: os.getenv("PARAMS_REGISTRY_PATH", str(REGISTRY_PATH)))
+    llm_think: Optional[bool] = None
 
 
 PROMPTS = {
@@ -269,6 +271,9 @@ def _tables_linearized(page, prev_tail: Optional[dict]) -> Tuple[str, Optional[d
 
 
 def extract_pages(source: Union[str, Path, bytes]) -> List[Page]:
+    from src.services.project_xml import is_xml, xml_pages
+    if is_xml(source):
+        return [Page(i, text, "XML") for i, text in enumerate(xml_pages(source), 1)]
     if isinstance(source, (bytes, bytearray)):
         doc = fitz.open(stream=bytes(source), filetype="pdf")
     else:
@@ -622,7 +627,7 @@ def _doc_cache_key(kind: str, source: Union[str, Path, bytes, bytearray],
             data = bytes(source)
         else:
             with open(source, "rb") as f:
-                data = f.read()
+                data = b'xml-v1:' + hashlib.file_digest(f, "sha256").digest() if str(source).lower().endswith(".xml") else f.read()
     except OSError:
         return None
     h = hashlib.sha256()
@@ -782,6 +787,8 @@ class LLMClient:
                 },
                 "format": schema if schema else "json",
             }
+            if config.llm_think is not None:
+                payload["think"] = config.llm_think
             r = client.post(f"{base}/api/chat", json=payload)
             r.raise_for_status()
             content = _content_or_raise(r.json(), "message", "content")
@@ -2193,6 +2200,13 @@ def extract_pos_constants(llm: Optional[LLMClient], index: PageIndex,
         if field_def and top_pages:
             template_values = harvest_field(top_pages, field_def)
 
+        if name == 'building_height_m' and pages and getattr(pages[0], 'section', '') == 'XML':
+            # Отметка и предельная высота не определяют фактическую высоту здания.
+            template_values = [
+                dict(value=m[1], quote=m[0], page=p.number)
+                for p in pages for m in re.finditer(
+                    r'(?im)^высота (?:объекта|здания)\s+(?:м\s+)?(\d{1,3}(?:[.,]\d+)?)\s*(?:м)?[ \t]*$', p.text)]
+            top_pages = [p for p in top_pages if re.search(r'(?im)^высота (?:объекта|здания)\b', p.text)]
         mapper = CONSTANT_MAPPERS.get(name)
         # Если regex-шаблон уже дал распознанное значение, а маппер выбирает
         # первое подходящее значение (FIRST_MATCH_MAPPERS), LLM итог не изменит
@@ -2248,7 +2262,7 @@ def parse_pos_constants(pdf_source: Union[str, Path, bytes],
                         config: Optional[Config] = None,
                         progress: Progress = None,
                         document_label: str = "ПОС") -> dict:
-    """Разбор PDF-документа (ПОС или пояснительной записки ПЗ): извлечение
+    """Разбор PDF или XML (ПОС или пояснительной записки ПЗ): извлечение
     глобальных констант подбора работ.
 
     Возвращает {"document": ..., "constants": {...}, "warnings": [...]}.

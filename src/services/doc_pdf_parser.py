@@ -358,7 +358,7 @@ _VOR_POS_RX = re.compile(r"^\d+(?:\.\d+)*$")
 _VOR_SECTION_RX = re.compile(r"^\d+\.\s+\S")
 _VOR_BLOCK_RX = re.compile(r"деформационн\w*\s+блок|^секц", re.I)
 _VOR_UNIT_RX = re.compile(
-    r"м3|м³|куб|м2|м²|кв|пог|п\.?\s*м|шт|^т\.?$|тонн|кг|фасонн|компл", re.I)
+    r"м3|м³|куб|м2|м²|кв|пог|п\.?\s*м|шт|^тн?\.?$|^м\.?\s*п\.?$|тонн|кг|фасонн|компл", re.I)
 # Служебные строки колонтитула/шапки таблицы — пропускаются.
 _VOR_FURNITURE_RX = re.compile(
     r"№\.вни|немазВ|атад|ьсипдоП|лдоп|\.внИ|онавосалгоС|^Изм\.|Кол\.уч|"
@@ -396,8 +396,34 @@ def extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[dic
     """Reuse deterministic table extraction, invalidating on changed PDF contents."""
     if isinstance(pdf_source, (str, Path)) and Path(pdf_source).is_file():
         path = Path(pdf_source).resolve()
-        return _cached_vor_rows(str(path), path.read_bytes(), 8)
+        return _cached_vor_rows(str(path), path.read_bytes(), 19)
     return _extract_vor_rows(pdf_source)
+
+
+def _vor_lines(table):
+    """Split a merged work and its materials only when units and values align."""
+    for row in table:
+        if not row:
+            continue
+        for i, cell in enumerate(row[:-1]):
+            units = str(cell or '').splitlines()
+            if len(units) < 2 or not all(_is_vor_unit(u.strip()) for u in units):
+                continue
+            values = str(row[i+1] or '').splitlines()
+            name_col = next((j for j in reversed(range(i)) if row[j]), None)
+            if name_col is None or len(values) != len(units) or any(_vor_num(v) is None for v in values):
+                continue
+            parts = re.split(r'\n\s*[-–—]\s*', row[name_col])
+            if len(parts) != len(units):
+                continue
+            for n, (part, unit, value) in enumerate(zip(parts, units, values)):
+                line = list(row)
+                line[name_col] = part if not n else f'{parts[0]} — {part}'
+                line[i:i+2] = unit, value
+                yield line
+            break
+        else:
+            yield row
 
 
 def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[dict]:
@@ -414,6 +440,8 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
     from .vor_parser import quantity_kind, choose_quantity, heading
     rows: List[dict] = []
     quantity_col = was_col = unit_header_col = None
+    rebar_parent = None
+    corrections = False
     note_cols = []
     section: Optional[str] = None
     block: Optional[str] = None
@@ -427,8 +455,12 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
             except Exception as exc:  # pragma: no cover — защита от битых страниц
                 logger.warning(f"ВОР: не удалось извлечь таблицы стр. {page_no}: {exc}")
                 continue
+            # A table ending at the page border may lose the last summary row.
+            # Only recover a numbered total with both correction columns.
+            start = len(rows)
             for table in tables:
-                for raw_row in table or []:
+                current_by_unit = {}
+                for raw_row in _vor_lines(table or []):
                     cells = [_vor_cell(c) for c in (raw_row or [])]
                     if not any(cells):
                         continue
@@ -437,7 +469,7 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                     # even though quantity_kind recognizes the word «объем» within it.
                     candidates = [(i, cell, quantity_kind(cell)) for i, cell in enumerate(cells)
                                   if i >= 3 and quantity_kind(cell) and
-                                  re.fullmatch(r"(?:стало|послекорректировки|попроекту|проектныйоб[ъь]ем|актуальныйоб[ъь]ем|об[ъь]ем(?:работ)?|количество(?:работ)?|колво)", heading(cell))]
+                                  re.fullmatch(r"(?:стало|послекорр(?:ектировки)?|попроекту|проектныйоб[ъь]ем|актуальныйоб[ъь]ем|об[ъь]ем(?:работ)?|количество(?:работ)?|колво)", heading(cell))]
                     is_header = any(heading(cell).startswith("наименование") and len(cell) < 80 for cell in cells) or (not (len(cells) > 2 and _is_vor_unit(cells[2])) and bool(candidates))
                     if is_header:
                         header_unit = next((i for i, cell in enumerate(cells)
@@ -446,7 +478,8 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                             unit_header_col = header_unit
                         if candidates:
                             quantity_col = choose_quantity(candidates, None)[0]
-                        was_col = next((i for i, cell in enumerate(cells) if heading(cell) == 'было'), was_col)
+                            corrections = heading(cells[quantity_col]) in ('послекорр', 'послекорректировки')
+                        was_col = next((i for i, cell in enumerate(cells) if heading(cell) in ('было', 'докорр', 'докорректировки')), was_col)
                         found_notes = [i for i, cell in enumerate(cells) if any(w in heading(cell) for w in ('примечан', 'комментар', 'дополнительнаяинформация', 'обоснованиеобъема'))]
                         if found_notes:
                             note_cols = found_notes
@@ -464,13 +497,21 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                             if not _is_vor_unit(cells[candidate]):
                                 continue
                             positions = [i for i in range(candidate) if _VOR_POS_RX.fullmatch(cells[i])]
-                            if not positions:
-                                continue
-                            pos = positions[-1]
+                            pos = positions[-1] if positions else 0
                             names = [i for i in range(pos + 1, candidate) if _LETTER_RE.search(cells[i])]
                             if names:
                                 position_col, name_col, unit_col = pos, names[0], candidate
                                 break
+                    if unit_col is None:
+                        if len(filled) >= 2 and _VOR_POS_RX.fullmatch(filled[0]) and re.search(r'в\s+том\s+числе', filled[1], re.I):
+                            construction = filled[1]
+                            rebar_parent = None
+                            continue
+                        # Some headings carry only the class, with units on diameter lines.
+                        parent = next((v for v in filled if re.match(r'^армировани', v, re.I)), None)
+                        if parent:
+                            rebar_parent = {'name': parent, 'pos': next((v for v in filled if _VOR_POS_RX.fullmatch(v)), '')}
+                            continue
                     if (unit_col is None and rows and rows[-1]['page'] == page_no - 1 and
                             len(cells) > 1 and not cells[0] and
                             re.match(r'^1\.\s*[^\W\d_]', cells[1], re.UNICODE) and
@@ -483,21 +524,60 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                         shift = unit_col - unit_header_col if unit_header_col is not None else 0
                         current_col = quantity_col + shift if quantity_col is not None else (unit_col + 1 if unit_col > 3 else 4 if len(cells) > 4 else unit_col + 1)
                         old_col = was_col + shift if was_col is not None else None
-                        rows.append({
+                        if corrections and old_col is not None:
+                            # Merged cells can insert extra empty grid columns on subsequent pages.
+                            if unit_col not in current_by_unit:
+                                from collections import Counter
+                                columns = Counter(next((j for j in range(old_col+1, len(line)) if line[j] is not None), current_col)
+                                                  for line in table if unit_col < len(line) and _is_vor_unit(_vor_cell(line[unit_col])))
+                                current_by_unit[unit_col] = columns.most_common(1)[0][0] if columns else current_col
+                            current_col = current_by_unit[unit_col]
+                        from .vor_generation import mapping
+                        pos = cells[position_col] if _VOR_POS_RX.fullmatch(cells[position_col]) else ""
+                        name = cells[name_col]
+                        current = _vor_num(cells[current_col]) if 0 <= current_col < len(cells) else None
+                        if corrections and current_col < len(cells) and cells[current_col] in ('-', '—', '–'):
+                            current = 0.0
+                        row = {
                             "page": page_no,
                             "section": section,
                             "part": part_text,
                             "subsection": subsection,
-                            "block": block,
+                            "block": block or (construction if not section else None),
                             "construction": construction,
-                            "pos": cells[position_col] if _VOR_POS_RX.fullmatch(cells[position_col]) else "",
-                            "name": cells[name_col],
+                            "pos": pos,
+                            "name": name,
                             "unit": cells[unit_col],
                             "volume_was": _vor_num(cells[old_col]) if old_col is not None and 0 <= old_col < len(cells) else None,
-                            "volume_now": _vor_num(cells[current_col]) if 0 <= current_col < len(cells) else None,
+                            "volume_now": current,
                             "quantity_column": current_col,
+                            "has_current": corrections or old_col is not None and current_col != old_col,
                             "notes": [cells[i + shift] for i in note_cols if 0 <= i + shift < len(cells) and cells[i + shift]],
-                        })
+                        }
+                        if construction and re.search(r'в\s+том\s+числе', construction, re.I):
+                            if pos:
+                                row['construction'] = construction = None
+                            else:
+                                row['external_scope'] = construction.split('в том')[0].strip(' ,:')
+                        if part_text and 'автостоянк' in part_text.lower():
+                            row['external_scope'] = part_text
+                        if construction and re.search(r'металлическ\w*\s+лестниц|ограждени\w*\s+(?:лестниц|территор)', construction, re.I):
+                            row['external_scope'] = construction
+                        if section and re.match(r'^(?:\d+\.?\s*)?металлоконструкци[ия]\b', section, re.I):
+                            row.setdefault('external_scope', section)
+                        rows.append(row)
+                        if (rebar_parent and re.match(r'^\s*[Ø∅⌀ϕфdд]\s*\d', name, re.I)
+                                and cells[unit_col].lower().rstrip('.') in ('т', 'тн', 'тонн', 'тонна', 'кг')):
+                            if current is not None:
+                                row['rebar_parent'] = rebar_parent['name']
+                                row['parent_pos'] = rebar_parent['pos']
+                                rebar_parent['has_diameters'] = True
+                                rebar_parent['diameter_count'] = rebar_parent.get('diameter_count', 0) + 1
+                                rebar_parent['diameter_total'] = rebar_parent.get('diameter_total', 0) + current * (.001 if cells[unit_col].lower().rstrip('.') == 'кг' else 1)
+                        else:
+                            rebar_parent = row if mapping.is_rebar_text(name) else None
+                            if pos and mapping.detect_kind(name) == 'beam' and 'бетон' in name.lower():
+                                rebar_parent = {'name': name, 'pos': pos}
                         continue
                     # заголовок раздела / блока — единственная текстовая ячейка
                     if len(filled) == 1:
@@ -509,17 +589,51 @@ def _extract_vor_rows(pdf_source: Union[str, Path, bytes, bytearray]) -> List[di
                         if re.match(r'^подраздел[\s:]', head, re.I):
                             subsection, block, construction = head, None, None
                         elif re.match(r'^раздел\s', head, re.I) or _VOR_SECTION_RX.match(head):
+                            if part_text and 'автостоянк' in part_text.lower() and re.search(r'металлоконструкц', head, re.I):
+                                part_text = None
                             section, subsection, block, construction = head, None, None, None
+                        elif re.search(r'металлическ\w*\s+лестниц|ограждени\w*\s+(?:лестниц|территор)', head, re.I):
+                            # Самостоятельная конструкция закрывает предыдущий поэтажный блок.
+                            block, construction, rebar_parent = None, head, None
+                        elif re.match(r'вертикальные несущие', head, re.I):
+                            block, construction = head, None
                         elif detect_part(head) and not detect_kind(head):
                             part_text, section, subsection, block, construction = head, None, None, None, None
                         elif detect_kind(head) == 'seam':
                             construction = head
                         elif _VOR_BLOCK_RX.search(head):
                             block, construction = head, None
-                        elif detect_kind(head):
+                        elif detect_kind(head) or re.match(r'(?:вертикальные несущие|плита по грунту|металлические рамные)', head, re.I):
                             construction = head
+                        else:
+                            continue
+                        rebar_parent = None
+            if corrections and len(rows) > start:
+                text = '\n'.join(str(t[0][0]) for t in tables if t and t[0] and '\n' in str(t[0][0]))
+                for last in re.finditer(r'(?m)^\s*(\d+\.\d+)\s+([^\n]+)\n\s*(тн?|м[23³²])\s+([\d.,]+)\s+([\d.,]+)\s*\n([^\n]*в том числе:)', text, re.I):
+                    if not any(r['pos'] == last[1] for r in rows[start:]) and not re.search(r'(?m)^\d+\.\d+\s+', text[last.end():]):
+                        rows.append(dict(page=page_no, section=section, block=block, construction=construction,
+                                         part=part_text, pos=last[1], name=last[2].strip()+' '+last[6].strip(),
+                                         unit=last[3], volume_now=_vor_num(last[5]), volume_was=_vor_num(last[4]),
+                                         has_current=True, notes=[]))
     logger.info(f"ВОР: детерминированный разбор таблиц — строк {len(rows)}")
     return rows
+
+
+def _revision_totals(items, pages):
+    """Use the last verified before/current/delta triple on revision sheets."""
+    revisions = {page.number for page in pages if all(re.search(r'\b'+word+r'\b', page.text, re.I)
+                                                       for word in ('было', 'стало', 'дельта'))}
+    for item in items:
+        if item.get('page') not in revisions:
+            continue
+        quote = item.get('quote') or ''
+        match = re.search(r'(?:^|\s)(\d+(?:[.,]\d+)?)\s+(\d+(?:[.,]\d+)?)\s+([+−-]?\d+(?:[.,]\d+)?)\s*([^\s\d]+[²³23]?)\s*$', quote)
+        if not match or match[4].lower() != str(item.get('unit')).lower():
+            continue
+        before, current, delta = (float(x.replace(',', '.').replace('−', '-')) for x in match.groups()[:3])
+        if abs(current-before-delta) < 1e-6:
+            item['volume'] = current
 
 
 def parse_vor(pdf_source: Union[str, Path, bytes, bytearray],
@@ -533,7 +647,7 @@ def parse_vor(pdf_source: Union[str, Path, bytes, bytearray],
     """
     config = config or pd_parser.Config()
     # разбор таблиц быстрый — кеш нужен только для разбора ИИ
-    cached = pd_parser.doc_cache_load("vor", pdf_source, config, use_llm) if os.getenv("VOR_LLM", "0") == "1" else None
+    cached = pd_parser.doc_cache_load("vor-revision2", pdf_source, config, use_llm) if os.getenv("VOR_LLM", "0") == "1" else None
     if cached is not None:
         _say(progress, "ВОР: результат разбора взят из кэша")
         return cached
@@ -583,9 +697,10 @@ def parse_vor(pdf_source: Union[str, Path, bytes, bytearray],
         _say(progress, "ВОР: разбор таблиц без LLM (fallback)")
         raw_items = _regex_vor_items(text_pages)
 
+    _revision_totals(raw_items, text_pages)
     result["items"] = _dedupe(raw_items, ("name", "unit", "volume"))
     _say(progress, f"ВОР: извлечено записей - {len(result['items'])}")
-    pd_parser.doc_cache_save("vor", pdf_source, config, result, use_llm)
+    pd_parser.doc_cache_save("vor-revision2", pdf_source, config, result, use_llm)
     return result
 
 
@@ -731,7 +846,7 @@ def parse_pd(pdf_source: Union[str, Path, bytes, bytearray],
              use_llm: bool = True,
              config: Optional["pd_parser.Config"] = None,
              progress: Progress = None) -> dict:
-    """Разбор PDF проектной документации (ПД): только текстовая часть.
+    """Разбор PDF или XML проектной документации (ПД): только текстовая часть.
 
     Графические/альбомные страницы без текстового слоя пропускаются.
     Возвращает ``{"document": ..., "items": [...], "warnings": [...]}``;
@@ -743,7 +858,9 @@ def parse_pd(pdf_source: Union[str, Path, bytes, bytearray],
     if cached is not None:
         _say(progress, "ПД: результат разбора взят из кэша")
         return cached
-    pages = extract_pages(pdf_source)
+    from src.services.project_xml import is_xml
+    xml = is_xml(pdf_source)
+    pages = pd_parser.extract_pages(pdf_source) if xml else extract_pages(pdf_source)
     name = Path(pdf_source).name if not isinstance(pdf_source, (bytes, bytearray)) else ""
     result: dict = {
         "document": _document_info(name, pages),
@@ -751,7 +868,7 @@ def parse_pd(pdf_source: Union[str, Path, bytes, bytearray],
         "warnings": [],
     }
 
-    text_pages = [p for p in pages if _has_text(p.text)]
+    text_pages = pages if xml else [p for p in pages if _has_text(p.text)]
     skipped = len(pages) - len(text_pages)
     if skipped:
         result["warnings"].append(

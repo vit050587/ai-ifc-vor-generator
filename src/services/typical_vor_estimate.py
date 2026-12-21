@@ -418,6 +418,11 @@ def select_groups(row, groups, ask):
 
 
 
+def _formwork_key(rate):
+    title = re.sub(r'(?<!де)монтаж|демонтаж', 'операция', rate['наименование'].lower())
+    return re.sub(r'\bперекрыти[яй]\b', 'перекрытия', title), rate['единица']
+
+
 def build(path, output, *, ask=None, period=None, detail_provider=None, coefficient_provider=None, building_height_m=None, period_index=None, progress=None, location_zone=None, project_conditions=None, addition=None):
     """Разложить ВОР и передать сформированный перечень общему экспорту сметы."""
     import json
@@ -462,16 +467,31 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
     selected, reviews = [], []
     eligible = sum(row['объём'] is not None and row['объём'] != 0 for row in rows)
     processed = 0
+    from .vor_generation import mapping
     parent = None
+    bar_end = 0
     for index, row in enumerate(rows):
         number = row['номер'].replace(',', '.')
         child = bool(re.fullmatch(r'\d+\.\d+', number))
         parent_matches = child and parent is not None and rows[parent]['номер'].replace(',', '.') == number.split('.')[0]
         if child and not parent_matches and rates.category(row['наименование']) == 'concrete':
             child = False
+        if index < bar_end:
+            child = parent_matches = True
         if not child or not parent_matches:
             parent = index
         siblings = []
+        if not number and mapping.is_bar_installation(row['наименование']):
+            # A work without a number can have its own numbered list of diameters.
+            for following in rows[index + 1:]:
+                if (any(following[k] != row[k] for k in ('часть', 'раздел', 'подраздел', 'блок'))
+                        or following['номер'] != str(len(siblings) + 1)
+                        or not mapping.parse_rebar_spec(following['наименование'])[0]
+                        or not mapping.is_rebar_text(following['наименование'])
+                        or mapping.is_bar_installation(following['наименование'])):
+                    break
+                siblings.append(following)
+            bar_end = index + 1 + len(siblings)
         if not child and number.isdigit():
             for following in rows[index + 1:]:
                 n = following['номер'].replace(',', '.')
@@ -489,7 +509,6 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
         groups, warnings = candidates_for(row, catalog, building_height_m=building_height_m)
         screed_adjustments = {rate['шифр']: {'группа': group['id'], **rate}
                               for group in groups for rate in group['расценки'] if rate['шифр'] == '3.11-10-2'}
-        from .vor_generation import mapping
         grade = mapping.parse_concrete_grade(row['наименование'])
         if grade and groups and ('бетон' in row['наименование'].lower()) and not any(
                 mapping.parse_concrete_grade(rate['наименование']) == grade
@@ -612,13 +631,37 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
             for mount in choices:
                 if not re.match(r'^монтаж\b.*опалуб', mount['наименование'], re.I):
                     continue
-                opposite = [rate for rate in choices if rate['единица'] == mount['единица']
-                            and rate['наименование'].lower() == 'де' + mount['наименование'].lower()]
+                opposite = [rate for rate in choices if rate['наименование'].lower().startswith('демонтаж')
+                            and _formwork_key(rate) == _formwork_key(mount)]
                 pairs.extend((mount, rate) for rate in opposite)
         thermoliner_choices = {rate['шифр']: {'группа': group['id'], **rate}
                                 for group in groups for rate in group['расценки']} if thermoliner else {}
         confirmed_insulation = any(re.search(r'пенопласт|пенополистирол', item['наименование'], re.I) for item in siblings)
-        if len(thermoliner_choices) == 1 and confirmed_insulation:
+        bar_work = not child and operation == 'rebar_bars' and siblings
+        bar_resource = child and parent_matches and mapping.is_bar_installation(rows[parent]['наименование'])
+        if bar_resource:
+            diameter, steel = mapping.parse_rebar_spec(row['наименование'].upper())
+            for group in groups:
+                if not diameter or group['тип'] != 'rebar':
+                    continue
+                compatible = []
+                for rate in group['расценки']:
+                    title = rate['наименование'].lower()
+                    size = re.search(r'диаметр\s+(?:от\s+)?(\d+)(?:\s+до\s+(\d+))?\s*мм', title)
+                    if size and not int(size[1]) <= diameter <= int(size[2] or size[1]):
+                        continue
+                    if re.match(r'(каркасы|сетки)', title):
+                        continue
+                    if steel and ('240' in steel and 'периодическ' in title or '500' in steel and 'гладкая' in title):
+                        continue
+                    compatible.append(rate)
+                group['расценки'] = compatible
+        bars = {r['шифр']: {'группа': g['id'], **r} for g in groups for r in g['расценки']
+                if (bar_work and mapping.is_bar_installation(r['наименование'])) or
+                   (bar_resource and g['тип'] == 'rebar' and g['ресурс'])}
+        if len(bars) == 1:
+            chosen = list(bars.values())
+        elif len(thermoliner_choices) == 1 and confirmed_insulation:
             chosen = list(thermoliner_choices.values())
             warnings.append('Для термовкладышей выбрана единственная расценка теплоизоляции по материалу ВОР; проверьте применимость')
         elif len(pairs) == 1:
@@ -631,6 +674,8 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
                 warnings.append(str(exc))
         else:
             chosen = []
+        if bar_resource and steel and '500' in steel and any('А-III' in r['наименование'] for r in chosen):
+            warnings.append('Для стали класса А500 выбран аналог А-III из каталога. Требуется проверка класса и цены')
         if not child and operation == 'concrete':
             concrete_works = {rate['шифр']: {'группа': group['id'], **rate}
                               for group in groups if group['тип'] == 'concrete' and not group['ресурс']
@@ -661,16 +706,15 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
             operations = {op for rate in formwork for op in operation(rate) if op}
             if len(formwork) == 1 and len(operations) == 1:
                 selected_rate = formwork[0]
-                key = re.sub(r'(?<!де)монтаж|демонтаж', 'операция', selected_rate['наименование'].lower())
+                key = _formwork_key(selected_rate)
                 opposite = [{'группа': group['id'], **rate} for group in groups for rate in group['расценки']
                             if set(operation(rate)) - {'', *operations}
-                            and rate['единица'] == selected_rate['единица']
-                            and re.sub(r'(?<!де)монтаж|демонтаж', 'операция', rate['наименование'].lower()) == key]
+                            and _formwork_key(rate) == key]
                 if len(opposite) == 1:
                     chosen.append(opposite[0])
                     operations.update(op for op in operation(opposite[0]) if op)
             formwork = [rate for rate in chosen if any(operation(rate))]
-            keys = {(re.sub(r'(?<!де)монтаж|демонтаж', 'операция', rate['наименование'].lower()), rate['единица']) for rate in formwork}
+            keys = {_formwork_key(rate) for rate in formwork}
             if operations != {'монтаж', 'демонтаж'} or len(keys) != 1:
                 chosen = [rate for rate in chosen if rate not in formwork]
                 warnings.append('Не выбрана совместимая пара монтажа и демонтажа опалубки; требуется проверка')

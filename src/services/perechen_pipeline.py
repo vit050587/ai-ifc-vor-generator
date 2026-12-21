@@ -713,7 +713,7 @@ def _estimated_price(code):
 # (1) Материал утеплителя, если его нет в строках (qwen выбирает из справочника)
 def _insulation_material_row(el, q):
     from src.services.local_resources import load
-    key = "mat|" + kb.type_key(el.get("name")) + "|" + str(el.get("material") or "")
+    key = "mat|" + kb.KB_MODEL + "|" + kb.type_key(el.get("name")) + "|" + str(el.get("material") or "")
     cache = kb._load_cache()
     if key in cache:
         code = cache[key]
@@ -1537,7 +1537,7 @@ def _model_facts():
 def _conflicts(pms_titles):
     try:
         from src.services import tsn_coeffs
-        from src.services.pd_full import ask
+        from src.services.pd_full import WORKS_MODEL, ask
     except Exception:
         return []
     tech = tsn_coeffs.tech_for(pms_titles.keys())
@@ -1552,7 +1552,7 @@ def _conflicts(pms_titles):
         tech_txt += "\n".join(f"п.{c['num']}: {c['text'][:380]}" for c in t["general"])
     model_txt = "\n".join("- " + x for x in _model_facts())
     rates_txt = "\n".join(f"- {pm}: {tt[:110]} ({n} поз.)" for pm, (tt, n) in sorted(pms_titles.items()))
-    key = hashlib.md5((doc_txt + tech_txt + model_txt + rates_txt).encode()).hexdigest()
+    key = hashlib.md5((WORKS_MODEL + "|" + doc_txt + tech_txt + model_txt + rates_txt).encode()).hexdigest()
     try:
         cache = json.load(open(_CONF_CACHE, encoding="utf-8"))
     except Exception:
@@ -1578,7 +1578,7 @@ def _conflicts(pms_titles):
         f"\n\n=== МОДЕЛЬ ===\n{model_txt or '(нет)'}\n\n=== ПЕРЕЧЕНЬ ===\n{rates_txt}"
     )
     try:
-        ans = ask(prompt)
+        ans = ask(prompt, model=WORKS_MODEL)
     except Exception as e:
         logger.warning(f"противоречия: LLM недоступна: {e}")
         return []
@@ -1681,7 +1681,7 @@ def _model_facts():
 def _conflicts(pms_titles):
     try:
         from src.services import tsn_coeffs
-        from src.services.pd_full import ask
+        from src.services.pd_full import WORKS_MODEL, ask
     except Exception:
         return []
     tech = tsn_coeffs.tech_for(pms_titles.keys())
@@ -1698,7 +1698,7 @@ def _conflicts(pms_titles):
     rates_txt = "\n".join(f"- {pm}: {tt[:110]} ({n} поз.)" for pm, (tt, n) in sorted(pms_titles.items()))
     tabs = sorted({pm.rsplit("-", 1)[0][2:] for pm in pms_titles}, key=lambda x: [int(y) for y in re.findall(r"\d+", x)])
     rates_txt += "\nТаблицы сборников, из которых взяты расценки перечня: " + ", ".join(tabs)
-    key = hashlib.md5((doc_txt + tech_txt + model_txt + rates_txt).encode()).hexdigest()
+    key = hashlib.md5((WORKS_MODEL + "|" + doc_txt + tech_txt + model_txt + rates_txt).encode()).hexdigest()
     try:
         cache = json.load(open(_CONF_CACHE, encoding="utf-8"))
     except Exception:
@@ -1727,7 +1727,7 @@ def _conflicts(pms_titles):
         f"\n\n=== МОДЕЛЬ ===\n{model_txt or '(нет)'}\n\n=== ПЕРЕЧЕНЬ ===\n{rates_txt}"
     )
     try:
-        ans = ask(prompt)
+        ans = ask(prompt, model=WORKS_MODEL)
     except Exception as e:
         logger.warning(f"противоречия: LLM недоступна: {e}")
         return []
@@ -2255,8 +2255,10 @@ def _catalog_rates(table):
 
 
 def _fix_ask(work, el_name, pm, title, main, tables):
-    from src.services.pd_full import ask
-    key = hashlib.md5(json.dumps([work, pm, main], ensure_ascii=False).encode()).hexdigest()
+    from functools import partial
+    from src.services.pd_full import WORKS_MODEL, ask as model_ask
+    ask = partial(model_ask, model=WORKS_MODEL)
+    key = hashlib.md5(json.dumps([WORKS_MODEL, work, pm, main], ensure_ascii=False).encode()).hexdigest()
     try:
         cache = json.load(open(_RATE_FIX_CACHE, encoding="utf-8"))
     except Exception:

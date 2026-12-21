@@ -11,11 +11,11 @@ def _material_role(name):
             ('cold_joint', r'холодн.*шва?|холодн.*шов'),
             ('thermoliner', r'термовкладыш'),
             ('primer', r'праймер|грунтовк'),
-            ('protection', r'профилирован.*мембран|плантер|planter|^защита гидроизоляции$'),
+            ('protection', r'защитн.*мембран|профилирован.*мембран|плантер|planter|^защита гидроизоляции$'),
             ('pvc', r'пвх|тпо'), ('geotextile', r'геотекст'),
             ('film', r'полиэтилен.*пленк'), ('eps', r'пенополист|экструзионн.*\bппс\b'),
             ('thermal', r'теплоизоляц|утеплен'), ('fillet', r'галтел'),
-            ('screed', r'стяжк'), ('roll', r'рулонн|техноэласт|битум'),
+            ('screed', r'стяжк'), ('roll', r'рулонн|техноэласт|ультранап|битум'),
             ('waterstop', r'гидрошпонк|аквастоп'), ('cord', r'вилатерм|уплотнительн.*шнур'),
             ('sealant', r'герметик'), ('polyurethane_film', r'полиур[еи]танов.*пл[её]нк'),
             ('reinforcement', r'усиливающ.*гидроизоляц')):
@@ -54,9 +54,9 @@ def _destination(row, sample, template_rows):
             continue
         # Known, contradictory grades/thicknesses cannot become one template item.
         grades = lambda text: set(re.findall(r'\b[МM]\s*(\d+)', text, re.I))
-        if role != 'fillet' and grades(row.name) and grades(candidate.name) and grades(row.name) != grades(candidate.name):
+        if role not in ('fillet', 'screed') and grades(row.name) and grades(candidate.name) and grades(row.name) != grades(candidate.name):
             continue
-        if row.thickness and re.search(r'толщин', candidate.name, re.I):
+        if role != 'screed' and row.thickness and re.search(r'толщин', candidate.name, re.I):
             from .mapping import parse_thickness
             thickness = parse_thickness(candidate.name)
             if thickness and thickness != row.thickness:
@@ -69,11 +69,13 @@ def _destination(row, sample, template_rows):
 
 
 def copy_auxiliary(output, rows, template_rows, reference, *, generated=False):
+    if generated:
+        return
     from .customer_scope import assign_subsections
     rows = assign_subsections(rows, template_rows)
     by_index = {r.index:r for r in template_rows}
     source = [r for r in rows if (r.kind in ('insulation','seam','thermoliner')
-              or _material_role(r.name) == 'cold_joint')
+              or _material_role(r.name) == 'cold_joint') and not r.external_scope
               and r.category not in ('concrete','preparation','rebar','formwork')]
     sources = {s for r in source for s in getattr(r.volume,'sources',())}
     contexts = defaultdict(set)
@@ -89,7 +91,7 @@ def copy_auxiliary(output, rows, template_rows, reference, *, generated=False):
     for row in source:
         part = row.part or 'underground'
         role = _material_role(row.name)
-        kind = 'insulation' if role == 'cold_joint' else 'slab' if role == 'thermoliner' else row.kind
+        kind = 'insulation' if role == 'cold_joint' else 'slab' if role == 'thermoliner' and row.kind != 'insulation' else row.kind
         candidates = [r for r in template_rows if r.kind == 'work' and not r.parking
                       and r.element_kind == kind and r.part == part]
         if not candidates:
@@ -111,8 +113,8 @@ def copy_auxiliary(output, rows, template_rows, reference, *, generated=False):
         if existing and role == 'thermoliner':
             matched[(destination.index, 'thermoliner')].append(row)
             continue
-        if len(existing) == 1:
-            specification = (row.unit, row.thickness, row.name if destination.kind == 'resource' or role == 'eps' else tuple(re.findall(r'\d+(?:[.,]\d+)?', row.name)))
+        if len(existing) == 1 or (existing and role == 'screed'):
+            specification = (row.unit, row.thickness, row.source_context if role == 'screed' else '', row.name if destination.kind == 'resource' or role in ('eps','waterstop','geotextile','screed') else tuple(re.findall(r'\d+(?:[.,]\d+)?', row.name)))
             matched[(destination.index, specification)].append(row)
             continue
         context = ' / '.join(piece.strip() for piece in (row.source_context or row.section).split(' / ')
@@ -171,6 +173,12 @@ def copy_auxiliary(output, rows, template_rows, reference, *, generated=False):
             item.name_override = members[0].name
         elif _material_role(members[0].name) == 'eps' and members[0].name != by_index[index].name:
             item.name_override = by_index[index].name + '; Ресурс: ' + members[0].name
+        elif _material_role(members[0].name) in ('waterstop','geotextile'):
+            item.name_override = members[0].name
+        elif _material_role(members[0].name) == 'fillet':
+            grade = re.search(r'\b[МM]\s*\d+\b', members[0].name, re.I)
+            item.name_override = re.sub(r'\b[МM]\s*\d+\b', grade[0] if grade else '',
+                                        by_index[index].name, flags=re.I).strip()
         elif _material_role(members[0].name) == 'cord':
             diameter = re.search(r'(?:[dдø⌀ф]|диаметр(?:ом|а)?)\s*=?\s*(\d+(?:[.,]\d+)?)\s*мм', members[0].name, re.I)
             if diameter:
@@ -178,6 +186,11 @@ def copy_auxiliary(output, rows, template_rows, reference, *, generated=False):
         converted = [_quantity_for(row, by_index[index]) for row in members]
         item.volume = sum(value for value, note in converted)
         if _material_role(members[0].name) == 'screed':
+            template_name = by_index[index].name
+            tokens = re.findall(r'\d+', template_name.split('ГОСТ')[0])
+            if sum(key[0] == index for key in matched) > 1 or not all(
+                    re.search(r'(?<!\d)' + token + r'(?!\d)', members[0].name) for token in tokens):
+                item.name_override = members[0].name + ' · ' + (members[0].source_context or members[0].section)
             item.extra[3] = members[0].unit
         item.justification = reference + '. Исходные позиции объединены один раз: ' + '; '.join(
             dict.fromkeys(' / '.join(filter(None, (row.source_context or row.section, row.name))) for row in members))

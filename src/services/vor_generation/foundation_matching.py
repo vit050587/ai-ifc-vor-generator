@@ -35,6 +35,9 @@ def operation_links(generated, customer):
         g,c = ours[0],theirs[0]
         # A combined source group is governed by the interval/set rules. Never
         # infer which part of that total belongs to a single physical slab.
-        if any(spec and spec['mode']!='exact' for spec in (from_row(g),from_row(c))): continue
+        combined_pits = ('приямк' in (g.get('reason') or '').lower()
+                         and (from_row(c) or {}).get('mode') == 'exact'
+                         and from_row(c)['high'] in (from_row(g) or {}).get('values', []))
+        if not combined_pits and any(spec and spec['mode']!='exact' for spec in (from_row(g),from_row(c))): continue
         if scope(g)!=scope(c) or identity(g)!=identity(c): links[id(c)] = scope(g)
     return links

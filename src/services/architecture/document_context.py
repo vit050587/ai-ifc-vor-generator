@@ -42,8 +42,17 @@ def _tokens(text):
     return {w[:6] for w in re.findall(r'[а-яёa-z]{4,}', text.lower()) if not w.startswith(stop)}
 
 
+MARK = r'(?:[а-яёa-z]{1,5}\.)*[а-яёa-z]{1,5}[-_.]\d+(?:[.-]\d+)*[а-яёa-z]?\*?'
+
+
 def _marks(text):
-    return set(re.findall(r'(?<![0-9а-яёa-z])[а-яёa-z]{1,5}[-_.]\d+(?:[.-]\d+)*[а-яёa-z]?(?![0-9а-яёa-z])', text.lower()))
+    return set(re.findall(r'(?<![\w.])' + MARK + r'(?![\w*])', text.lower()))
+
+
+def element_marks(row, identity):
+    explicit = ' '.join(str(value) for key, value in row.items()
+                        if re.search(r'(?:^|::)(?:MGE_Position|RUS_Position|Марка)$', str(key), re.I) and value)
+    return _marks(explicit) or _marks(identity)
 
 
 def enrich(element, records, conditions=()):
@@ -52,17 +61,16 @@ def enrich(element, records, conditions=()):
     identity = str(element.get('name') or '')
     content = identity + ' ' + str(element.get('material') or '')
     row = element.get('row') or {}
-    explicit_marks = ' '.join(str(value) for key, value in row.items()
-                              if re.search(r'(?:^|::)(?:MGE_Position|RUS_Position|Марка)$', str(key), re.I) and value)
-    words, marks = _tokens(content), _marks(explicit_marks) or _marks(identity)
+    words, marks = _tokens(content), element_marks(row, identity)
     matched = []
     for record in records:
         text = record['name'] + ' ' + record['quote']
         record_kind = location({'name': text})
         if record_kind != 'other' and kind != 'other' and kind != record_kind:
             continue
-        exact = bool(marks & _marks(text))
-        if marks and _marks(text) and not exact:
+        record_marks = _marks(record['name']) or _marks(record['quote'])
+        exact = bool(marks & record_marks)
+        if marks and record_marks and not exact:
             continue
         overlap = words & _tokens(text)
         if exact or (len(overlap) >= 2 and record_kind == kind and kind != 'other'):

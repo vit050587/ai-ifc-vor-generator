@@ -30,7 +30,7 @@ def allocations(groups, run_dir, raw_rows=None, *, return_pending=False):
             template.TemplateRow(index=index + 1, kind='work', number='1', name='Устройство арматурных стержней',
                                  element_kind=kind, part=part, subsection=str(number))])
         output.extend([template.OutputRow(index, label=name), template.OutputRow(index + 1)])
-    pending = copy_rebar(output, rows, rebar, 'ВОР заказчика: исходный тоннаж без множителей', preserve_unmatched=False)
+    pending = copy_rebar(output, rows, rebar, 'ВОР заказчика: исходный тоннаж без множителей', preserve_unmatched=False, generated=True)
     result = [{'tonnes': None, 'specs': [], 'categories': {}} for _ in groups]
     bucket = 'bars'
     for item in output:
@@ -115,13 +115,14 @@ def apply_legacy_rebar(groups, run_dir, raw_rows=None):
         installation = [r for r in rows if is_rebar(r) and not r.get('is_resource')]
         categories = amount['categories']
         for bucket in categories:
-            if not any(mapping.rebar_bucket(r['title']) == bucket for r in installation):
+            if not any(mapping.is_bar_installation(r['title']) for r in installation):
                 row = _category_work(bucket);rows.append(row);installation.append(row)
         used = set()
         for row in installation:
             bucket = mapping.rebar_bucket(row['title'])
-            tonnes = categories.get(bucket, {}).get('tonnes') if bucket not in used else None
-            used.add(bucket)
+            tonnes = categories.get(bucket, {}).get('tonnes') if bucket not in used and mapping.is_bar_installation(row['title']) else None
+            if tonnes is not None:
+                used.add(bucket)
             from .perechen_pipeline import _divisor
             row['volume'] = tonnes / _divisor(row['unit']) if tonnes is not None else None
             row['volume_source'] = 'ВОР заказчика: исходный тоннаж без множителей' if tonnes is not None else ''
@@ -156,13 +157,14 @@ def apply_api_rebar(entries, run_dir, raw_rows=None):
         installation = [w for w in works if is_rebar(w)]
         categories = amount['categories']
         for bucket in categories:
-            if not any(mapping.rebar_bucket(w['title']) == bucket for w in installation):
+            if not any(mapping.is_bar_installation(w['title']) for w in installation):
                 work = _category_work(bucket);works.append(work);installation.append(work)
         used = set()
         for work in installation:
             bucket = mapping.rebar_bucket(work['title'])
-            mass = categories.get(bucket, {}).get('tonnes') if bucket not in used else None
-            used.add(bucket)
+            mass = categories.get(bucket, {}).get('tonnes') if bucket not in used and mapping.is_bar_installation(work['title']) else None
+            if mass is not None:
+                used.add(bucket)
             work['customer_rebar_tonnes'] = mass
             work['volume_source'] = 'ВОР заказчика: исходный тоннаж без множителей' if mass is not None else ''
             if mass is None:
@@ -309,7 +311,10 @@ def slab_partitions(indices, rows):
         name = str(row.get('Имя') or row.get('Name') or '')
         cls = str(row.get('Тип элемента') or row.get('IfcClass') or '')
         kind = _element_kind(cls, '', name)
-        if kind in ('slab', 'foundation_slab', 'stair', 'precast'):
+        if cls in ('IfcBeam', 'IfcPile'):
+            # Разные сечения балок и марки свай могут иметь одинаковую площадь.
+            key = cls, re.sub(r':\d+$', '', name), construction_method(row)
+        elif kind in ('slab', 'foundation_slab', 'stair', 'precast'):
             # Remove only Revit instance IDs, preserving dimensions in type names.
             type_name = re.sub(r':\d+(?::\d+)?(?=\s+(?:Run|Landing)\b|$)', '', name)
             if kind in ('stair', 'precast'):
@@ -343,7 +348,7 @@ def split_source_groups(groups, rows):
         for members in partitions:
             raw = [rows[i] for i in members]
             aggregate = _recompute_group_aggregates(raw, headers, volumes, precision=8)
-            result.append({**group, **aggregate, 'indices': members, 'count': len(members)})
+            result.append({**group, **aggregate, 'first_element': raw[0], 'indices': members, 'count': len(members)})
     return result
 
 
@@ -357,7 +362,7 @@ def ensure_source_scopes(entries, raw_rows):
     from .vor_generation.source_rebar import source_scope, shared_heading
     scopes = [group_scope(e.get('element') or {}, e.get('group_base_name') or '', e.get('part') or '') for e in entries]
     _, pending = allocations(scopes, '', raw_rows, return_pending=True)
-    existing = {e.get('group_base_name') for e in entries}
+    existing = set(scopes)
     sections = catalog().sections
     for row in pending:
         kind, part, _ = source_scope(row)
@@ -368,7 +373,8 @@ def ensure_source_scopes(entries, raw_rows):
         elif not part and kind == 'parapet':
             part = 'above'
         name = shared_heading(row)
-        if name in existing:
+        key = (name, kind, part)
+        if key in existing:
             continue
         section_kind = 'foundation_slab' if kind == 'crane_foundation' else kind
         section = next((s for s in sections if s.kind == section_kind and s.part == part), None)
@@ -378,7 +384,7 @@ def ensure_source_scopes(entries, raw_rows):
                         'group_base_name': name, 'group_header': name,
                         'group_path':path, 'group_quantity': {}, 'selected_works': [],
                         'source_only': True, 'note': 'Общий объём ВОР заказчика: однозначная привязка к одной группе IFC отсутствует; тоннаж не распределён'})
-        existing.add(name)
+        existing.add(key)
 
 
 def api_concrete_resources(entries):

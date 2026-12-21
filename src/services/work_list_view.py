@@ -19,7 +19,7 @@ SHEET = 'Перечень работ'
 HEADERS = ['Шифр ТСН', 'Наименование работ и ресурсов', 'Ед. изм.', 'Количество', 'Источник объёма']
 REBAR_SHEET = 'Армирование по секциям'
 REBAR_HEADERS = HEADERS
-VERSION = '8'
+VERSION = '9'
 VERSION_NAME = '_work_list_view_version'
 _SHARED = re.compile(r'\s*[—–-]\s*общий\s+объ[её]м\s+армирования\s+по\s+ВОР\s+заказчика:\s*', re.I)
 
@@ -94,17 +94,22 @@ def list_positions(records, *, resource_links=None):
             continue
         facts = item.get('facts') or {}
         from .quantity_measure import is_formwork
-        if pit_scope(facts, facts.get('path') or ()) and is_formwork(item):
+        pit = pit_scope(facts, facts.get('path') or ())
+        if pit and is_formwork(item):
             continue
         name = facts.get('work_list_group') or public_group_name(item.get('group') or heading)
         name, source_scope = reinforcement_group(name)
         clean_facts = dict(facts, name=name, Name=name, ObjectType=name, work_list_group=name) if source_scope else facts
         from .vor_generation.mapping import detect_kind
-        if detect_kind(name) == 'foundation_slab':
+        if pit or detect_kind(name) == 'foundation_slab':
             name = 'Фундаментная плита'
             clean_facts = dict(clean_facts, name=name, Name=name, ObjectType=name, work_list_group=name,
                                path=[v for v in facts.get('path') or () if not re.match('^приям', str(v), re.I)])
         scope = (clean_facts.get('part'), tuple(clean_facts.get('path') or ()), name, construction_method(clean_facts))
+        if name == 'Фундаментная плита':
+            # Площадь и марка бетона делят исходные группы, но не объём плиты одного здания.
+            scope = (clean_facts.get('part'), (facts.get('height_context') or {}).get('building_id'),
+                     name, construction_method(clean_facts))
         group = groups.setdefault(scope, {'heading': name, 'works': {}})
         key = (item['code'], item.get('unit'))
         if item['code'].startswith('1.'):
@@ -123,6 +128,8 @@ def list_positions(records, *, resource_links=None):
         else:
             _merge_public_rows(works[key][0], item)
         parent, children = works[key]
+        if pit and item.get('quantity_exact') and item['title'].lower().startswith('бетонирован'):
+            parent['includes_pits'] = True
         for child in resources:
             child_key = (child['code'], child.get('unit'), child.get('title'))
             if child.get('quantity_exact') is None:
@@ -228,7 +235,7 @@ def _format(sheet, widths, quantity_column):
 
 def build(path):
     path = Path(path)
-    _, metadata = _metadata(path.parent)
+    data, metadata = _metadata(path.parent)
     records = _rows(path, metadata)
     book = load_workbook(path)
     try:
@@ -241,7 +248,8 @@ def build(path):
             if 'heading' in record:
                 _heading(sheet, record['heading'])
                 continue
-            if len(resources) == 1:
+            if len(resources) == 1 and not re.search(
+                    r'смес[ьи]\s+бетон|^бетон\b|бетон\w*\s+смес', resources[0]['title'], re.I):
                 resource = resources[0]
                 quantity = 'не определён' if resource['quantity_exact'] is None else f"{resource['quantity_exact']:g}"
                 detail = f"{resource['title']} ({quantity} {resource['unit']})"
@@ -252,6 +260,8 @@ def build(path):
                 resources = []
             for item in (record, *resources):
                 source = _source(item)
+                if item.get('includes_pits'):
+                    source = 'В объём фундаментной плиты включён объём приямков. ' + source
                 quantity, unit = item['quantity_exact'], item['unit']
                 sheet.append([item['code'], item['title'], unit, quantity, source])
                 sheet.cell(sheet.max_row, 5).comment = Comment(
@@ -259,6 +269,10 @@ def build(path):
                 sheet.cell(sheet.max_row, 5).hyperlink = f"#'Данные'!D{item['source_row']}"
                 if _is_rebar(item) and item['source_row'] in rebar_locations:
                     sheet.cell(sheet.max_row, 5).hyperlink = f"#'{REBAR_SHEET}'!A{rebar_locations[item['source_row']]}"
+        for entry in data.get("elements", []):
+            if not entry.get("selected_works") and entry.get("note"):
+                name = (entry.get("element") or {}).get("name") or entry.get("group_header")
+                _heading(sheet, f"Требуется проверка — {name}. {entry['note']}")
         _format(sheet, (18, 85, 14, 18, 65), quantity_column=4)
         # All readers use this stable sheet explicitly. Costs remain available
         # to estimate calculation while the public work list displays sources.

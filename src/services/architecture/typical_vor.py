@@ -108,7 +108,7 @@ def _model_positions(path, session=None):
             unit, quantity = work_unit_label(work), work.get('export_quantity')
             recovered = area_corrections.get(element_index)
             measured_area = operation.get('quantity_basis') == 'area' or (work.get('source_only') and operation.get('role') == 'adhesive')
-            if recovered and measured_area and 'м²' in unit:
+            if recovered and measured_area and 'м²' in unit and not str(work.get('pressmark')).startswith('3.12-14-'):
                 area, previous_area, missing = recovered
                 if quantity is None:
                     quantity = area * (work.get('architecture_quantity_factor') or 1) / work_divisor(work) if area > 0 else None

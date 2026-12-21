@@ -694,7 +694,7 @@ def build_elements_json_output(df: pd.DataFrame) -> List[Dict[str, Any]]:
 #  ЭТАП A: ИЗВЛЕЧЕНИЕ ВСЕХ ЭЛЕМЕНТОВ ИЗ IFC
 # =====================================================================
 
-def extract_elements_from_ifc(ifc_path: str, output_folder: str, processing_type: str = "KR") -> str:
+def extract_elements_from_ifc(ifc_path: str, output_folder: str, processing_type: str = "KR", elements=None) -> str:
     """
     Извлекает все элементы из IFC-файла.
     Переиспользует функции из zero_step.py.
@@ -728,16 +728,16 @@ def extract_elements_from_ifc(ifc_path: str, output_folder: str, processing_type
     else:
         selected_types = ELEMENT_TYPES_KR
 
-    model = ifcopenshell.open(ifc_path)
-    elements = []
-
-    for ifc_type, ru_name in selected_types:
-        elems = model.by_type(ifc_type)
-        logger.info(f"  {ifc_type} ({ru_name}): {len(elems)} шт")
-        for elem in elems:
-            elem_info = get_element_info(elem, processing_type=processing_type)
-            elem_info['Тип (RU)'] = ru_name
-            elements.append(elem_info)
+    if elements is None:
+        model = ifcopenshell.open(ifc_path)
+        elements = []
+        for ifc_type, ru_name in selected_types:
+            elems = model.by_type(ifc_type)
+            logger.info(f"  {ifc_type} ({ru_name}): {len(elems)} шт")
+            for elem in elems:
+                elem_info = get_element_info(elem, processing_type=processing_type)
+                elem_info['Тип (RU)'] = ru_name
+                elements.append(elem_info)
 
     if not elements:
         logger.warning("Не найдено ни одного элемента в IFC-файле")
@@ -1597,7 +1597,7 @@ def build_reference_output(
 #  ГЛАВНАЯ ТОЧКА ВХОДА (ОРКЕСТРАТОР)
 # =====================================================================
 
-def build_reference_from_ifc(ifc_path: str, output_folder: str, processing_type: str = "KR") -> List[Dict[str, Any]]:
+def build_reference_from_ifc(ifc_path: str, output_folder: str, processing_type: str = "KR", elements=None) -> List[Dict[str, Any]]:
     """
     Главная функция: запускает полный пайплайн построения справочной структуры.
 
@@ -1624,7 +1624,7 @@ def build_reference_from_ifc(ifc_path: str, output_folder: str, processing_type:
 
     # Этап A: Извлечение элементов
     logger.info("\n--- ЭТАП A: Извлечение элементов из IFC ---")
-    excel_path = extract_elements_from_ifc(ifc_path, output_folder, processing_type)
+    excel_path = extract_elements_from_ifc(ifc_path, output_folder, processing_type, elements=elements)
     if not excel_path:
         logger.error("Не удалось извлечь элементы из IFC")
         return []

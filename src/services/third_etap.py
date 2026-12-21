@@ -12,7 +12,7 @@ logger = setup_logger("third_step")
 
 _cfg = load_config()
  
-LLM_MODEL = _cfg.model_ollama
+LLM_MODEL = _cfg.works_model
 OLLAMA_URL = _cfg.ollama_url
 
 COLUMN_NAME = "Наименование расценки/ресурса"

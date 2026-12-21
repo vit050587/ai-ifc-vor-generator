@@ -28,6 +28,7 @@ class SessionFile(CamelModel):
 
 
 class SessionFull(CamelModel):
+    source_files: Dict[str, str] = {}
     title: str = ""
     project_address: Optional[str] = None
     project_address_version: int = 0
@@ -51,6 +52,7 @@ class SessionFull(CamelModel):
     progress_message: str = ""
     has_results: bool = False
     is_reference_session: bool = False
+    can_resume: bool = False
     # Поля для поддержки множественных запусков
     runs: Optional[List[Dict[str, Any]]] = None
     current_run_id: Optional[str] = None

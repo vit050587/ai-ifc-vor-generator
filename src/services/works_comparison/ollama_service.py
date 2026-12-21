@@ -18,7 +18,7 @@ class OllamaService:
         self.prompt_manager.load_all()
 
         self.llm = OllamaLLM(
-            model=settings.OLLAMA_MODEL,
+            model=_cfg.comparison_model,
             base_url=OLLAMA_URL,
             temperature=settings.TEMPERATURE,
             top_k=settings.TOP_K,

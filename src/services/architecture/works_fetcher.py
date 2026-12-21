@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from src.core.config import load_config
+from src.services.works_fetcher import catalog_get
 from src.core.keycloak import KeycloakTokenProvider
 from src.core.logger import setup_logger
 
@@ -53,7 +54,7 @@ WORKS_JSON_FILENAME = "Подобранные_работы.json"
 _PAGE_SIZE = 10
 # Ограничение на количество страниц одного запроса (защита от зацикливания)
 _MAX_PAGES = 100
-_REQUEST_TIMEOUT = 60
+
 
 # Провайдер Bearer-токена Keycloak (как в api_works_lookup, режим КР).
 if _cfg.KEYCLOAK_CLIENT_ID and _cfg.KEYCLOAK_CLIENT_SECRET:
@@ -103,20 +104,12 @@ def _api_get(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
         "Accept": "application/json",
     }
 
-    def _get() -> requests.Response:
-        try:
-            return requests.get(
-                url, params=params, headers=headers, timeout=_REQUEST_TIMEOUT
-            )
-        except requests.RequestException as exc:
-            raise RuntimeError(f"Ошибка вызова цифрового сборника: {exc}") from exc
-
-    response = _get()
+    response = catalog_get(url, params, headers)
 
     if response.status_code == 401 and _token_provider is not None:
         _token_provider.invalidate()
         headers["Authorization"] = f"Bearer {_get_token()}"
-        response = _get()
+        response = catalog_get(url, params, headers)
 
     if response.status_code == 401:
         raise RuntimeError(

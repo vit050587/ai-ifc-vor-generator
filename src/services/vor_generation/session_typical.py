@@ -115,7 +115,11 @@ def _compare_sources(generated, customer, output_path, llm, section_context=None
             book.save(str(output_path))
         from ..final_report import _write, SECTION_SNAPSHOT
         from .formation_cache import digest
-        _write(Path(output_path).parent / SECTION_SNAPSHOT, {'rows': section_rows, 'sections': list(section_summary['sections']),
+        from .source_totals import coverage_warnings
+        warnings = []
+        if not architecture and section_context and section_context.get('index') and section_context.get('docs'):
+            warnings = coverage_warnings(section_context['index'].elements, documents.customer_rows(section_context['docs']))
+        _write(Path(output_path).parent / SECTION_SNAPSHOT, {'rows': section_rows, 'warnings': warnings, 'sections': list(section_summary['sections']),
                'sources': [digest(generated), digest(customer)], 'available': bool(section_context and section_context.get('index') and section_context.get('docs'))})
     finally:
         book.close()
@@ -205,12 +209,12 @@ def build(run_dir, output_path=None, template_path=None, session=None, llm=None,
     root.mkdir(parents=True, exist_ok=True)
     if str((session or {}).get('processing_type', '')).upper() == 'ARCH':
         from ..architecture.typical_vor import build as build_architecture
-        with formation_cache.session_lock(root):
+        with formation_cache.vor_lock(root):
             return build_architecture(root, session or {}, output_path=output_path, llm=llm, on_file=on_file)
     template_path = template_path or template.DEFAULT_TEMPLATE_PATH
     # Custom clients are intentionally not reused as a persistent model identity.
     use_cache = llm is None and output_path is None
-    with formation_cache.session_lock(root):
+    with formation_cache.vor_lock(root):
         key = formation_cache.fingerprint(root, template_path, session) if use_cache else None
         if use_cache and not force:
             cached = formation_cache.load(root, key)

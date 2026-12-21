@@ -41,6 +41,7 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -331,6 +332,7 @@ def _stem(word: str) -> str:
     return w
 
 
+@lru_cache(maxsize=4096)
 def _lemma(word: str) -> str:
     w = _norm_text(word)
     if not w:
@@ -353,6 +355,7 @@ def _prefix_match(a: str, b: str) -> bool:
     return a[:_LEMMA_PREFIX_MIN] == b[:_LEMMA_PREFIX_MIN]
 
 
+@lru_cache(maxsize=8192)
 def _stem_match(text: str, keyword: str) -> bool:
     t = _norm_text(text)
     kw = _norm_text(keyword)
@@ -440,6 +443,10 @@ def _classify_family(element_payload: Dict[str, Any]) -> Optional[str]:
             or "подготовк" in name or "подстилающ" in name:
         return "preparation"
 
+    if ifc == "ifcpile":
+        return "pile"
+    if ifc in ("ifcslab", "ifcwall", "ifcwallstandardcase") and "приям" in name:
+        return "foundation_slab"
     if ifc == "ifcfooting":
         return "foundation_slab"
     if ifc == "ifcslab" and predefined == "baseslab":
@@ -461,6 +468,8 @@ def _classify_family(element_payload: Dict[str, Any]) -> Optional[str]:
             return "masonry"
         return "wall"
 
+    if ifc == "ifcslab" and "лестничн" in mssk and "площадк" in mssk:
+        return "stair_landing"
     if ifc in ("ifcslab", "ifccovering", "ifcroof"):
         return "floor"
 
@@ -580,6 +589,13 @@ def _get_building_height(run_dir: str) -> Optional[float]:
 
 def _element_thickness_mm(element_payload: Dict[str, Any]) -> Optional[int]:
     el = element_payload.get("element", {}) or {}
+    if str(el.get("ifc_class", "")).lower().startswith("ifcwall"):
+        width = _lookup(el, *_WIDTH_KEYS)
+        if width:
+            return round(width, 6)
+        name = str(el.get("name") or "")
+        match = re.search(r"_(\d{2,4})(?:_\d)?(?=:\d+$|$)", name) or _MM_IN_NAME_RE.search(name)
+        return int(match[1]) if match else None
     v = _lookup(el, *_DEPTH_KEYS)
     if v:
         return int(round(v))
@@ -747,6 +763,40 @@ def _dedupe_variants(works: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 #  Фильтрация
 # ======================================================================
 
+def _wall_rates(works, thickness):
+    """Choose the smallest inclusive upper bound before asking the model."""
+    limits = []
+    for work in works:
+        match = re.search(r"толщин(?:а|ой|ы)\s+(до|более|свыше)\s+(\d+)\s*мм", work["title"], re.I)
+        if match:
+            limit = int(match[2])
+            if match[1].lower() == "до" and thickness <= limit:
+                limits.append((limit, work))
+            elif match[1].lower() != "до" and thickness > limit:
+                limits.append((float("inf"), work))
+    best = min((limit for limit, _ in limits), default=None)
+    return [work for limit, work in limits if limit == best]
+
+
+def _beam_rate(name, floor_height):
+    """ТСН 3.6-12. Для прямоугольных балок размеры в имени заданы как b × h, мм."""
+    if "перемыч" in name:
+        return "3.6-12-9"
+    if "фундамент" in name:
+        return "3.6-12-1"
+    sizes = re.findall(r"(?<!\d)\d{2,4}\s*[xх×]\s*(\d{2,4})(?!\d)", name)
+    if len(sizes) != 1 or "балк" not in name or "прямоугольн" not in name:
+        return None
+    h = int(sizes[0])
+    if re.search(r"ж[её]стк\w* арматур", name):
+        return "3.6-12-7" if h <= 900 else "3.6-12-8"
+    if floor_height == "свыше 6 м":
+        return "3.6-12-5" if h <= 800 else "3.6-12-6"
+    if floor_height in ("до 3,6 м", "до 4 м", "до 6 м"):
+        return "3.6-12-2" if h <= 500 else "3.6-12-3" if h <= 800 else "3.6-12-4"
+    return None
+
+
 def _filter_works_in_table(
     works: List[Dict[str, Any]],
     family: Optional[str],
@@ -755,6 +805,20 @@ def _filter_works_in_table(
     element_payload: Dict[str, Any],
     role: str = "additional",
 ) -> Tuple[List[Dict[str, Any]], bool]:
+    if role == "package":
+        works = [w for w in works if w.get("title") and _part_compatible(_work_full_text(w), element_part)
+                 and _is_height_compatible(_work_full_text(w), building_height)]
+        if family == "foundation_slab" and any("фундаментных плит" in w["title"].lower() for w in works):
+            works = [w for w in works if "фундаментных плит" in w["title"].lower()]
+        if family == "floor":
+            works = [w for w in works if "перекрыт" in w["title"].lower()]
+        if family == "stair_landing" and any("площадк" in w["title"].lower() for w in works):
+            works = [w for w in works if "площадк" in w["title"].lower()]
+        if family == "wall" and any("толщин" in w["title"].lower() for w in works):
+            thickness = _element_thickness_mm(element_payload)
+            walls = [w for w in works if "стен" in w["title"].lower() and "перекрыт" not in w["title"].lower()]
+            return (_wall_rates(walls, thickness) if thickness else []), False
+
     stage1 = [w for w in works
               if not _match_any(_work_full_text(w), _UNIVERSAL_HARD_ANTI)]
 
@@ -777,6 +841,8 @@ def _filter_works_in_table(
     stage5 = [w for w in stage4
               if _geometry_compatible(_work_full_text(w), family, element_payload)]
 
+    if role == "package" and not stage2 and family in FAMILY_FILTERS and family != "floor":
+        return [], False
     if stage5:
         result, used_fallback = stage5, False
     else:
@@ -927,7 +993,7 @@ def _build_user_prompt(element_payload, family, tables_with_works,
 
     for entry in tables_with_works:
         table = entry["table"]
-        role = entry.get("role", "additional")
+        role = table.get("role", "additional")
         is_fallback = entry.get("fallback", False)
         role_label = _TABLE_ROLE_LABELS.get(role, role)
         fallback_note = "  ⚠️ нет точного соответствия — выбери ближайший" if is_fallback else ""
@@ -1463,6 +1529,37 @@ def _build_work_row(
 #  Стоимость
 # ======================================================================
 
+def _price_shared_bars(entries, tables, height):
+    """Price a shared tonnage once, without distributing it across IFC groups."""
+    from .vor_generation.mapping import is_bar_installation, detect_part
+    targets = {'wall': 'стен', 'slab': 'перекрытий', 'column': 'колонн'}
+    rates = {}
+    for table in tables:
+        for rate in table.get('works') or []:
+            title = rate.get('title') or ''
+            if (rate.get('deleted') or not is_bar_installation(title) or rate.get('unitOfMeasure') != '1 т'
+                    or not str(rate.get('pressmark')).startswith(str(table.get('code')) + '-')
+                    or not _is_height_compatible(title, height)):
+                continue
+            part = _work_part(title)
+            if part == 'above' and not height:
+                continue
+            for kind, word in targets.items():
+                if re.search(r'конструкций\s+' + word + r'\s+(?:надземной|подземной)', title, re.I):
+                    rates.setdefault((kind, part), []).append((table, rate))
+    for entry in entries:
+        if not entry.get('source_only'):
+            continue
+        key = (entry['element'].get('source_kind'), detect_part(entry.get('part')))
+        choices = rates.get(key, [])
+        if len(choices) != 1:
+            continue
+        table, rate = choices[0]
+        for work in entry['selected_works']:
+            if work.get('pressmark') == 'ВОР: стержни' and work.get('customer_rebar_tonnes'):
+                work.update(_build_work_row(entry, table, rate, 'Общий тоннаж ВОР. Расценка по конструкции и части здания.', False, quantity={}))
+
+
 def _enrich_selected_works_with_costs(result_elements, period_id):
     try:
         period_num = int(period_id)
@@ -1555,17 +1652,51 @@ def _load_leaf_groups(path):
 #  Основной алгоритм
 # ======================================================================
 
+def _selection_answer(client, prompt, run_dir):
+    if not run_dir:
+        return client.complete_json(system=SYSTEM_PROMPT, user=prompt)
+    import hashlib
+    from pathlib import Path
+
+    # Keep completed requests with this run even if the shared LLM cache is evicted.
+    cfg = client.config
+    request = [cfg.llm_base_url, cfg.llm_model, cfg.llm_temperature, cfg.llm_num_ctx,
+               cfg.llm_think, SYSTEM_PROMPT, prompt]
+    key = hashlib.sha256(json.dumps(request, ensure_ascii=False).encode()).hexdigest()
+    path = Path(run_dir) / '.selection' / (key + '.json')
+    if path.is_file():
+        try:
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(saved, dict) and isinstance(saved.get('selected'), list):
+                return saved
+        except (OSError, ValueError):
+            logger.warning('Не удалось прочитать сохранённый подбор %s', key)
+    answer = client.complete_json(system=SYSTEM_PROMPT, user=prompt)
+    if isinstance(answer, dict) and isinstance(answer.get('selected'), list):
+        try:
+            path.parent.mkdir(exist_ok=True)
+            tmp = path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(answer, ensure_ascii=False), encoding='utf-8')
+            tmp.replace(path)
+        except OSError:
+            logger.warning('Не удалось сохранить подбор %s', key, exc_info=True)
+    return answer
+
+
 def _select_works_for_element(
     element_payload, works_by_table, family, element_part,
     building_height, llm_client, group_count,
-    group_quantity, group_formwork_area, group_joint_length_m,
+    group_quantity, group_formwork_area, group_joint_length_m, run_dir=None,
 ):
     from .construction_method import construction_method, is_monolithic_work
     from .api_works_lookup import _is_precast_group
     precast = (_is_precast_group(element_payload) or _is_precast_group(element_payload.get('element') or {})
                or construction_method(element_payload.get('element') or {}) == 'precast')
     tables_with_works = []
-    for tbl_meta in element_payload.get("works", []) or []:
+    tables = element_payload.get("works") or []
+    if any(t.get("role") == "package" for t in tables):
+        tables = [t for t in tables if t.get("work_type") != "COMPLEX"]
+    for tbl_meta in tables:
         code = str(tbl_meta.get("code") or "").strip()
         if not code or code == '3.6-61':
             continue
@@ -1575,9 +1706,13 @@ def _select_works_for_element(
             "role": tbl_meta.get("role") or "additional",
         }
         all_works = list((works_by_table.get(code, {}) or {}).get("works", []) or [])
+        if family == 'preparation':
+            all_works = [w for w in all_works if re.search('подготовк|подстилающ|подбетонк', w['title'], re.I)]
         if precast:
             all_works = [w for w in all_works if not is_monolithic_work(w.get('title'), w.get('pressmark'))]
         if not all_works:
+            if code == "3.6-12" and family == "beam":
+                return [], "В справочнике нет расценок таблицы 3.6-12 для балки"
             continue
 
         expected_prefix = code + "-"
@@ -1592,39 +1727,67 @@ def _select_works_for_element(
             if not all_works:
                 continue
 
-        filtered, fallback = _filter_works_in_table(
-            all_works, family, element_part, building_height, element_payload,
-            role=table["role"],
-        )
+        warning = ""
+        if code == "3.6-12" and family == "beam":
+            name = ((element_payload.get("element") or {}).get("name") or "").lower()
+            rate = _beam_rate(name, (element_payload.get("applied_constants") or {}).get("floor_height"))
+            filtered = [w for w in all_works if w["pressmark"] == rate]
+            if not filtered:
+                return [], "Проверьте сечение балки, высоту от опорной площадки и наличие расценки 3.6-12"
+            if rate in {"3.6-12-2", "3.6-12-3", "3.6-12-4", "3.6-12-5", "3.6-12-6"}:
+                warning = "За высоту от опорной площадки принята высота этажа. Проверьте по ППР."
+            fallback = False
+        elif code == "3.5-3":
+            from .works_table_selector import pile_mark
+            mark = pile_mark((element_payload.get("element") or {}).get("name"))
+            if not mark:
+                return [], "Уточните марку и длину сваи"
+            length, width = mark
+            rate = "3.5-3-1" if length <= 10 else "3.5-3-2"
+            filtered = [w for w in all_works if w["pressmark"] == rate]
+            warning = f"Вибропогружение по ПОС. Размеры по марке {length:g} × {width:g} × {width:g} м."
+            actual = (group_quantity or {}).get("volume_m3")
+            nominal = length * width ** 2 * (group_count or 1)
+            if actual and actual > nominal:
+                warning += f" Проверьте марку свай. Объём IFC превышает объём призмы по марке ({nominal:g} м³)."
+            fallback = False
+        else:
+            filtered, fallback = _filter_works_in_table(
+                all_works, family, element_part, building_height, element_payload,
+                role=table["role"],
+            )
         if not filtered:
             continue
-        filtered = _dedupe_variants(filtered)
+        # Разные шифры могут отличаться только размером или технологией после запятой.
+        if table["role"] != "package":
+            filtered = _dedupe_variants(filtered)
         filtered = _rank_works(filtered, family, element_part, element_payload)
         tables_with_works.append({
             "table": table,
             "works": filtered,
             "fallback": fallback,
+            "source_warning": warning,
         })
 
     if not tables_with_works:
-        return [], "Нет работ в таблицах после фильтрации"
+        return [], element_payload.get("note") or "Нет работ в таблицах после фильтрации"
 
-    user_prompt = _build_user_prompt(element_payload, family,
-                                       tables_with_works, building_height,
-                                       group_count)
-    table_to_works = {e["table"]["code"]: e["works"] for e in tables_with_works}
+    choices = [e for e in tables_with_works if len(e["works"]) > 1]
+    table_to_works = {e["table"]["code"]: e["works"] for e in choices}
 
     selected_by_table = {}
     note = ""
-    try:
-        answer = llm_client.complete_json(system=SYSTEM_PROMPT, user=user_prompt)
-        selected = (answer or {}).get("selected")
-        if not isinstance(selected, list):
-            selected = []
-        selected_by_table = _match_selection(selected, table_to_works)
-    except Exception as exc:
-        note = f"Ошибка LLM ({exc})"
-        logger.error(f"LLM failed: {exc}", exc_info=True)
+    if choices:
+        user_prompt = _build_user_prompt(element_payload, family, choices, building_height, group_count)
+        try:
+            answer = _selection_answer(llm_client, user_prompt, run_dir)
+            selected = (answer or {}).get("selected")
+            if not isinstance(selected, list):
+                selected = []
+            selected_by_table = _match_selection(selected, table_to_works)
+        except Exception as exc:
+            note = f"Ошибка LLM ({exc})"
+            logger.error(f"LLM failed: {exc}", exc_info=True)
 
     selected_works = []
     for entry in tables_with_works:
@@ -1632,7 +1795,9 @@ def _select_works_for_element(
         code = table["code"]
         works = entry["works"]
 
-        if code in selected_by_table:
+        if len(works) == 1:
+            work, llm_sel, reason = works[0], False, "Единственная подходящая расценка после фильтрации"
+        elif code in selected_by_table:
             item = selected_by_table[code]
             reason = item.get("reason") or "выбор LLM"
             llm_sel = True
@@ -1655,6 +1820,14 @@ def _select_works_for_element(
             group_formwork_area=group_formwork_area,
             group_joint_length_m=group_joint_length_m,
         ))
+
+        if entry.get("source_warning"):
+            selected_works[-1]["source_warning"] = entry["source_warning"]
+        scheme = (element_payload.get("applied_constants") or {}).get("concrete_placement_scheme")
+        title = str(work.get("title") or "").lower()
+        if ((scheme == "бетононасос" and "кран-бадья" in title)
+                or (scheme == "кран-бадья" and "бетононасос" in title)):
+            selected_works[-1]["placement_warning"] = f"Проверьте схему подачи бетона. В параметрах проекта указано «{scheme}»"
 
     return selected_works, note
 
@@ -1725,7 +1898,7 @@ def _split_final_entries_by_height(entries, rows, payloads, params_by_id):
 
 
 def select_final_works(tables_json_path, works_json_path, run_dir,
-                        llm_config=None):
+                        llm_config=None, progress=None):
     if not os.path.isfile(tables_json_path) or not os.path.isfile(works_json_path):
         logger.warning("Нет входных файлов")
         return None
@@ -1742,7 +1915,8 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
     if llm_config is None:
         cfg = load_config()
         from src.services.pd_parser import Config as LLMConfig
-        llm_config = LLMConfig(llm_base_url=cfg.ollama_url, llm_model=cfg.model_ollama)
+        llm_config = LLMConfig(llm_base_url=cfg.ollama_url, llm_model=cfg.works_model,
+                               llm_think=False if cfg.works_model.startswith("qwen3:") else None)
     llm = LLMClient(llm_config)
 
     result_elements = []
@@ -1803,7 +1977,9 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
         processing_units = [{"first": p, "payloads": [p], "group": None}
                             for p in elements_payload]
 
-    for unit in processing_units:
+    for index, unit in enumerate(processing_units):
+        if progress:
+            progress(index, len(processing_units))
         element_payload = unit["first"]
         group = unit["group"]
         element = element_payload.get("element", {}) or {}
@@ -1832,6 +2008,10 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
         group_joint_m = _sum_joint_length(unit["payloads"], params_by_id)
 
         family = _classify_family(element_payload)
+        if group and elements_rows and group["indices"][0] < len(elements_rows):
+            raw = elements_rows[group["indices"][0]]
+            if element.get("global_id") and element["global_id"] == raw.get("GlobalId"):
+                element_payload = dict(element_payload, element=dict(element, row=raw))
         applied = element_payload.get("applied_constants", {}) or {}
 
         # Часть здания группы — по правилам КР: path[0] листовой группы
@@ -1876,7 +2056,7 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
             group_count=group_count,
             group_quantity=group_quantity,
             group_formwork_area=group_formwork_area,
-            group_joint_length_m=group_joint_m,
+            group_joint_length_m=group_joint_m, run_dir=run_dir,
         )
 
         total_selected += len(selected_works)
@@ -1904,11 +2084,14 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
             i for i,p in enumerate(elements_payload) if p is element_payload)]
         result_elements.append(entry)
 
+    if progress and processing_units:
+        progress(len(processing_units), len(processing_units))
     result_elements = _split_final_entries_by_height(
         result_elements, elements_rows, elements_payload, params_by_id)
     from .final_quantity_rules import summer_curing, apply_api_rebar, api_concrete_resources
     summer_curing(result_elements)
     apply_api_rebar(result_elements, run_dir)
+    _price_shared_bars(result_elements, works_by_table.values(), building_height)
     api_concrete_resources(result_elements)
     total_selected = sum(len(entry.get('selected_works') or []) for entry in result_elements)
     _enrich_selected_works_with_costs(result_elements, works_payload.get("period_id"))
@@ -2418,6 +2601,10 @@ def build_final_works_xlsx(result_elements, xlsx_path):
             vol_text, source = _entry_work_volume(entry, work, origins)
 
             row = _blank()
+            if work.get("source_warning"):
+                source = f"{source or ''}. {work['source_warning']}"
+            if work.get("placement_warning"):
+                source = f"{source or ''}. {work['placement_warning']}"
             row["Шифр ТСН"] = work.get("pressmark") or ""
             row["Наименование расценки/ресурса"] = work.get("title") or ""
             row["Ед. изм."] = _resolve_unit_label(work)

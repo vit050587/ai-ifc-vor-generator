@@ -37,6 +37,11 @@ def parse(text, *, bare=False):
         if values and all(1 <= v <= 10000 for v in values):
             return dict(mode='set',low=min(values),high=max(values),values=values)
     explicit = re.search(r'(?:толщин\w*(?:\s+по\s+ifc)?\s*[:=]?\s*|\bt\s*[-=:]?\s*|\bh\s*=\s*)('+_NUMBER+r')\s*('+_UNIT+r')',text)
+    if explicit is None and 'плит' in text:
+        # Slab specifications often omit mm inside "(h=550)".
+        height = re.search(r'\(h\s*=\s*(\d{2,4})\)', text)
+        if height:
+            return exact(int(height[1]))
     if explicit is None and bare:
         candidates = re.findall(r'(?<![\d.,])('+_NUMBER+r')\s*('+_UNIT+r')',text)
         # Never choose one dimension from an axb section or several dimensions.

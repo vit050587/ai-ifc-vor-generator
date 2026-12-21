@@ -64,7 +64,7 @@ from src.services.geometry_filter import geometry_filter
 
 logger = setup_logger("fourth_step")
 _cfg = load_config()
-LLM_MODEL = _cfg.model_ollama
+LLM_MODEL = _cfg.works_model
 OLLAMA_URL = _cfg.ollama_url
 KOEFS_FILE = _cfg.KOEFS_PATH
 PRICE_COST_FILE = _cfg.PRICE_COST_PATH

@@ -234,6 +234,18 @@ def height_decisions(code, title, element_facts, candidates, decisions):
     replacements = {}
     for doc,item in candidates:
         condition = item.get('condition') or ''
+        if doc == 'ТСН-2001.3-26' and re.fullmatch(r'1\.19\.[1-6]', str(item.get('clause'))):
+            band = re.search(r'на высоте свыше (\d+(?:[.,]\d+)?)(?: до (\d+))? м\b', condition, re.I)
+            if band:
+                actual = numeric(element_facts.get('Высота выполнения работ, м'))
+                decision, why = 'неясно', 'Высота выполнения теплоизоляции не указана. Высота здания её не определяет.'
+                if actual is not None and actual >= 0:
+                    inside = float(band[1].replace(',', '.')) < actual and (not band[2] or actual <= float(band[2]))
+                    decision, why = ('да' if inside else 'нет'), f'Высота выполнения теплоизоляции {actual:g} м'
+                replacements[(doc, str(item['clause']))] = dict(doc=doc, clause=item['clause'], condition=condition,
+                    decision=decision, why=why, coef=coef_text(item), coefficients=item.get('coefficients') or {},
+                    source_page=item.get('source_page'), exclusive_group=item.get('exclusive_group'))
+                continue
         if 'от поверхности земли' not in condition.lower() or 'высот' not in condition.lower():
             continue
         match = re.search(r'от\s+(\d+(?:[.,]\d+)?)\s+до\s+(\d+(?:[.,]\d+)?)\s*м', condition)
@@ -260,7 +272,7 @@ def height_decisions(code, title, element_facts, candidates, decisions):
             'coef':coef_text(item),
             'coefficients':item.get('coefficients') or {},'source_page':item.get('source_page'),
             'resource':item.get('applies_to_resource'), 'height_check':True}
-    if replacements and None not in (low,high,ground) and low <= high:
+    if any(d.get('height_check') for d in replacements.values()) and None not in (low,high,ground) and low <= high:
         distance = max(abs(low-ground),abs(high-ground))
         if distance > 15 and all(d['decision'] == 'нет' for d in replacements.values()):
             for d in replacements.values():

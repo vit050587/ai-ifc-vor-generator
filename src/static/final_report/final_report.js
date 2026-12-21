@@ -1,7 +1,7 @@
 (() => {
   let reportLocks=0, previousOverflow;
   const esc=value=>String(value??'').replace(/ВОР (?:заказчика|застройщика)/gi, 'ВОР проекта').replace(/заказчика|застройщика/gi, 'проекта').replace(/заказчик|застройщик/gi, 'проект').replace(/[&<>"']/g, char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-  const reportUrl=new URL('report.html?v=7',document.currentScript.src);
+  const reportUrl=new URL('report.html?v=12',document.currentScript.src);
   window.openFinalReport=async (sid, API_BASE)=>{
     if(!sid)return;
     const button=document.getElementById('finalReportBtn');
@@ -35,13 +35,14 @@
     }catch(error){alert(error.message);}
   };
   function typicalQuantityState(row, tolerances){
+    if(incompleteVolume(row))return 'different';
     const g=row.generatedQuantity,c=row.customerQuantity;
     if((g==null||g===0)&&(c==null||c===0))return 'empty';
     if(row.sectionUnassigned)return 'unassigned';
     if(g==null)return 'customer';
     if(c==null)return 'expert';
     const name=(row.work||row.generatedWork||row.customerWork||'').toLowerCase();
-    const family=/арматур|стержн|каркас/.test(name)?'rebar':/опалуб/.test(name)?'formwork':/бетон/.test(name)?'concrete':/шт/.test(row.unit||'')?'pieces':'other';
+    const family=/шт/i.test(row.unit||'')?'pieces':/арматур|стержн|каркас/.test(name)?'rebar':/опалуб/.test(name)?'formwork':/бетон/.test(name)?'concrete':'other';
     const difference=Math.abs(g-c);
     if(g===c)return 'matched';
     return c!==0&&difference/Math.abs(c)*100<=tolerances[family]+1e-10?'tolerance':'different';
@@ -52,12 +53,22 @@
     return [source,calculation?'Расчёт: '+calculation:'',side==='generated'&&row.inlineResource?volumeNote(row.inlineResource,side):''].filter(Boolean).join('\n');
   }
   function typicalRowState(row, tolerances){
+    if(row.rebarTotalMismatch)return 'different';
     const state=typicalQuantityState(row,tolerances);
-    if(['matched','tolerance'].includes(state)&&(['mismatch','missing_data'].includes(row.parameterComparison?.status)||row.status==='group_composition_difference'||row.sectionResourceDifference))return 'different';
-    return state==='matched'&&row.sectionPartial?'tolerance':state;
+    if(['matched','tolerance'].includes(state)&&(['mismatch','missing_data'].includes(row.parameterComparison?.status)||row.status==='group_composition_difference'||row.sectionResourceDifference||row.pileMarkDifference||row.concreteDifference))return 'different';
+    if(state==='matched'&&row.sectionPartial)return 'tolerance';
+    if(state==='matched'&&row.copiedFromVor)return 'copied';
+    return state;
+  }
+  function incompleteVolume(row){
+    return row.architectureComparison&&['ifc_quantity_incomplete','project_quantity_incomplete'].includes(row.status);
   }
   function typicalDeviationReason(row,tolerances){
-    const state=typicalQuantityState(row,tolerances),reasons=[];
+    if(incompleteVolume(row))return 'Исходный объём неполон. Разность не рассчитана.';
+    const state=typicalQuantityState(row,tolerances),reasons=row.pileMarkDifference?[row.pileMarkDifference]:[];
+    const warning=(row.customerVolumeSource||'').match(/Проверьте (?:поз\.|сумму ресурсов)[^\n]*/);
+    if(warning)return warning[0];
+    if(row.parentRebarCheck&&state==='customer')return '—';
     if((row.generatedVolumeSource||row.customerVolumeSource||'').includes('Работа не является типовой'))return 'Работа не является типовой';
     if(state==='unassigned')return 'Секция не определена; объёмы не сравниваются';
     if(row.sectionPartial)reasons.push('Часть элементов группы не распределена по секциям; объём экспертизы неполный');
@@ -72,7 +83,8 @@
       const marker=['Возможная марка бетона по проектным документам','Марка бетона для этой конструкции не найдена','Марка бетона не установлена'].find(phrase=>source.includes(phrase));
       reasons.push(marker?source.slice(source.indexOf(marker)):'Проверка марки бетона по ПОС, ПД и ПЗ не подтверждена; сформируйте ВОР повторно');
     }
-    if(row.status==='group_composition_difference')reasons.push('Различается состав группы');
+    if(row.status==='group_composition_difference')reasons.push(row.groupDifference||'Различается состав группы');
+    if(row.concreteDifference)reasons.push(row.concreteDifference);
     if(row.sectionResourceDifference)reasons.push('Различается состав или параметры ресурсов');
     const parameters=row.parameterComparison||{};
     if(['mismatch','missing_data'].includes(parameters.status)){
@@ -81,10 +93,11 @@
       details.push(...(parameters.missingGenerated||[]).map(label=>`${label}: у экспертизы — не указано`));
       reasons.push(details.length?'Сметные параметры: '+details.join('; '):'Сметные параметры не совпадают или не заполнены');
     }
+    if((row.status==='group_composition_difference'||row.concreteDifference||['mismatch','missing_data'].includes(parameters.status))&&['matched','tolerance'].includes(state))reasons.unshift(state==='matched'?'Объём совпадает':'Объём в допуске');
     return reasons.join('; ')||'—';
   }
   function typicalReview(row,reviews,tolerances){
-    return reviews[row.reviewId]||(typicalRowState(row,tolerances)==='matched'?{reason:'none',decision:'passed'}:{});
+    return reviews[row.reviewId]||(['matched','copied'].includes(typicalRowState(row,tolerances))?{reason:'none',decision:'passed'}:{});
   }
   function showTypicalReview(data, sid, API_BASE){
     document.getElementById('typicalReviewModal')?.close();
@@ -113,13 +126,14 @@
     let rows=data.comparisonRows||[];const reviews=data.expertReviews||{};
     const reasons=data.reviewReasons||{},decisions=data.reviewDecisions||{};
     const tolerances={...(data.summary?.tolerances||{concrete:3,formwork:3,rebar:3,pieces:0,other:3})};
-    const labels={matched:'Совпало',tolerance:'В допуске',different:'Отклонение',expert:'Только у экспертизы',customer:'Только в ВОР проекта',empty:'Нет данных',unassigned:'Без разбивки'};
-    const classes={matched:'s-m',tolerance:'s-t',different:'s-b',expert:'s-o',customer:'s-o',empty:'s-u',unassigned:'s-u'};
+    const labels={matched:'Совпало',copied:'Совпало, скопировано из ВОР проекта',tolerance:'В допуске',different:'Отклонение',expert:'Только у экспертизы',customer:'Только в ВОР проекта',empty:'Нет данных',unassigned:'Без разбивки'};
+    const classes={matched:'s-m',copied:'s-m',tolerance:'s-t',different:'s-b',expert:'s-o',customer:'s-o',empty:'s-u',unassigned:'s-u'};
+    const filterState=row=>{const state=typicalRowState(row,tolerances);return state==='copied'?'matched':state;};
     const colors={matched:'ok',tolerance:'tol',different:'bad',expert:'only',customer:'only',empty:'unit',unassigned:'unit'};
     const number=v=>v==null?'—':Number(v).toLocaleString('ru-RU',{maximumFractionDigits:5});
     const byId=id=>document.getElementById(id);
     const tbody=byId('tb'),kpis=byId('kpis'),aside=byId('aside'),card=byId('card'),tip=byId('tip');
-    const scrollArea=document.querySelector('.wrap'),slider=document.querySelector('[data-horizontal-scroll]');
+    const scrollArea=document.querySelector('.wrap');
     let selectedStatus='',selected=null,visibleRowIds=[];
     const message=byId('message'),hint=data.summary?.explanation||message.textContent;message.textContent=hint;
     const mode=byId('reportMode'),sectionFilter=byId('sectionFilter');
@@ -149,19 +163,25 @@
       if(['matched','tolerance','empty','unassigned'].includes(selectedStatus))byId('onlyBad').checked=false;
       render();kpis.querySelector(`[data-status="${status}"]`).focus();
     };
-    const syncSlider=()=>{const width=scrollArea.scrollWidth-scrollArea.clientWidth;slider.disabled=width<=0;slider.value=width>0?scrollArea.scrollLeft/width*100:0;};
-    slider.oninput=()=>{scrollArea.scrollLeft=(scrollArea.scrollWidth-scrollArea.clientWidth)*Number(slider.value)/100;};
-    scrollArea.onscroll=()=>{syncSlider();tip.style.display='none';};
+    const showEmpty=byId('showEmpty');
+    byId('emptySectionsLabel').hidden=!data.templateOutline?.length;
+    showEmpty.onchange=()=>{
+      if(!showEmpty.checked&&selectedStatus==='empty')selectedStatus='';
+      render();
+    };
+    scrollArea.onscroll=()=>{tip.style.display='none';};
     const mark=()=>document.querySelectorAll('#tb td .cl').forEach(d=>d.parentElement.classList.toggle('more',d.scrollHeight>d.clientHeight+1));
-    addEventListener('resize',()=>{mark();syncSlider();});
+    addEventListener('resize',()=>{mark();});
     function render(){
-      const counts=Object.fromEntries(Object.keys(labels).map(key=>[key,0]));rows.forEach(row=>counts[typicalRowState(row,tolerances)]++);
-      kpis.innerHTML=`<button type="button" class="kpi total ${selectedStatus===''?'on':''}" data-status="" aria-pressed="${selectedStatus===''}" style="border-left-color:var(--navy)"><b>${rows.length}</b><span>Всего позиций · с данными: ${rows.length-counts.empty}</span></button>`+Object.entries(labels).map(([key,label])=>`<button type="button" class="kpi ${selectedStatus===key?'on':''}" data-status="${key}" aria-pressed="${selectedStatus===key}" style="border-left-color:var(--${colors[key]})"><b>${counts[key]}</b><span>${label}</span></button>`).join('');
+      const base=mode.value==='sections'?data.sectionRows:data.comparisonRows;
+      rows=showEmpty.checked?base.concat(data.emptyWorks||[]):base;
+      const counts=Object.fromEntries(Object.keys(colors).map(key=>[key,0]));rows.forEach(row=>counts[filterState(row)]++);
+      kpis.innerHTML=`<button type="button" class="kpi total ${selectedStatus===''?'on':''}" data-status="" aria-pressed="${selectedStatus===''}" style="border-left-color:var(--navy)"><b>${rows.length}</b><span>Всего позиций · с данными: ${rows.length-counts.empty}</span></button>`+Object.keys(colors).map(key=>`<button type="button" class="kpi ${selectedStatus===key?'on':''}" data-status="${key}" aria-pressed="${selectedStatus===key}" style="border-left-color:var(--${colors[key]})"><b>${counts[key]}</b><span>${labels[key]}</span></button>`).join('');
       const query=byId('q').value.toLocaleLowerCase('ru'),onlyBad=byId('onlyBad').checked;
       let html='',scope=['','','',''];visibleRowIds=[];
       const visible=new Set(rows.filter(row=>{
-        const state=typicalRowState(row,tolerances);
-        return (!sectionFilter.value||mode.value!=='sections'||(sectionFilter.value==='__unassigned__'?row.sectionUnassigned:!row.sectionUnassigned&&row.sections===sectionFilter.value))&&(!selectedStatus||state===selectedStatus)&&!(onlyBad&&['empty','matched','tolerance','unassigned'].includes(state))&&
+        const state=filterState(row);
+        return (row.templateOnly||!sectionFilter.value||mode.value!=='sections'||(sectionFilter.value==='__unassigned__'?row.sectionUnassigned:!row.sectionUnassigned&&row.sections===sectionFilter.value))&&(!selectedStatus||state===selectedStatus)&&!(onlyBad&&['empty','matched','tolerance','unassigned'].includes(state))&&
           (!query||['work','generatedWork','customerWork','elementGroup','displayGroup','section','subsection','part','code'].map(k=>row[k]||'').join(' ').toLocaleLowerCase('ru').includes(query));
       }).map(row=>row.reviewId));
       if(['different','expert','customer'].includes(selectedStatus)||onlyBad){
@@ -171,20 +191,38 @@
           if(inSection&&families.has(row.parentReviewId||row.reviewId))visible.add(row.reviewId);
         });
       }
+      const grouped=new Map();
+      if(showEmpty.checked)for(const path of data.templateOutline||[])grouped.set(JSON.stringify(path),[]);
       rows.forEach((row,index)=>{
         if(!visible.has(row.reviewId))return;
+        const key=JSON.stringify([row.part||'',row.section||'',row.subsection||'']);
+        if(!grouped.has(key))grouped.set(key,[]);
+        grouped.get(key).push(index);
+      });
+      const heading=hierarchy=>{
+        const changed=hierarchy.findIndex((value,level)=>value!==scope[level]);
+        if(changed>=0)hierarchy.forEach((value,level)=>{if(level>=changed&&value&&!(level===1&&value===scope[1]&&hierarchy[0].includes(' / ')))html+=`<tr class="sec level-${level}"><td colspan="14">${esc(value)}</td></tr>`;});
+        scope=hierarchy;
+      };
+      grouped.forEach((indices,key)=>{
+        if(!indices.length&&(query||onlyBad||selectedStatus))return;
+        if(!indices.length)heading([...JSON.parse(key),'']);
+        indices.forEach(index=>{
+        const row=rows[index];
         const state=typicalRowState(row,tolerances),review=typicalReview(row,reviews,tolerances);
         visibleRowIds.push(row.reviewId);
-        const hierarchy=[row.part||'',row.section||'',row.subsection||'',row.displayGroup??row.elementGroup??''];
-        const changed=hierarchy.findIndex((value,level)=>value!==scope[level]);
-        if(changed>=0)hierarchy.forEach((value,level)=>{if(level>=changed&&value)html+=`<tr class="sec level-${level}"><td colspan="14">${esc(value)}</td></tr>`;});
-        scope=hierarchy;
-        const g=row.generatedQuantity,c=row.customerQuantity,delta=g==null||c==null||row.sectionUnassigned?null:g-c,percent=delta==null||c===0?null:delta/Math.abs(c)*100;
+        heading([row.part||'',row.section||'',row.subsection||'',row.displayGroup??row.elementGroup??'']);
+        if(row.templateOnly){
+          html+=`<tr><td></td><td class="c">${esc(row.code)}</td><td>${esc(row.work)}</td>${'<td class="c">—</td>'.repeat(6)}<td class="c"><span class="pill s-u">${labels.empty}</span></td><td colspan="4"></td></tr>`;
+          return;
+        }
+        const g=row.generatedQuantity,c=row.customerQuantity,delta=g==null||c==null||row.sectionUnassigned||incompleteVolume(row)?null:g-c,percent=delta==null||c===0?null:delta/Math.abs(c)*100;
         const quantityState=typicalQuantityState(row,tolerances),volumeClass=['matched','tolerance'].includes(quantityState)?'pos':quantityState==='different'?'neg':'',cl=value=>`<div class="cl">${esc(value||'—')}</div>`;
-        html+=`<tr class="r ${selected===index?'sel':''}" data-i="${index}" tabindex="0" aria-label="${esc(row.work||row.generatedWork||row.customerWork||'Работа')}"><td class="c">${cl(row.sections||'Все секции')}</td><td class="c">${esc(row.displayCode??row.code??'')}</td><td>${cl(row.work||row.generatedWork||row.customerWork)}</td><td class="c">${esc(c==null?'—':row.unit)}</td><td class="c">${esc(g==null?'—':row.unit)}</td><td class="c ${volumeClass}">${number(c)}</td><td class="c ${volumeClass}">${number(g)}</td><td class="c ${volumeClass}">${delta>0?'+':''}${number(delta)}</td><td class="c ${volumeClass}">${percent>0?'+':''}${number(percent)}${percent==null?'':'%'}</td><td class="c"><span class="pill ${classes[state]}">${state==='matched'&&/арматур|стержн|каркас/i.test(row.work||row.generatedWork||'')&&!/выпуск/i.test(row.work||row.generatedWork||'')&&/вор (заказчика|застройщика|проекта)/i.test(row.generatedVolumeSource||row.modelReason||'')?'Совпало, принято из ВОР проекта':labels[state]}</span></td><td class="t">${cl(typicalDeviationReason(row,tolerances))}</td><td class="t">${cl(decisions[review.decision]||'Не рассмотрено')}</td><td class="t">${cl(volumeNote(row,'customer'))}</td><td class="t">${cl(volumeNote(row,'generated'))}</td></tr>`;
+        html+=`<tr class="r ${selected===index?'sel':''}" data-i="${index}" tabindex="0" aria-label="${esc(row.work||row.generatedWork||row.customerWork||'Работа')}"><td class="c">${cl(row.sections||'Все секции')}</td><td class="c">${esc(row.displayCode??row.code??'')}</td><td>${cl(row.work||row.generatedWork||row.customerWork)}</td><td class="c">${esc(c==null?'—':row.unit)}</td><td class="c">${esc(g==null?'—':row.unit)}</td><td class="c ${volumeClass}">${number(c)}</td><td class="c ${volumeClass}">${number(g)}</td><td class="c ${volumeClass}">${delta>0?'+':''}${number(delta)}</td><td class="c ${volumeClass}">${percent>0?'+':''}${number(percent)}${percent==null?'':'%'}</td><td class="c"><span class="pill ${classes[state]}">${labels[state]}</span></td><td class="t">${cl(typicalDeviationReason(row,tolerances))}</td><td class="t">${cl(decisions[review.decision]||'Не рассмотрено')}</td><td class="t">${cl(volumeNote(row,'customer'))}</td><td class="t">${cl(volumeNote(row,'generated'))}</td></tr>`;
+        });
       });
       tbody.innerHTML=html||'<tr><td colspan="14">По выбранным условиям позиции не найдены</td></tr>';
-      mark();syncSlider();
+      mark();
     }
     function openCard(index){
       selected=index;const row=rows[index],review=typicalReview(row,reviews,tolerances),state=typicalRowState(row,tolerances);
@@ -220,7 +258,7 @@
     document.querySelector('[data-export]').onclick=async event=>{
       const button=event.currentTarget;button.disabled=true;
       try{
-        const response=await fetch(`${API_BASE}/session/${sid}/final-report/export`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rowIds:visibleRowIds,tolerances})});
+        const response=await fetch(`${API_BASE}/session/${sid}/final-report/export`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rowIds:visibleRowIds,tolerances,showEmpty:showEmpty.checked})});
         if(!response.ok){const error=await response.json();throw new Error(error.detail||'Не удалось выгрузить Excel');}
         parent.postMessage({type:'download-final-report',blob:await response.blob()},location.origin);message.textContent=hint;
       }catch(error){message.textContent=error.message;}finally{button.disabled=false;}

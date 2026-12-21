@@ -42,7 +42,7 @@ def client():
     from src.core.config import load_config
     from src.services.pd_parser import Config, LLMClient
     cfg = load_config()
-    return LLMClient(Config(llm_base_url=cfg.ollama_url, llm_model=cfg.model_ollama))
+    return LLMClient(Config(llm_base_url=cfg.ollama_url, llm_model=cfg.works_model))
 
 
 class InvalidModelResponse(RuntimeError):
@@ -256,8 +256,10 @@ def apply_quantity(work, payload, quantity, count):
         is_thickness = 'мм' in field.lower() and any(s in field.lower() for s in ('толщ', 'thick'))
         depth = _number(row.get(field)) if is_thickness else None
         area = _number(q.get('area_m2'))
-        q = {'volume_m3': area * depth / 1000} if area is not None and depth else {}
+        q = {'volume_m3': area * depth / 1000} if area and depth else {}
         sources = {'volume_m3': f'Сумма площади ({original.get("area_m2") or "area_m2"}) × {field} / 1000'}
+    elif op.get('kind') == 'door' and re.fullmatch(r'[\d.,]*(?:т|тонн[аы]?)(?:конструкций)?', unit):
+        q = {k:q[k] for k in ('mass_t','mass_kg') if _number(q.get(k))}
     elif basis != 'element':
         key = {'area': 'area_m2', 'length': 'length_m', 'count': 'count'}.get(basis)
         q = {key: q[key]} if key in q and (_number(q[key]) or 0) > 0 else {}
@@ -271,7 +273,9 @@ def apply_quantity(work, payload, quantity, count):
                 sources[key] = (sources.get(key) or key) + f' × {factor:g}; ' + work.get('quantity_factor_source', '')
     value, _ = work_volume(work)
     work['quantityStatus'] = 'calculated' if value != '' else 'missing_data'
-    if value == '':
+    if value != '':
+        work.pop('quantity_note', None)
+    else:
         work['quantity_note'] = 'Расценка выбрана; в IFC нет измерителя для этой операции'
 
 
@@ -279,13 +283,15 @@ def work_volume(work):
     """Use the selected operation's measure, independent of structural rules."""
     from src.services.quantity_measure import work_divisor, work_unit
     unit = work_unit(work).lower().replace('²', '2').replace('³', '3').replace(' ', '')
+    if work.get('source_only') and work.get('quantity_note') and not unit:
+        return '', work['quantity_note']
     if 'м3' in unit or 'm3' in unit:
         key = 'volume_m3'
     elif 'м2' in unit or 'm2' in unit:
         key = 'area_m2'
     elif 'шт' in unit or 'компл' in unit:
         key = 'count'
-    elif re.fullmatch(r'[\d.,]*(?:т|тонн[аы]?)', unit):
+    elif re.fullmatch(r'[\d.,]*(?:т|тонн[аы]?)(?:конструкций)?', unit):
         key = 'mass_t'
     elif 'кг' in unit:
         key = 'mass_kg'
@@ -294,11 +300,21 @@ def work_volume(work):
     else:
         return '', 'Не поддержан измеритель расценки'
     value = _number((work.get('quantity') or {}).get(key))
+    converted_kg = False
+    if key == 'mass_t' and not value:
+        kg = _number((work.get('quantity') or {}).get('mass_kg'))
+        if kg:
+            converted_kg = True
+            value = kg / 1000
+        else:
+            return '', 'Не подтверждена масса конструкций в IFC. Количество изделий нельзя использовать вместо тонн.' + (' ' + work['measurement_warning'] if work.get('measurement_warning') else '')
     if value is None:
         return '', work.get('quantity_note') or 'Нет измерителя IFC: ' + key
     divisor = work_divisor(work)
     text = f'{value / divisor:.6f}'.rstrip('0').rstrip('.')
     source = (work.get('architecture_quantity_sources') or {}).get(key, key)
+    if converted_kg:
+        source = f"{(work.get('architecture_quantity_sources') or {}).get('mass_kg', 'mass_kg')}: {kg:g} кг / 1000"
     return text, f'{source}; {value:g} / {divisor:g} = {text}'
 
 

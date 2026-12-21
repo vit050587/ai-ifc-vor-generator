@@ -11,7 +11,7 @@ from src.core.logger import setup_logger
 logger = setup_logger("second step")
 _cfg = load_config()
 
-LLM_MODEL = _cfg.model_ollama
+LLM_MODEL = _cfg.works_model
 OLLAMA_URL = _cfg.ollama_url
 
 # Файлы перечней работ: КР и АР

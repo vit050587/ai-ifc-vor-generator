@@ -391,8 +391,8 @@ def _load_vor_rows(run_dir: str) -> Tuple[List[dict], str]:
     pdf_path = _find_vor_pdf(run_dir)
     if pdf_path:
         try:
-            from src.services import doc_pdf_parser
-            rows = doc_pdf_parser.extract_vor_rows(pdf_path)
+            from .customer_documents import read_vor
+            rows = read_vor(pdf_path)
             if rows:
                 return rows, "pdf"
         except Exception as exc:

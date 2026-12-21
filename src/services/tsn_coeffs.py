@@ -294,51 +294,74 @@ def guard_work_condition(answer, title='', facts=None, work=None):
     """Require evidence for physical conditions not established by a rate code."""
     channel = answer.get('doc') == 'ТСН-2001.3-11' and str(answer.get('clause')) == '3.2'
     factory_paint = answer.get('doc') == 'ТСН-2001.3-9' and str(answer.get('clause')) == 'Приложение 2, п. 4'
-    if answer.get('decision') != 'да' or not (channel or factory_paint):
-        return answer
+    supports = answer.get('doc') == 'ТСН-2001.3-9' and str(answer.get('clause')) == 'Приложение 2, п. 2'
     facts, work = facts or {}, work or {}
+    if supports:
+        from .coefficient_evidence import support_decision
+        return support_decision(answer, facts)
+    if not factory_paint and not (channel and answer.get('decision') == 'да'):
+        return answer
+    why = str(answer.get('why') or '')
+    properties = [str(facts.get(key) or '') for key in ('Имя', 'Name', 'ObjectType', 'Материал', 'Наименование')]
+    evidence = [e for e in [*(work.get('document_evidence') or []), *(answer.get('matched_evidence') or [])]
+                if isinstance(e, dict) and e.get('match_strength') in ('exact', 'strong', 'exact_type')]
+    if factory_paint:
+        from .coefficient_evidence import FACTORY_PAINT, NO_PAINT, paint_proof
+        from .architecture.document_context import element_marks
+        marks = element_marks(facts, properties[0] or properties[1])
+        mark = next(iter(marks)).upper() if len(marks) == 1 else ''
+        negative = any(NO_PAINT.search(value) for value in properties)
+        for e in sorted(evidence, key=lambda e: e.get('source') == 'ВОР'):
+            proof = paint_proof(e, facts)
+            if proof and not negative:
+                return dict(answer, decision='да', why=f"{e.get('source') or 'Документ'}, стр. {e.get('page') or 'не указана'}: «{proof[1]}»; марка IFC {proof[0]}")
+        if not negative:
+            for value in properties:
+                if FACTORY_PAINT.search(value):
+                    return dict(answer, decision='да', why=f'IFC: «{value}»')
+        reason = 'В IFC и документах нет однозначного подтверждения заводской окраски этого изделия.'
+        if any(re.search(r'\b(?:рал|ral)\s*\d', str(item.get('name')) + ' ' + str(item.get('quote')), re.I) for item in evidence):
+            reason += ' Цвет RAL не указывает место окраски.'
+        return dict(answer, decision='неясно', why=(mark + '. ' if mark else '') + reason)
     operation = work.get('architecture_operation') or {}
-    scope = [title, *(facts.get(key, '') for key in ('Имя', 'Name', 'ObjectType', 'Материал', 'Наименование')),
-             operation.get('component', ''), operation.get('evidence', '')]
-    for evidence in [*(work.get('document_evidence') or []), *(answer.get('matched_evidence') or [])]:
-        if isinstance(evidence, dict) and evidence.get('match_strength') in ('exact', 'strong', 'exact_type'):
-            scope.extend((evidence.get('name', ''), evidence.get('quote', '')))
+    scope = [title, *properties, operation.get('component', ''), operation.get('evidence', '')]
+    for item in evidence:
+        scope.extend((item.get('name', ''), item.get('quote', '')))
     pattern = r'лот(?:ок|к(?:а|и|ов|ом|е|у|ами|ах)?)\b|канал(?:а|ы|ов|ом|е|у|ами|ах)?\b'
     scope_text = ' '.join(map(str, scope))
-    why = str(answer.get('why') or '')
-    if channel and (not re.search(pattern, scope_text, re.I) or not re.search(pattern, why, re.I) or
+    if (not re.search(pattern, scope_text, re.I) or not re.search(pattern, why, re.I) or
             re.search(r'(?:без|нет|не\s+(?:предусмотр\w*|устраива\w*))\s+(?:\w+\s+){0,3}(?:' + pattern + ')', scope_text + ' ' + why, re.I)):
         return dict(answer, decision='неясно', why='Для этой работы не подтверждено устройство лотка или канала; коэффициент не применён')
-    paint = r'(?:окрас\w*|окраш\w*|покрас\w*|лакокрасочн\w*\s+покрыт\w*)'
-    factory = r'(?:заводск\w*|на\s+заводе)'
-    factory_pattern = rf'(?:{paint}[^.;\n]{{0,100}}{factory}|{factory}[^.;\n]{{0,100}}{paint})'
-    if factory_paint and (not re.search(factory_pattern, scope_text, re.I) or
-                          not re.search(factory_pattern, why, re.I) or
-                          re.search(r'(?:без|нет|не(?:\s+предусмотр\w*)?)\s+(?:\w+\s+){0,3}' + paint, scope_text + ' ' + why, re.I)):
-        return dict(answer, decision='неясно', why='Для этой конструкции не подтверждена окраска в заводских условиях; коэффициент не применён')
     return answer
 
 
-def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None, exclude_location=False, skip_collection=False, work_context=None):
+def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None, model_state=None, exclude_location=False, skip_collection=False, work_context=None):
     """-> [{doc, clause, condition, coef, decision: да|нет|неясно, why}]"""
     cands = ([] if skip_collection else candidates(pressmark)) + general_candidates(pressmark, (extra or {}).get('_tsn_addition'), rate_title)
     if exclude_location:
         cands = [(doc, item) for doc, item in cands if not (doc == 'ТСН-2001.12' and str(item.get('clause', '')).startswith('3.4.30.'))]
     from .work_height import height_decisions
     height = height_decisions(pressmark, rate_title, el or {}, cands, [])
+    kind = (extra or {}).get('_project_fact_sources', {}).get('construction_kind', {})
     if (extra or {}).get('_repair_project_mentions') is False and not _REPAIR_TERMS.search(
             json.dumps([rate_title, el or {}], ensure_ascii=False, default=str)):
         for doc, item in cands:
             if doc == 'ТСН-2001.12' and item.get('clause') == '3.4.6':
                 height.append({'doc':doc, 'clause':item['clause'], 'condition':item['condition'],
                                'coef':coef_text(item), 'decision':'нет',
-                               'why':'По доступным данным признаки ремонта и реконструкции не обнаружены'})
+                               'why':(f"{kind['source']}: «{kind['quote']}». Работа не относится к ремонту или реконструкции."
+                                      if kind.get('value') == 'new' else 'По доступным данным признаки ремонта и реконструкции не обнаружены')})
     keys = {(item['doc'],str(item['clause'])) for item in height}
     cands = [(doc,item) for doc,item in cands if (doc,str(item.get('clause'))) not in keys]
     from .architecture.coefficient_selection import _room_height_guard
     pending = []
     for doc, item in cands:
         guarded = _room_height_guard({'decision':'неясно', 'why':'pending'}, item.get('condition') or '', rate_title, el or {})
+        guarded = guard_work_condition(dict(guarded, doc=doc, clause=item['clause']), rate_title, el, work_context)
+        if doc == 'ТСН-2001.3-8' and item['clause'] == '1.22.2' and 'лесов или лестниц' in item['condition']:
+            scope = ' '.join(v for v in (el or {}).values() if isinstance(v, str))
+            if not re.search(r'\bс\s+(?:строительных\s+)?(?:лесов|лестниц)', scope, re.I):
+                guarded = dict(decision='неясно', why='Для этой работы не подтверждено применение лесов или лестниц')
         if guarded['why'] == 'pending':
             pending.append((doc, item))
         else:
@@ -348,7 +371,8 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None, exclude_loc
     if not cands:
         return height
     facts = _el_facts(el, q)
-    key = hashlib.md5(json.dumps([10, pressmark, rate_title, facts, [(d, i["clause"], i["condition"], i.get("coefficients")) for d, i in cands], extra or {}],
+    from .pd_full import COEFFICIENTS_MODEL
+    key = hashlib.md5(json.dumps([11, COEFFICIENTS_MODEL, pressmark, rate_title, facts, [(d, i["clause"], i["condition"], i.get("coefficients")) for d, i in cands], extra or {}],
                                  ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
     cache = _cache()
     if key in cache:
@@ -393,17 +417,30 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None, exclude_loc
         + "\nПункты поправок:\n" + "\n".join(lines)
         + '\n\nОтвет строго JSON: {"1": {"decision": "да|нет|неясно", "why": "..."}, "2": {...}}'
     )
+    import time
     try:
         from src.services.pd_full import ask
-        ans = (ask_fn or ask)(prompt)
+        if model_state and model_state.get('retry_at', 0) > time.monotonic():
+            raise RuntimeError('Пауза после повторных ошибок подключения к модели')
+        ans = ask_fn(prompt) if ask_fn else ask(prompt, model=COEFFICIENTS_MODEL, timeout=180, decision_count=len(cands))
+        if model_state is not None:
+            model_state.clear()
     except Exception as e:
+        if model_state is not None and isinstance(e, OSError):
+            model_state['errors'] = model_state.get('errors', 0) + 1
+            if model_state['errors'] >= 2:
+                model_state['retry_at'] = time.monotonic() + 30
         logger.warning(f"ТСН-поправки: LLM недоступна: {e}")
-        if ask_fn:
-            raise
         ans = {}
     out = []
     for n, (d, it) in enumerate(cands, 1):
-        a = ans.get(str(n)) or {}
+        a = ans.get(str(n)) if isinstance(ans, dict) else None
+        if not (isinstance(a, dict) and a.get('decision') in ('да', 'нет', 'неясно')
+                and isinstance(a.get('why'), str) and a['why'].strip()):
+            out.append(dict(doc=d, clause=it['clause'], condition=it['condition'], coef=coef_text(it),
+                            resource=it.get('applies_to_resource'), decision='неясно', model_error=True,
+                            why='Не получено решение модели с обоснованием. Повторите проверку.'))
+            continue
         dec = str(a.get("decision") or "неясно").strip().lower()
         if dec not in ("да", "нет", "неясно"):
             dec = "неясно"
@@ -414,8 +451,7 @@ def decide(pressmark, rate_title, el, q, extra=None, *, ask_fn=None, exclude_loc
                     "coef": coef_text(it), "decision": dec, "why": why, "resource": it.get("applies_to_resource")})
     raw_decisions = [guard_missing_evidence(item) for item in out]
     out = [guard_work_condition(item, rate_title, el, work_context) for item in raw_decisions]
-    if not all(isinstance(ans.get(str(n)), dict) and ans[str(n)].get("decision") in ("да","нет","неясно")
-               and ans[str(n)].get("why") for n in range(1, len(cands) + 1)):
+    if any(item.get('model_error') for item in out):
         return out + height
     if any(item['doc'] == 'ТСН-2001.12' and item['decision'] == 'да' and
            (not re.search(r'«[^»]{5,}»', item['why']) or not re.search(r'(ПОС|ПЗ|ПД).*?стр', item['why'], re.I))

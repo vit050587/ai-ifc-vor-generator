@@ -118,7 +118,7 @@ def saved_estimate(folder, positions):
         return []
     data = json.loads(path.read_text(encoding='utf-8'))
     by_source = {(row['file'], row.get('row'), row.get('code')):row for row in positions if row.get('row')}
-    sheet = 'Смета по перечню'
+    sheet = data.get('estimate_sheet', 'Смета по перечню')
     rows = sheet_rows(workbook, sheet)
     # The group heading is exported verbatim from the source workbook. Repeated
     # codes are resolved inside that group, never matched globally by code/name.
@@ -314,7 +314,8 @@ def document_groups(folder, items):
                if item.get('sheet') and item.get('row') and item['file'].endswith('.xlsx')}
     defaults = [('perechen', 'Финальный_перечень_работ.xlsx', 'Данные'),
                 ('perechen', 'ОБЩИЙ_Финальный_перечень_работ.xlsx', 'Данные'),
-                ('estimate', 'Смета_по_сформированному_перечню.xlsx', 'Смета по перечню')]
+                ('estimate', 'Смета_по_сформированному_перечню.xlsx', next(
+                    (sheet for kind, _, sheet in sources if kind == 'estimate'), 'Смета по перечню'))]
     combined = folder/'Типовая_ВОР_сверка.xlsx'
     defaults.append(('vor', combined.name if combined.is_file() else 'Сформированный_ВОР_типовой.xlsx',
                      'Сформированная ВОР' if combined.is_file() else 'ВОР КР_ЖС'))

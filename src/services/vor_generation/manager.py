@@ -118,7 +118,9 @@ class VorGenerationManager:
                 if job["status"] in self.ACTIVE:
                     job.update(status="error", message="Обработка прервана перезапуском сервиса. Загрузите файлы заново.",
                                error="Сервис перезапущен")
-                self._update(sid)
+                self._update(sid, _persist=False)
+            if self.jobs:
+                self.sessions._save(*self.jobs)
 
     # -----------------------------------------------------------------
     def _write(self, job_id: str, name: str, payload) -> None:
@@ -127,7 +129,7 @@ class VorGenerationManager:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
 
-    def _update(self, job_id: str, **fields) -> None:
+    def _update(self, job_id: str, *, _persist=True, **fields) -> None:
         with self.lock:
             job = self.jobs[job_id]
             job.update(fields)
@@ -152,7 +154,8 @@ class VorGenerationManager:
                 "has_results": job["status"] == "completed",
                 "vor_generation": job,
             }
-            self.sessions._save()
+            if _persist:
+                self.sessions._save(job_id)
 
     # -----------------------------------------------------------------
     def _stage(self, job_id: str, progress=None, message="", **fields) -> None:
@@ -163,7 +166,8 @@ class VorGenerationManager:
         for kind, file in files.items():
             if not file or not file.filename:
                 continue
-            name = secure_filename(file.filename) or "file"
+            from ..project_xml import stored_name
+            name = stored_name(file.filename, kind) if kind in ('pos','pz','pd') else secure_filename(file.filename) or "file"
             path = self.root / job_id / f"{kind}_{name}"
             file.save(path)
             saved[kind] = {"name": file.filename, "path": str(path)}
@@ -181,8 +185,10 @@ class VorGenerationManager:
             raise ValueError("Загрузите IFC-модель (.ifc)")
         docs = {kind: file for kind in DOC_KINDS if (file := files.get(kind)) and file.filename}
         for kind, file in docs.items():
+            if kind in ('pos', 'pz', 'pd') and Path(file.filename).suffix.lower() == '.xml':
+                continue
             if Path(file.filename).suffix.lower() not in (".pdf", ".xlsx", ".xls"):
-                raise ValueError(f"{DOC_LABELS[kind]}: поддерживаются файлы PDF, XLSX, XLS")
+                raise ValueError(f"{DOC_LABELS[kind]}: поддерживаются файлы PDF, XLSX, XLS" + (", XML" if kind != "vor" else ""))
 
         job_id = str(uuid.uuid4())
         (self.root / job_id).mkdir(parents=True, exist_ok=True)

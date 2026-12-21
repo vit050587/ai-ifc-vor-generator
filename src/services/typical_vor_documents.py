@@ -1,7 +1,48 @@
 """Parse optional project documents using the same services as the main pipeline."""
 import json
+import logging
 import re
+from contextlib import closing
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path
+
+
+@lru_cache(maxsize=512)
+def vor_address(folder):
+    """Each upload has its own immutable session directory."""
+    from openpyxl import load_workbook
+    from .project_xml import document_texts
+    from .pd_parser import _trim_address
+
+    path = Path(folder) / 'vor.xlsx'
+    excel = path.is_file()
+
+    def headers():
+        if excel:
+            with closing(load_workbook(path, read_only=True, data_only=True)) as book:
+                for row in book.worksheets[0].iter_rows(max_row=10):
+                    for cell in row:
+                        if isinstance(cell.value, str):
+                            yield cell.value, f'ВОР, {cell.coordinate}'
+        elif path.with_suffix('.pdf').is_file():
+            with closing(document_texts(str(path.with_suffix('.pdf')))) as pages:
+                for number, text in enumerate(islice(pages, 6), 1):
+                    yield text, f'ВОР, стр. {number}'
+
+    addresses = {}
+    try:
+        for text, source in headers():
+            for match in re.finditer(r'(?:по адресу|адрес объекта)\s*:\s*((?:г\.?\s*)?Москва\b[^»"]{10,220})',
+                                     ' '.join(text.split()), re.I):
+                value = match[1].strip() if excel else _trim_address(match[1])
+                addresses.setdefault(value, source)
+    except Exception:
+        logging.getLogger(__name__).warning("Не удалось прочитать адрес ВОР %s", folder, exc_info=True)
+        return None
+    if len(addresses) == 1:
+        value, source = next(iter(addresses.items()))
+        return {'value': value, 'source': source}
 
 
 def parse(documents, output, progress=None):
@@ -11,7 +52,7 @@ def parse(documents, output, progress=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     cfg = load_config()
-    config = pd_parser.Config(llm_base_url=cfg.ollama_url, llm_model=cfg.model_ollama)
+    config = pd_parser.Config(llm_base_url=cfg.ollama_url, llm_model=cfg.documents_model)
 
     def report(message):
         if progress:
@@ -93,15 +134,21 @@ def height_candidates(folder):
     return list((labelled or heights).values())
 
 
-def detect(vor, documents, folder):
+def detect(vor, documents, folder, *, analyze_conditions=False):
     """Only prefill values explicitly and unambiguously present in the documents."""
     from .typical_vor_estimate import estimate_period_index
     from .pd_full import pages
     folder = Path(folder)
     candidates = height_candidates(folder)
     heights = {item['value']: item['sources'] for item in candidates}
+    from .tsn_period import document_period
     indexes = {}
+    additions = set()
     table_heights = set()
+    from .estimate_conditions import analyze, passages, FUND_SOURCE, NO_CITY_BUDGET, project_requirements
+    requirements = []
+    fund = exclusion = None
+    fragments = []
     project_evidence = {}
     addresses = {}
     if Path(vor).suffix.lower() == '.xlsx':
@@ -129,13 +176,29 @@ def detect(vor, documents, folder):
             text = re.sub(r'\s+', ' ', text)
             if label in ('pos', 'pz', 'pd'):
                 source = f"{ {'pos':'ПОС', 'pz':'ПЗ', 'pd':'ПД'}[label] }, стр. {page}"
+                fragments.extend(passages(text, source))
+                if re.search(r'3\.4\.30\b|адресн\w+ инвестиционн', text, re.I):
+                    requirements.append((source, text))
+                if match := NO_CITY_BUDGET.search(text):
+                    exclusion = dict(value='', source=source, quote=match.group(), inferred=True,
+                                     reason='В документах указано исключение бюджетных средств. Проверьте финансирование.')
+                if match := FUND_SOURCE.search(text):
+                    if not re.search(r'\b(?:не|без)\s+[^.;]{0,35}$', text[max(0, match.start()-40):match.start()], re.I):
+                        fund = dict(value='yes', source=source, quote=match.group(), inferred=False,
+                                    rule='renovation_fund', reason='По правилу расчёта финансирование через Московский фонд реновации учитывается как привлечение средств бюджета Москвы.')
                 if page <= 6:
                     for address in re.finditer(r'по\s+адресу\s*:\s*(г\.?\s*Москва[^»]{10,220})', text, re.I):
                         original = address[1].strip()
                         addresses.setdefault(re.sub(r'\s*-\s*', '-', original), (original, source))
+                for kind in re.finditer(r'\bвид\s+(?:работ|строительства)\s*:\s*((?:новое\s+)?строительство|реконструкция|(?:капитальный\s+)?ремонт)\b(?!\s*(?:[,/]|и\b)\s*(?:реконструкц|ремонт|капитальн))', text, re.I):
+                    value = 'new' if 'строительство' in kind[1].lower() else 'repair'
+                    previous = project_evidence.get('construction_kind')
+                    if previous and previous['value'] != value:
+                        value = 'conflict'
+                    project_evidence['construction_kind'] = {'value': value, 'source': source, 'quote': kind.group()}
                 patterns = {
-                    'work_conditions': r'(?:работ\w*\s+(?:производят\w*|выполняют\w*|ведут\w*)\s+в\s+(?:условиях\s+)?стесн[её]н\w*\s+услови\w*|в\s+стесн[её]нных\s+местах)',
-                    'budget_funding': r'(?:финансирован\w*\s+(?:осуществляет\w*\s+)?за\s+сч[её]т\s+средств\s+бюджета\s+города\s+Москвы|источник\s+финансирования[^.]{0,180}средства\s+юридических\s+лиц)',
+                    'work_conditions': r'(?:в связи со?\s+стесн[её]нностью\s+(?:строительной\s+)?площадки|работ\w*\s+(?:производят\w*|выполняют\w*|ведут\w*)\s+в\s+(?:условиях\s+)?стесн[её]н\w*\s+услови\w*|в\s+стесн[её]нных\s+местах)',
+                    'budget_funding': r'(?:финансирован\w*\s+(?:осуществляет\w*\s+)?за\s+сч[её]т\s+средств\s+бюджета\s+города\s+Москвы|источник\s+финансирования(?:\s+строительства)?(?:\s+объекта)?\s*[:—–-]?\s*средства\s+бюджета\s+города\s+Москвы|источник\s+финансирования[^.]{0,180}средства\s+юридических\s+лиц)',
                     'conditions_notice': r'(?:настоящим\s+)?уведомляем\s+об\s+отсутствии\s+(?:усложн[её]нных|стесн[её]нных)\s+условий',
                 }
                 for key, pattern in patterns.items():
@@ -145,22 +208,35 @@ def detect(vor, documents, folder):
                     quote = text[max(0, match.start()-100):min(len(text), match.end()+160)].strip()
                     value, inferred = 'yes', False
                     if key == 'work_conditions' and re.search(r'в\s+стесн[её]нных\s+местах', match.group(), re.I):
-                        inferred = True
-                    elif key == 'budget_funding' and not re.search(r'за\s+сч[её]т\s+средств\s+бюджета\s+города\s+Москвы', match.group(), re.I):
-                        inferred = True
-                        value = 'yes' if re.search(r'московск\w*\s+фонд\w*\s+реновац', quote, re.I) else 'no'
+                        value, inferred = '', True
+                    elif key == 'budget_funding' and 'юридических' in match.group().lower():
+                        value, inferred = '', True
                     if re.search(r'\b(?:не|без)\s+[^.]{0,40}' + pattern, text[max(0, match.start()-50):match.end()], re.I):
                         continue
                     previous = project_evidence.get(key)
                     if not previous or (previous.get('inferred') and not inferred):
                         project_evidence[key] = {'value': value, 'source': source, 'quote': quote, 'inferred': inferred}
-            for match in re.finditer(r'(?:строительств\w*\s*(?:№|номер)\s*(\d+)|(\d+)\s+индекс\b|индекс\w*\s*(?:№|номер)\s*(\d+))', text, re.I):
-                value = int(next(v for v in match.groups() if v))
+            periods, extra = document_period(text)
+            additions.update(extra)
+            for value in periods:
                 source_label = {'pos': 'ПОС', 'pz': 'ПЗ', 'pd': 'ПД', 'vor': 'ВОР'}.get(label, label)
                 indexes.setdefault(value, []).append(f'{source_label}, стр. {page}')
+    rules = project_requirements(requirements)
+    if fund:
+        rules['budget_funding'] = fund
+    project_evidence.update(rules)
+    for key, item in analyze(folder, fragments, allow_request=analyze_conditions).items():
+        previous = project_evidence.get(key)
+        if not previous or previous.get('inferred'):
+            project_evidence[key] = item
+        elif not (item.get('inferred') and item.get('quote')) and previous['value'] != item['value']:
+            project_evidence[key] = dict(value='', source='', quote='', inferred=True,
+                                         reason=f"Противоречие в документах: {previous['source']} и {item['source']}.")
+    if exclusion and 'budget_funding' in rules:
+        project_evidence['budget_funding'] = exclusion
     for key in ('work_conditions', 'budget_funding', 'conditions_notice'):
         if key not in project_evidence:
-            project_evidence[key] = {'value': 'no', 'source': '', 'quote': '', 'inferred': True,
+            project_evidence[key] = {'value': 'no' if key == 'conditions_notice' else '', 'source': '', 'quote': '', 'inferred': True,
                                      'reason': 'Подтверждение в загруженных документах не найдено; проверьте ответ.'}
     def result(values):
         if len(values) != 1:
@@ -181,4 +257,6 @@ def detect(vor, documents, folder):
     if len(addresses) == 1:
         address, source = next(iter(addresses.values()))
         project_evidence['address'] = {'value': address, 'source': source}
-    return {'project_evidence':project_evidence, 'evidence_version': 2, 'building_height_m':height, 'height_source':height_source, 'height_from_table':height is not None and height in table_heights, 'height_candidates':candidates, 'period_index':index, 'period_source':index_source}
+    return {'project_evidence':project_evidence, 'evidence_version': 5, 'building_height_m':height, 'height_source':height_source, 'height_from_table':height is not None and height in table_heights, 'height_candidates':candidates, 'period_index':index, 'period_source':index_source,
+            'period_conflict':len(indexes) > 1, 'addition':next(iter(additions)) if len(additions) == 1 else None,
+            'addition_conflict':len(additions) > 1}

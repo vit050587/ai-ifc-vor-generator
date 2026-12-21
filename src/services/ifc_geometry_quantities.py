@@ -13,7 +13,7 @@ BBOX_FIELDS = ('QTO_bbox::Длина_мм', 'QTO_bbox::Ширина_мм', 'QTO_
                'QTO_bbox::Площадь_поверхности_м2', 'QTO_bbox::Габаритный_объём_м3')
 
 
-def mesh_quantities(vertices, faces, ifc_class):
+def mesh_quantities(vertices, faces, ifc_class, item_ids=()):
     """Engine vertices are local metres, independently of project length units."""
     vertices = np.asarray(vertices, dtype=float).reshape(-1, 3)
     faces = np.asarray(faces, dtype=int).reshape(-1, 3)
@@ -31,6 +31,10 @@ def mesh_quantities(vertices, faces, ifc_class):
     # Weld face-boundary duplicates before checking whether the mesh is closed.
     _, remap = np.unique(np.round(vertices, 9), axis=0, return_inverse=True)
     welded = remap[faces]
+    # Adjacent IFC solids can share edges. Check closure within each solid.
+    if len(item_ids) == len(faces) and ifc_class == 'IfcSlab':
+        _, items = np.unique(item_ids, return_inverse=True)
+        welded = welded + items[:, None] * len(vertices)
     valid = (welded[:, 0] != welded[:, 1]) & (welded[:, 1] != welded[:, 2]) & (welded[:, 2] != welded[:, 0])
     faces, welded = faces[valid], welded[valid]
     triangles = vertices[faces]
@@ -77,7 +81,7 @@ def _cache_key(element):
             tuple(rel.id() for rel in getattr(element, 'HasOpenings', ())))
 
 
-def reuse_mesh(element, vertices, faces):
+def reuse_mesh(element, vertices, faces, item_ids=()):
     """Reuse local SI geometry already built for formwork instead of tessellating again.
 
     Complete slab QTO needs no extra geometry measures. Other elements can also
@@ -95,7 +99,7 @@ def reuse_mesh(element, vertices, faces):
     # Стенам и колоннам габариты нужны всегда: проверка сечения берёт их из меша.
     if not _is_section(element) and all(_available({}, element, metric) for metric in required):
         return
-    cache[key] = mesh_quantities(vertices, faces, element.is_a())
+    cache[key] = mesh_quantities(vertices, faces, element.is_a(), item_ids)
 
 
 def compute(element):
@@ -111,7 +115,8 @@ def compute(element):
         settings.set(settings.USE_WORLD_COORDS, False)
         settings.set(settings.CONVERT_BACK_UNITS, False)
         shape = ifcopenshell.geom.create_shape(settings, element)
-        result = mesh_quantities(shape.geometry.verts, shape.geometry.faces, element.is_a())
+        result = mesh_quantities(shape.geometry.verts, shape.geometry.faces, element.is_a(),
+                                 getattr(shape.geometry, 'item_ids', ()) if _is_slab(element) else ())
     except (RuntimeError, ValueError, TypeError, AttributeError, IndexError) as exc:
         log.debug('Не удалось вычислить геометрию %s: %s', getattr(element, 'GlobalId', '?'), exc)
         result = {}

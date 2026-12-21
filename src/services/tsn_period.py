@@ -1,16 +1,66 @@
 """Detect explicit construction-period indexes in uploaded project documents."""
+import json
 import re
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+_period_slots = threading.BoundedSemaphore(3)
 
 
 def indexes(text):
-    matches = re.findall(r'строительств\w*\s*(?:№|номер)\s*(\d+)|(\d+)\s+индекс\b|индекс(?:\s+ТСН)?\s*(?:№|номер)\s*(\d+)', text or '', re.I)
+    matches = re.findall(r'строительств\w*\s*(?:№|номер)\s*(\d+)|(\d+)\s+индекс\b|\bиндекс\s*(?:ТСН\s*(?:№|номер|:)?|№|номер)\s*(\d+)', text or '', re.I)
     return {int(a or b or c) for a, b, c in matches if 0 < int(a or b or c) <= 999999}
 
 
-def pdf_indexes(stream):
+def document_period(text):
+    """Keep the construction pair separate from the equipment index."""
+    pairs = re.findall(r'(?<!\d)([1-9]\d{0,5})\s*индекс\s*[/,;–-]\s*доп(?:олнени[ея]|\.)\s*№?\s*([1-9]\d{0,2})\b', text, re.I)
+    if pairs:
+        return {int(i) for i, _ in pairs}, {int(a) for _, a in pairs}
+    additions = re.findall(r'\bТСН(?:-2001)?(?:\.\d+)?\s*[,(/–-]?\s*(?:с учетом\s+)?доп(?:олнени[еяй]|\.)\s*№?\s*(?:1\s*[-–]\s*)?([1-9]\d{0,2})\b', text, re.I)
+    return indexes(text), set(map(int, additions))
+
+
+def catalog_addition(index):
+    from .works_fetcher import fetch_period_by_index
+    from .estimate_formulas import period_addition
+    try:
+        return period_addition(fetch_period_by_index(index))
+    except (ValueError, RuntimeError, OSError):
+        return None
+
+
+def pdf_indexes(stream, additions=None):
+    # Werkzeug spools multipart uploads to seekable files. Reuse that descriptor
+    # rather than copying the PDF into RAM or sharing the HTTP process's GIL.
+    if isinstance(stream, tempfile.SpooledTemporaryFile):
+        with _period_slots:
+            result = subprocess.run(
+                [sys.executable, '-m', 'src.services.tsn_period'],
+                cwd=Path(__file__).resolve().parents[2], stdin=stream,
+                stdout=subprocess.PIPE, check=True, timeout=3600,
+            )
+        found, extra = json.loads(result.stdout)
+    else:
+        found, extra = _read_indexes(stream)
+    if additions is not None:
+        additions.update(extra)
+    return set(found)
+
+
+def _read_indexes(stream):
     import pdfplumber
-    with pdfplumber.open(stream) as book:
-        return set().union(*(indexes(page.extract_text() or '') for page in book.pages[:30]))
+    found, extra = set(), set()
+    with pdfplumber.open(stream, pages=range(1, 31)) as book:
+        for page in book.pages:
+            periods, additions = document_period(page.extract_text() or '')
+            found.update(periods)
+            extra.update(additions)
+            page.close()
+    return sorted(found), sorted(extra)
 
 
 def estimate_parameters(stream, filename):
@@ -32,14 +82,14 @@ def estimate_parameters(stream, filename):
             book.close()
     else:
         raise ValueError('Смета должна быть в формате PDF или XLSX')
-    found = indexes(text)
-    additions = {int(first or second) for first, second in re.findall(
-        r'дополнени(?:е|я|ю|й)\s*(?:№|номер)?\s*(?:1\s*[-–]\s*)?(\d+)|доп\.\s*(?:№)?\s*(\d+)', text, re.I)}
-    paired = {(int(index), int(addition)) for index, addition in re.findall(
-        r'(?<!\d)(\d+)\s*индекс\s*/\s*дополнени(?:е|я)\s*(\d+)', text, re.I)}
-    if paired:
-        found = {index for index, _ in paired}
-        additions = {addition for _, addition in paired}
+    found, additions = document_period(text)
+    if not additions:
+        additions = {int(first or second) for first, second in re.findall(
+            r'дополнени(?:е|я|ю|й)\s*(?:№|номер)?\s*(?:1\s*[-–]\s*)?([1-9]\d{0,2})\b|доп\.\s*№?\s*([1-9]\d{0,2})\b', text, re.I)}
     return {'index': next(iter(found)) if len(found) == 1 else None,
             'addition': next(iter(additions)) if len(additions) == 1 else None,
             'conflict': len(found) > 1, 'addition_conflict': len(additions) > 1}
+
+
+if __name__ == '__main__':
+    print(json.dumps(_read_indexes(sys.stdin.buffer)))

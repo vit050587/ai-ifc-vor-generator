@@ -1490,12 +1490,14 @@ def group_elements_ar(rows: List[Dict[str, Any]], headers: List[str]) -> List[Di
 
 # ========== Excel Export ==========
 def create_excel_report(groups: List[Dict], headers: List[str], rows: List[Dict], output_path: str) -> str:
-    content = build_excel_bytes(groups, headers, rows)
+    from joblib import hash as joblib_hash
+    # Keep full IFC rows out of joblib's metadata.json, but include them in the cache key.
+    content = build_excel_bytes(groups, headers, rows, source_hash=joblib_hash((groups, headers, rows)))
     Path(output_path).write_bytes(content)
     return output_path
 
-@memory.cache
-def build_excel_bytes(groups, headers, rows) -> bytes:
+@memory.cache(ignore=['groups', 'headers', 'rows'])
+def build_excel_bytes(groups, headers, rows, *, source_hash) -> bytes:
     wb = openpyxl.Workbook()
     
     ws = wb.active

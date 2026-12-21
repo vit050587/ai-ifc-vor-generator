@@ -1727,7 +1727,7 @@ def _split_final_entries_by_height(entries, rows, payloads, params_by_id):
 
 
 def select_final_works(tables_json_path, works_json_path, run_dir,
-                        llm_config=None):
+                        llm_config=None, progress=None):
     if not os.path.isfile(tables_json_path) or not os.path.isfile(works_json_path):
         logger.warning("Нет входных файлов")
         return None
@@ -1741,11 +1741,15 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
                        for t in works_payload.get("tables", []) or []}
 
     from src.services.pd_parser import LLMClient
+    coefficient_config = llm_config
     if llm_config is None:
         cfg = load_config()
         from src.services.pd_parser import Config as LLMConfig
-        llm_config = LLMConfig(llm_base_url=cfg.ollama_url, llm_model=cfg.model_ollama)
+        llm_config = LLMConfig(llm_base_url=cfg.ollama_url, llm_model=cfg.works_model)
+        coefficient_config = LLMConfig(llm_base_url=cfg.ollama_url,
+                                       llm_model=cfg.coefficients_model)
     llm = LLMClient(llm_config)
+    llm.component_answers = {}
 
     result_elements = []
     total_selected = 0
@@ -1807,7 +1811,9 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
         processing_units = [{"first": p, "payloads": [p], "group": None}
                             for p in elements_payload]
 
-    for unit in processing_units:
+    for index, unit in enumerate(processing_units):
+        if progress:
+            progress(index, len(processing_units))
         element_payload = unit["first"]
         group = unit["group"]
         element = element_payload.get("element", {}) or {}
@@ -1931,8 +1937,15 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
     result_elements = _split_final_entries_by_height(
         result_elements, elements_rows, elements_payload, params_by_id)
     if tables_payload.get('processing_type') == 'ARCH':
+        from .rate_constraints import resolve_fire_doors, validate_operations
+        resolve_fire_doors(result_elements, elements_payload, works_payload.get('tables', []))
+        validate_operations(run_dir, result_elements, elements_payload)
+        from .area_recovery import fill_areas
+        fill_areas(run_dir, result_elements, elements_payload)
         from .coefficient_selection import enrich
-        enrich(result_elements, llm)
+        if progress and processing_units:
+            progress(len(processing_units), len(processing_units))
+        enrich(result_elements, llm if coefficient_config == llm_config else LLMClient(coefficient_config))
     total_selected = sum(len(entry.get('selected_works') or []) for entry in result_elements)
     _enrich_selected_works_with_costs(result_elements, works_payload.get("period_id"))
 

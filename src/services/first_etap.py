@@ -15,7 +15,7 @@ logger = setup_logger("first_step")
 _cfg = load_config()
 
 OLLAMA_URL = _cfg.ollama_url
-OLLAMA_MODEL = _cfg.model_ollama
+OLLAMA_MODEL = _cfg.works_model
 
 
 ELEMENTS_FILE = 'ДЛЯ_СМЕТЧИКА_исправленный_КР.xlsx'

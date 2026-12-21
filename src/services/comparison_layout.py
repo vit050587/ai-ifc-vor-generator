@@ -344,13 +344,18 @@ def typical_views(typical):
                 cell = target.cell(number, column)
                 copy_cell_style(record['cells'][3], cell)
                 cell.value = row.get(field) if row else None
+                if field == 'difference' and cell.value is not None:
+                    cell.value = -cell.value
                 if number == 2:
                     cell.value = 'Объём заказчика' if column == 7 else 'Расхождение'
                     alignment = copy(cell.alignment)
                     alignment.wrap_text = True
                     cell.alignment = alignment
             if row:
-                target.cell(number, 8).number_format = difference_format(row.get('differencePercent'))
+                project = row.get('customerQuantity')
+                delta = target.cell(number, 8).value
+                percent = delta / abs(project) * 100 if project and isinstance(delta, (int, float)) else None
+                target.cell(number, 8).number_format = difference_format(percent)
                 calculation = target.cell(number, 5)
                 calculation.value = compact_calculation(calculation.value, row.get('generatedQuantity'), row.get('unit', ''))
                 alignment = copy(calculation.alignment); alignment.wrap_text = True

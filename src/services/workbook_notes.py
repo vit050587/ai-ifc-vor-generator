@@ -86,42 +86,48 @@ def move_notes(book):
         cell.font = Font(bold=True, color='FFFFFF')
         cell.fill = PatternFill('solid', fgColor='244A73')
     from itertools import groupby
+    # openpyxl scans every populated cell for max_row/max_column.
+    widths = {sheet: sheet.max_column for sheet in book.worksheets}
+    last_row = 1
     for (sheet, _), group in groupby(notes, key=lambda item: (item[0], item[1].row)):
         group = list(group)
-        first = details.max_row + 1
+        first = last_row + 1
         destinations = {}
         anchors = [cell for _, cell, _ in group if cell.value is not None and cell.value != '' and cell.data_type != 'f']
         if any(cell.value is None or cell.value == '' or cell.data_type == 'f' for _, cell, _ in group):
             row_number = group[0][1].row
-            row_cells = [cell for cell in sheet[row_number] if cell.value is not None and cell.value != '' and cell.data_type != 'f']
+            row_cells = [cell for cell in next(sheet.iter_rows(min_row=row_number, max_row=row_number, max_col=widths[sheet])) if cell.value is not None and cell.value != '' and cell.data_type != 'f']
             if row_cells:
                 anchor = next((cell for cell in row_cells if cell.column == 3), row_cells[0])
                 if anchor not in anchors:
                     anchors.append(anchor)
         for _, cell, note in group:
             text = note.text or ''
-            destinations[cell.coordinate] = details.max_row + 1
+            destinations[cell.coordinate] = last_row + 1
             element, parameter = _context(sheet, cell, text)
             original_link = copy(cell.hyperlink)
             for number, (chunk, lines) in enumerate(_chunks(text), 1):
+                last_row += 1
                 details.append([sheet.title, cell.coordinate, element, parameter, number, chunk, 'Открыть' if original_link and number == 1 else ''])
-                details.row_dimensions[details.max_row].height = max(30, 17 * lines)
-                for item in details[details.max_row]:
+                details.row_dimensions[last_row].height = max(30, 17 * lines)
+                for column in range(1, len(HEADERS) + 1):
+                    item = details.cell(last_row, column)
                     item.alignment = Alignment(vertical='top', wrap_text=True)
                     if isinstance(item.value, str):
                         item.data_type = 's'
-                back = details.cell(details.max_row, 2)
+                back = details.cell(last_row, 2)
                 back.hyperlink = Hyperlink(ref=back.coordinate, location=_location(sheet.title, cell.coordinate), tooltip='Вернуться к ячейке')
                 if original_link and number == 1:
-                    original_link.ref = details.cell(details.max_row, 7).coordinate
-                    details.cell(details.max_row, 7).hyperlink = original_link
+                    original_link.ref = details.cell(last_row, 7).coordinate
+                    details.cell(last_row, 7).hyperlink = original_link
             cell.comment = None
         for cell in anchors:
             if cell.hyperlink and all(cell is not noted for _, noted, _ in group):
                 original_link = copy(cell.hyperlink)
+                last_row += 1
                 details.append([None, None, None, None, None, None, f'Исходная ссылка: {sheet.title}!{cell.coordinate}'])
-                original_link.ref = details.cell(details.max_row, 7).coordinate
-                details.cell(details.max_row, 7).hyperlink = original_link
+                original_link.ref = details.cell(last_row, 7).coordinate
+                details.cell(last_row, 7).hyperlink = original_link
             destination = destinations.get(cell.coordinate, first)
             cell.hyperlink = Hyperlink(ref=cell.coordinate, location=_location(name, f'A{destination}'), tooltip='Открыть пояснение')
             font = copy(cell.font)

@@ -19,7 +19,6 @@ class Settings(BaseSettings):
     OLLAMA_CONTEXT_LENGTH: int = 16384
     OLLAMA_PROMPTS_PATH: Path = Path("prompts")
 
-    OLLAMA_MODEL: str = "qwen3:14b"
     OLLAMA_NUM_CTX: int = 4096
     OLLAMA_KEEP_ALIVE: str = "30m"
     OLLAMA_CONNECT_TIMEOUT: float = 10.0

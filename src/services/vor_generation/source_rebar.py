@@ -42,17 +42,29 @@ def shared_heading(row):
     if kind == 'stair' and row.component:
         title = {'flight':'Лестничные марши', 'landing':'Лестничные площадки',
                  'combined':'Лестничные марши и площадки'}.get(row.component,title)
+    if row.external_scope and row.external_scope == row.source_context:
+        return 'Армирование — ' + row.external_scope
     geometry = ' толщиной '+label(spec)+' мм' if spec else ''
     if row.cross_section:
         geometry = ' сечением '+row.cross_section+' мм'
     context = row.source_context or row.section
+    if kind == 'wall' and 'вертикальные несущие конструкции' in context.lower() and 'этаж' in context.lower():
+        context = 'Вертикальные несущие конструкции'
     if row.normalized_scope:
         # Some source readers repeat the construction and append the individual
         # steel resource after a colon. A diameter is a child, not a new object.
         components = [re.sub(r':\s*арматур[аы]\b.*$', '', p, flags=re.I).strip()
                       for p in context.split(' / ')]
         context = ' / '.join(dict.fromkeys(filter(None, components)))
+    if kind == 'unscoped':
+        title = 'Конструкции без установленной группы'
     return title+geometry+' — общий объём армирования по ВОР заказчика: '+context
+
+
+def shared_key(row):
+    # Identical headings can belong to different building parts.
+    kind, part, _ = source_scope(row)
+    return f'{kind}|{part}|{shared_heading(row)}'
 
 
 def is_shared_group(value):
@@ -97,7 +109,7 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             limits[(kind, part)].add(spec['high'])
     for row in rebar.rows:
         kind, part, spec = source_scope(row)
-        if shared_heading(row) in shared_scopes:
+        if shared_key(row) in shared_scopes:
             pending.append(row)
             continue
         bucket = mapping.rebar_bucket(row.group or row.name)
@@ -121,6 +133,8 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             target = next((slot for slot in candidates if mapping.rebar_bucket(slot[1].name) == bucket), candidates[0])
             assigned[(target[0], bucket)].append(row)
             continue
+        if kind == 'foundation_slab' and 'приям' not in row.section.lower():
+            candidates = [s for s in candidates if 'приям' not in s[6].lower()]
         if row.cross_section:
             from .customer_vor import _section_label
             candidates = [slot for slot in candidates if _section_label(slot[6]) == row.cross_section]
@@ -152,6 +166,13 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             continue
         target = next((slot for slot in candidates if mapping.rebar_bucket(slot[1].name) == bucket), candidates[0])
         assigned[(target[0], bucket)].append(row)
+    # A rollup may span several floors. If one detail cannot be allocated,
+    # keep the complete rollup together on both sides.
+    unresolved = {shared_key(row) for row in pending}
+    if unresolved and preserve_unmatched:
+        for slot, members in list(assigned.items()):
+            pending.extend(r for r in members if shared_key(r) in unresolved)
+            assigned[slot] = [r for r in members if shared_key(r) not in unresolved]
     # Shared source quantities are explicit groups, identical on both sides.
     # They never fill an arbitrary model group or disappear when geometry differs.
     appended_at = len(output)
@@ -165,6 +186,8 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             start = len(output)
             candidates = [s for s in slots if not s[1].parking and s[2] == kind
                           and (not part or s[1].part == part)]
+            if len({(s[1].part, s[1].subsection) for s in candidates}) != 1:
+                candidates = []
             source = candidates[-1][1] if candidates else next((r for r in template_rows
                 if r.kind == 'work' and mapping.classify_work(r.name) == 'rebar' and not r.parking), None)
             if source is None:
@@ -178,7 +201,7 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             if not candidates:
                 part_header = {'above':'Надземная часть здания (выше отм. 0,000)',
                                'underground':'Подземная часть здания (до отм. 0,000)'}.get(part,'Часть здания: не указана в исходном ВОР')
-                output.append(OutputRow(source.index, label=part_header, name_override='', extra={c:None for c in range(3,9)}))
+                output.append(OutputRow(source.index, label='Часть здания: ' + (members[0].external_scope or part_header.split(': ')[-1]), name_override='', extra={c:None for c in range(3,9)}))
             body = len(output)
             output.append(OutputRow(source.index, label=heading, name_override='', extra={c:None for c in range(3,9)}))
             for number, bucket in enumerate(('bars', 'frames', 'releases'), 1):
@@ -222,9 +245,23 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
                 number = str(max((int(r.number) for r in template_rows if r.subsection == source.subsection
                                   and r.kind == 'work' and r.number.isdigit()), default=0)+offset)
             non_typical = bucket == 'releases' and not any(r.kind == 'work' and r.subsection == source.subsection and mapping.rebar_bucket(r.name) == 'releases' for r in template_rows)
+            allowed = not generated or (bucket == 'bars' and not any(
+                r.discrepancy or re.search(r'металлическ\w*\s+лестниц|ограждени\w*\s+лестниц', r.external_scope, re.I)
+                for r in members))
+            if generated and allowed and not mapping.is_bar_installation(work_name):
+                work_name = 'Устройство арматурных стержней'
             note = reference + ('. Работа не является типовой' if non_typical else '')
+            if not allowed:
+                note = 'Нет независимого объёма' + ('. Работа не является типовой' if non_typical else '')
+            resource_note = note
+            warnings = dict.fromkeys(row.discrepancy for row in members if row.discrepancy)
+            if warnings:
+                note += '. ' + ' '.join(warnings)
+                if allowed:
+                    amount = f'{sum(row.volume for row in members):.12g}'.replace('.', ',')
+                    note += f' В объёме работы {amount} т учтена сумма по диаметрам.'
             result.append(OutputRow(source.index, label=number, name_override=work_name,
-                                    volume=None if generated and non_typical else sum(row.volume for row in members),
+                                    volume=None if not allowed else sum(row.volume for row in members),
                                     justification=note, extra={**item.extra, 3: 'т'}))
             sample = next((row for row in resources if row.subsection == source.subsection), source)
             specs = defaultdict(list)
@@ -237,8 +274,8 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             for child, ((diameter, rebar_class, _), rows) in enumerate(specs.items(), 1):
                 name = documents.rebar_label(diameter, rebar_class) if diameter or rebar_class else rows[0].name
                 result.append(OutputRow(sample.index, label=f'{number}.{child}',
-                                        name_override=name, volume=None if generated and non_typical else sum(row.volume for row in rows),
-                                        justification=note, extra={3: 'т'}))
+                                        name_override=name, volume=None if not allowed else sum(row.volume for row in rows),
+                                        justification=resource_note, extra={3: 'т'}))
     offsets[len(output)] = len(result)
     if relocations:
         from .source_blocks import place_block

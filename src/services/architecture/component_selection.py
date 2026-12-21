@@ -1,10 +1,20 @@
 """Select rates per actual construction component, without a global coverage list."""
 import copy
+import hashlib
 import json
 import logging
 import re
 
 logger = logging.getLogger(__name__)
+
+
+def has_galvanized_cover(element):
+    if element.get('ifc_class') != 'IfcCovering' or 'парапет' not in str(element.get('name')).lower():
+        return False
+    material = ' '.join([str(element.get('material')), *(str(v) for k,v in (element.get('row') or {}).items()
+                        if k.split('::')[-1] in ('MGE_Name','MGE_Material','Материал','Material'))]).lower()
+    return bool(re.search(r'оцинкованн\w*\s+стал|стал\w*\s+оцинкованн', material)
+                and not re.search(r'алюмин|не[ -]?оцинкован|без оцинков', material))
 
 
 def select(payload, works_by_table, llm, build_row, quantity=None, group_count=None):
@@ -69,7 +79,14 @@ def select(payload, works_by_table, llm, build_row, quantity=None, group_count=N
         included_parent = next((w for w in selected
                                 if scope.get('role') == 'adhesive' and w.get('pressmark')
                                 and re.search(r'на кле[ею]', w.get('title') or '', re.I)), None)
-        if included_parent:
+        sheet = (len(candidates) == 1 and not selected and scope.get('role') == 'main'
+                 and candidates[0]['pressmark'].startswith('3.12-14-')
+                 and has_galvanized_cover(payload['element']))
+        if sheet:
+            answer = dict(decision='selected', pressmark=candidates[0]['pressmark'], included_in=None,
+                          reason='Парапетная крышка из оцинкованной стали по свойствам IFC. Площадь проверяется по каждому элементу.',
+                          quantity_basis='area', assumptions=[])
+        elif included_parent:
             answer = dict(decision='included', pressmark=None, included_in=included_parent['pressmark'],
                           reason='Клей учтён составом выбранной расценки: ' + included_parent['title'],
                           quantity_basis='unknown', assumptions=[])
@@ -214,8 +231,22 @@ def unresolved_rows(payload, build_row, reason, quantity=None, group_count=None)
 
 def _ask(*args, **kwargs):
     from .ai_selection import _ask as ask
+    cache = getattr(args[0], 'component_answers', None)
+    if isinstance(cache, dict):
+        _, instruction, data = args
+        element = dict(data.get('element') or {})
+        guid = element.pop('global_id', None)
+        # Keep scope, dimensions, prior choices, evidence and response contract in the key.
+        key = hashlib.sha256(json.dumps([instruction, dict(data, element=element),
+                                        kwargs.get('field_schemas')], ensure_ascii=False,
+                                       sort_keys=True, default=str).encode()).digest()
+        if key in cache:
+            return copy.deepcopy(cache[key])
     try:
-        return ask(*args, **kwargs)
+        response = ask(*args, **kwargs)
+        if isinstance(cache, dict) and (not guid or str(guid) not in str(response)):
+            cache[key] = copy.deepcopy(response)
+        return response
     except RuntimeError as exc:
         # A failed selection request, including an unavailable model, leaves
         # an explicit unpriced component rather than aborting the estimate.
