@@ -802,9 +802,9 @@ class SessionManager:
 
         Пайплайн: для каждого файла выгружается сырой дамп IFC тем же шагом,
         что и в режиме ЦС (``IFC_исходные_параметры.json/.xlsx``), дампы
-        объединяются, затем элементы проверяются по требованиям
-        ``data/kr_cim_attributes_rev5.1.json`` и формируются
-        ``Проверка_ЦИМ_модели.json/.xlsx`` с выводами и рекомендациями.
+        объединяются, затем проверяется геометрия сечения стен, колонн и
+        пилонов и формируются ``Проверка_ЦИМ_модели.json/.xlsx`` с выводами
+        и рекомендациями.
         """
         if not files or not original_names or len(files) != len(original_names):
             raise ValueError("Отсутствуют файлы или имена файлов")
@@ -919,29 +919,16 @@ class SessionManager:
                 dump_ifc_elements_raw,
                 RAW_DUMP_JSON_FILENAME,
             )
-            from src.services.check_model.requirements import (
-                group_by_ifc_class,
-                load_requirements,
+            from src.services.check_model.section import (
+                COLUMN_CLASSES,
+                WALL_CLASSES,
             )
-            requirement_groups = group_by_ifc_class(load_requirements())
-            # Для проверки ЦИМ габариты нужны и там, где QTO содержит объём и
-            # площадь, но не содержит размеров сечения (балки, пластины,
-            # колонны). Наследники IFC-классов добавляются явно: element.is_a()
-            # в дампе возвращает конкретный класс.
-            dimension_classes = set(requirement_groups) | {
-                "IfcWallStandardCase",
-                "IfcWallElementedCase",
-                "IfcSlabStandardCase",
-                "IfcSlabElementedCase",
-                "IfcOpeningStandardCase",
-                # Прокси-элементы могут быть сопоставлены требованиям по
-                # коду МССК/наименованию (например, лестничный марш).
-                "IfcBuildingElementProxy",
-            }
+            # Проверка ЦИМ считает только сечение стен, колонн и пилонов:
+            # габариты меша нужны лишь этим классам (с наследниками).
+            dimension_classes = set(WALL_CLASSES) | set(COLUMN_CLASSES)
 
             merged_rows: List[Dict[str, Any]] = []
             source_files: Dict[str, int] = {}
-            file_class_totals: Dict[str, int] = {}
 
             for index, item in enumerate(ifc_items, start=1):
                 ifc_path = item["path"]
@@ -968,20 +955,6 @@ class SessionManager:
                     formwork=False,
                 )
 
-                # Количество элементов каждого IFC-класса в самом файле — для
-                # отображения «проверено X из Y» в отчёте. by_type() учитывает
-                # и наследников (например, IfcWallStandardCase для IfcWall).
-                for ifc_class in requirement_groups:
-                    try:
-                        file_class_totals[ifc_class] = file_class_totals.get(
-                            ifc_class, 0
-                        ) + len(ifc_model.by_type(ifc_class))
-                    except Exception:
-                        logger.debug(
-                            "Не удалось посчитать элементы класса %s",
-                            ifc_class,
-                            exc_info=True,
-                        )
                 del ifc_model
 
                 if not raw_path or not os.path.exists(raw_path):
@@ -1014,7 +987,7 @@ class SessionManager:
             if not embedded:
                 register(merged_json_path, RAW_DUMP_JSON_FILENAME)
 
-            progress(40, "Параметры выгружены. Определение требований ЦИМ и заполнение...")
+            progress(40, "Параметры выгружены. Проверка геометрии сечения...")
 
             from src.services.check_model.pipeline import (
                 CHECK_MODEL_REPORT_JSON,
@@ -1025,7 +998,6 @@ class SessionManager:
             report = run_check_model(
                 session_dir,
                 progress=progress,
-                class_totals=file_class_totals,
                 source_files=source_files,
             )
 

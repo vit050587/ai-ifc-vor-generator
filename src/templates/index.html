@@ -191,8 +191,8 @@
         #checkModelStartBtn:hover { background:#edf5fc; }
         #checkModelResultsCard { margin:16px 0; display:grid; grid-template-columns:1fr auto; align-items:start; gap:8px; }
         #checkModelResultsCard details { grid-area:1/1/2/-1; min-width:0; }
-        #checkModelResultsCard > button { grid-area:1/2; z-index:1; margin:5px; }
-        @media (max-width:640px) { #checkModelResultsCard > button { grid-area:2/1/3/-1; justify-self:start; margin:0; } }
+        #checkModelResultsCard > .check-actions { grid-area:1/2; z-index:1; margin:5px; display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+        @media (max-width:640px) { #checkModelResultsCard > .check-actions { grid-area:2/1/3/-1; justify-self:start; margin:0; } }
         #projectModes { border:0; min-width:0; display:flex; gap:10px; margin-top:16px; }
         #projectModes label { flex:1; justify-content:center; padding:11px; cursor:pointer; color:var(--blue); border:1px solid #93aac1; }
         #projectModes label.active { background:var(--blue); border-color:var(--blue); color:white; }
@@ -933,7 +933,10 @@
                     <div id="checkModelVerdict" class="mt-12"></div>
                     <div id="checkModelRecommendations" class="mt-12"></div>
                 </details>
-                <button class="btn btn-sm btn-success" onclick="downloadAllCheckModel()">Скачать отчёт о проверке</button>
+                <div class="check-actions">
+                    <button class="btn btn-sm btn-secondary" id="checkModelView3dBtn" style="display:none;" onclick="openCheckModel3D()">Просмотр 3D-модели</button>
+                    <button class="btn btn-sm btn-success" onclick="downloadAllCheckModel()">Скачать отчёт о проверке</button>
+                </div>
             </div>
 
                 </div>
@@ -1328,6 +1331,10 @@
                 <aside class="viewer3d-properties" aria-label="Свойства элемента">
                     <h4>Свойства элемента</h4>
                     <p id="viewer3dPropertiesStatus" role="status">Нажмите на элемент модели, чтобы посмотреть его свойства.</p>
+                    <details id="viewer3dIssuesPanel" class="viewer3d-group-panel" hidden open>
+                        <summary>Несоответствия (<span id="viewer3dIssuesCount">0</span>)</summary>
+                        <div id="viewer3dIssuesList" class="viewer3d-members"></div>
+                    </details>
                     <div id="viewer3dSelectionTotals" aria-live="polite" hidden></div>
                     <div id="viewer3dElementSummary"></div>
                     <input id="viewer3dPropertySearch" type="search" placeholder="Поиск по свойствам" aria-label="Поиск по свойствам" oninput="filter3DProperties()" disabled>
@@ -2569,6 +2576,7 @@ let checkUpload = null;
 let restoredCheck = false;
 let restoredArchive = false;
 let checkModelResultFiles = [];
+let checkModelIssues = [];
 let checkModelPollTimer = null;
 let checkModelPollGeneration = 0;
 
@@ -2606,6 +2614,8 @@ function selectCheckModelFiles(files) {
     document.getElementById('checkModelStartBtn').innerHTML = 'Проверка ЦИМ';
     document.getElementById('checkModelStatusBox').style.display = 'none';
     document.getElementById('checkModelResultsCard').style.display = 'none';
+    document.getElementById('checkModelView3dBtn').style.display = 'none';
+    checkModelIssues = [];
 }
 
 function resetCheckModel() {
@@ -2626,7 +2636,9 @@ function resetCheckModel() {
     document.getElementById('checkModelResultsCard').style.display = 'none';
     document.getElementById('checkModelVerdict').innerHTML = '';
     document.getElementById('checkModelRecommendations').innerHTML = '';
+    document.getElementById('checkModelView3dBtn').style.display = 'none';
     checkModelResultFiles = [];
+    checkModelIssues = [];
 }
 
 async function parseApiError(response, fallback) {
@@ -2740,6 +2752,16 @@ function _cmEscape(value) {
 function renderCheckModelResult(data) {
     const report = data.report || {};
     checkModelResultFiles = data.files || [];
+    // Элементы, не прошедшие проверку по геометрии: подсвечиваются в 3D-вьювере.
+    checkModelIssues = (report.class_issues || []).flatMap((item) =>
+        (item.examples || []).filter((example) => example.guid).map((example) => ({
+            guid: example.guid,
+            name: example.name || example.guid,
+            ifcClass: item.ifc_class || '',
+            kind: example.kind || '',
+            reason: example.value || '',
+        })));
+    document.getElementById('checkModelView3dBtn').style.display = '';
 
     // Вывод проверки: соответствует ли модель требованиям КР ЦИМ.
     const verdict = report.verdict || '';
@@ -2800,6 +2822,12 @@ function openCheckModelSession(sessionId, embedded = false) {
     document.getElementById('checkModelStartBtn').disabled = true;
     document.getElementById('checkModelStartBtn').innerHTML = 'Проверка ЦИМ';
     pollCheckModelSession(checkModelPollGeneration);
+}
+
+function openCheckModel3D() {
+    const sessionId = checkModelSessionId || currentSessionId;
+    if (!sessionId) { showToast('Нет активной сессии', 'warning'); return; }
+    open3dModelViewer(sessionId, checkModelIssues);
 }
 
 function downloadCheckModelFile(filename) {
@@ -6334,7 +6362,31 @@ function render3DSelection(state) {
     }
 }
 
-function init3DInspector(state, sessionId, runId = null) {
+function render3DIssues(state, issues) {
+    const panel = document.getElementById('viewer3dIssuesPanel');
+    const list = document.getElementById('viewer3dIssuesList');
+    list.replaceChildren();
+    panel.hidden = !issues?.length;
+    if (!issues?.length) return;
+    document.getElementById('viewer3dIssuesCount').textContent = issues.length;
+    // Класс IFC и код МССК, ожидаемые по геометрии сечения (section.py / pipeline.py).
+    const targets = {wall: ['IfcWall', 'ЭЛ 30 10 15'], column: ['IfcColumn', 'ЭЛ 30 16 40'], pylon: ['IfcColumn', 'ЭЛ 30 16 50']};
+    for (const issue of issues) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'viewer3d-member';
+        const target = targets[issue.kind];
+        const remark = issue.ifcClass && target
+            ? `Класс ${issue.ifcClass} не соответствует геометрии сечения: ${issue.reason}. Ожидается ${target[0]} (код МССК ${target[1]}).`
+            : issue.reason;
+        button.textContent = `${issue.name}\n${remark}`;
+        button.disabled = !state._inspector.has(issue.guid);
+        button.onclick = () => state._inspector.reveal(issue.guid);
+        list.appendChild(button);
+    }
+}
+
+function init3DInspector(state, sessionId, runId = null, allowPreview = true) {
     const THREE = state._THREE;
     state._sessionId = sessionId; state._runId = runId;
     const meshes = [], byGuid = new Map();
@@ -6471,6 +6523,13 @@ function init3DInspector(state, sessionId, runId = null) {
             state._relationLimit = 100;
             render3DRelations(state);
         },
+        // Подсветить элементы, не скрывая остальную модель (проверка ЦИМ).
+        highlightGuids: guids => {
+            const available = [...new Set(guids)].filter(guid => byGuid.has(guid));
+            if (!available.length) return;
+            select(available.at(-1), false, available);
+            focus(available);
+        },
         reveal: (guid, additive = false) => {
             disableSection();
             for (const mesh of byGuid.get(guid) || []) mesh.visible = true;
@@ -6525,7 +6584,7 @@ function init3DInspector(state, sessionId, runId = null) {
     document.getElementById('viewer3dModelGroupsPanel').open = true;
     document.getElementById('viewer3dRelationSearch').value = '';
     render3DRelations(state);
-    const preview = preview3DGroups(runId);
+    const preview = allowPreview ? preview3DGroups(runId) : null;
     if (preview) useGroups(preview);
     const refreshLinks = () => {
         if (!preview) render3DGroups(state, state._selectedGuid);
@@ -6586,6 +6645,8 @@ function dispose3DViewer() {
     if (state._disposeInspector) state._disposeInspector();
     if (state._disposeNavigation) state._disposeNavigation();
     document.getElementById('viewer3dSelectionList').replaceChildren();
+    document.getElementById('viewer3dIssuesList').replaceChildren();
+    document.getElementById('viewer3dIssuesPanel').hidden = true;
     document.getElementById('viewer3dGroups').replaceChildren();
     document.getElementById('viewer3dRelations').replaceChildren();
     if (state._resizeObserver) state._resizeObserver.disconnect();
@@ -6611,11 +6672,11 @@ function dispose3DScene(scene) {
 }
 
 // ========== 3D просмотр ==========
-// 3D модель создаётся по запросу пользователя (кнопка «3D модель»)
-async function open3dModelViewer() {
-    if (!currentSessionId) { showToast('Нет активной сессии', 'warning'); return; }
+// 3D модель создаётся по запросу пользователя (кнопка «3D модель»).
+// highlightGuids — элементы, которые нужно подсветить (проверка ЦИМ).
+async function open3dModelViewer(sessionId = currentSessionId, issues = null) {
+    if (!sessionId) { showToast('Нет активной сессии', 'warning'); return; }
     const requestId = ++viewer3dRequest;
-    const sessionId = currentSessionId;
     reset3DProperties();
     const overlay = document.getElementById('viewer3dModal');
     const container = document.getElementById('viewer3dContainer');
@@ -6647,7 +6708,7 @@ async function open3dModelViewer() {
         }
         if (data.status === 'error') throw new Error(data.error || 'Ошибка создания 3D модели');
         if (data.status === 'ready') {
-            await previewGlbFile(data.filename || '3Dmodel.glb');
+            await previewGlbFile(data.filename || '3Dmodel.glb', sessionId, issues);
         } else {
             throw new Error('Не удалось создать 3D модель');
         }
@@ -6659,10 +6720,9 @@ async function open3dModelViewer() {
     }
 }
 
-async function previewGlbFile(filename) {
+async function previewGlbFile(filename, sessionId = currentSessionId, issues = null) {
     const requestId = ++viewer3dRequest;
-    const sessionId = currentSessionId;
-    const runId = currentRunId;
+    const runId = sessionId === currentSessionId ? currentRunId : null;
     reset3DProperties();
     const overlay = document.getElementById('viewer3dModal');
     const container = document.getElementById('viewer3dContainer');
@@ -6702,6 +6762,10 @@ async function previewGlbFile(filename) {
                 (gltf) => {
                     if (viewer3d !== state || requestId !== viewer3dRequest) { dispose3DScene(gltf.scene); resolve(); return; }
                     loading.style.display = 'none';
+                    // Осевые линии и кривые из IFC (примитивы LINES) не элементы — не показываем.
+                    const lines = [];
+                    gltf.scene.traverse(object => { if (object.isLine) lines.push(object); });
+                    for (const line of lines) line.removeFromParent();
                     modelGroup.add(gltf.scene);
                     const box = new THREE.Box3().setFromObject(gltf.scene);
                     const center = box.getCenter(new THREE.Vector3());
@@ -6716,7 +6780,9 @@ async function previewGlbFile(filename) {
                     const axesHelper = new THREE.AxesHelper(maxDim * 1.5);
                     axesHelper.visible = false; scene.add(axesHelper);
                     state.axesHelper = axesHelper;
-                    init3DInspector(state, sessionId, runId);
+                    init3DInspector(state, sessionId, runId, sessionId === currentSessionId);
+                    render3DIssues(state, issues);
+                    if (issues?.length) state._inspector.highlightGuids(issues.map(item => item.guid));
                     const resizeHandler = () => {
                         if (viewer3d !== state) return;
                         camera.aspect = container.clientWidth / container.clientHeight;
