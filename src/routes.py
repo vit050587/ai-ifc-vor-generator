@@ -216,7 +216,7 @@ def health_check():
 
 @bp.route('/api/detect-tsn-period', methods=['POST'])
 def detect_tsn_period():
-    from src.services.tsn_period import pdf_indexes, estimate_parameters, document_period, catalog_addition
+    from src.services.tsn_period import pdf_indexes, estimate_parameters, document_period, catalog_addition, document_role
     if 'index' in request.form:
         import re
         index = request.form['index'].strip()
@@ -229,6 +229,7 @@ def detect_tsn_period():
     if len(files) > 5:
         return jsonify({'detail': 'Слишком много документов'}), 400
     found = set()
+    roles = set()
     try:
         parameters = estimate_parameters(estimate.stream, estimate.filename) if estimate and estimate.filename else {}
         if parameters.get('index') or parameters.get('conflict'):
@@ -236,20 +237,23 @@ def detect_tsn_period():
         for document in files:
             if (document.filename or '').lower().endswith('.xml'):
                 from src.services.project_xml import xml_pages
-                for fragment in xml_pages(document.stream):
+                for i, fragment in enumerate(xml_pages(document.stream)):
+                    if i == 0:
+                        roles.add(document_role(fragment))
                     periods, extra = document_period(fragment)
                     found.update(periods)
                     additions.update(extra)
                 continue
             if not (document.filename or '').lower().endswith('.pdf'):
                 return jsonify({'detail': 'Поддерживаются PDF и XML'}), 400
-            found.update(pdf_indexes(document.stream, additions))
+            found.update(pdf_indexes(document.stream, additions, roles))
     except Exception:
         logger.exception('Не удалось определить период в документе')
         return jsonify({'detail': 'Не удалось прочитать документы'}), 400
     if parameters.get('addition'):
         additions.add(parameters['addition'])
-    return jsonify(index=next(iter(found)) if len(found) == 1 else None, conflict=len(found) > 1,
+    return jsonify(role=next(iter(roles)) if len(files) == len(roles) == 1 else None,
+                   index=next(iter(found)) if len(found) == 1 else None, conflict=len(found) > 1,
                    addition=next(iter(additions)) if len(additions) == 1 else None,
                    addition_conflict=bool(parameters.get('addition_conflict') or len(additions) > 1))
 
@@ -267,8 +271,12 @@ def upload_ifc():
       - name: file
         in: formData
         type: file
-        required: true
-        description: IFC-файл (.ifc) или PDF-чертёж (.pdf), максимум 500 МБ
+        required: false
+        description: IFC-файл или PDF-чертёж до 500 МБ. Обязателен без checkedSessionId.
+      - name: checkedSessionId
+        in: formData
+        type: string
+        description: Продолжить обработку сохранённых IFC в том же проекте без повторной загрузки
       - name: processingType
         in: formData
         type: string
@@ -357,6 +365,17 @@ def upload_ifc():
             detail:
               type: string
     """
+    checked_id = request.form.get('checkedSessionId')
+    if checked_id:
+        if request.files:
+            return _err(ErrorResponse(detail="Для проверенной модели повторная загрузка не требуется"), 400)
+        mode = to_pipeline_type(request.form.get("processingType"))
+        try:
+            result = _get_manager().start_checked_ifc(checked_id, mode, current_user.get_id())
+        except ValueError as exc:
+            return _err(ErrorResponse(detail=str(exc)), 409)
+        return _ok(UploadResponse(**result, source_type='ifc', processing_type=to_public_type(mode)))
+
     if "file" not in request.files:
         return _err(ErrorResponse(detail="Файл не передан"), 400)
 
@@ -529,10 +548,22 @@ def check_model_upload():
         type: array
         items:
           type: file
-        required: true
+        required: false
         description: >
           Один или несколько IFC-файлов (.ifc), максимум 500 МБ каждый.
           Поле `file` также принимается (обратная совместимость).
+      - name: sessionId
+        in: formData
+        type: string
+        description: Проверить уже загруженные модели проекта без передачи файлов
+      - name: project
+        in: formData
+        type: boolean
+        description: Сохранить модели для последующей обработки в той же сессии
+      - name: processingType
+        in: formData
+        type: string
+        description: Режим проекта AI, CS или ARCH
     responses:
       202:
         description: Файл принят, проверка запущена
@@ -561,7 +592,8 @@ def check_model_upload():
     """
     uploaded_files = request.files.getlist("files") or request.files.getlist("file")
     uploaded_files = [item for item in uploaded_files if item and item.filename]
-    if not uploaded_files:
+    project_id = request.form.get("sessionId")
+    if not uploaded_files and not project_id:
         return _err(ErrorResponse(detail="Файл не передан"), 400)
 
     max_size = 500 * 1024 * 1024
@@ -593,9 +625,19 @@ def check_model_upload():
             )
 
     try:
-        result = _get_manager().process_check_model(
-            uploaded_files, [item.filename for item in uploaded_files]
-        )
+        manager = _get_manager()
+        if project_id:
+            if uploaded_files:
+                raise ValueError('Проверка использует сохранённые модели проекта')
+            result = manager.check_project(project_id, current_user.get_id())
+        elif request.form.get('project') == 'true':
+            mode = to_pipeline_type(request.form.get('processingType'))
+            if mode == 'ARCH' and len(uploaded_files) > 1:
+                raise ValueError('Для АР выберите одну модель IFC')
+            result = manager.process_ifc(uploaded_files[0], uploaded_files[0].filename, mode,
+                                         additional=uploaded_files[1:], check_only=True, owner=current_user.get_id())
+        else:
+            result = manager.process_check_model(uploaded_files, [item.filename for item in uploaded_files])
         response = _ok(
             UploadResponse(
                 session_id=result["session_id"],
@@ -667,7 +709,9 @@ def check_model_result(session_id: str):
     session = manager.get(session_id)
     if not session:
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
-    if session.get("session_type") != "check_model":
+    if session.get('model_check'):
+        session = session['model_check']
+    elif session.get("session_type") != "check_model":
         return _err(
             ErrorResponse(detail="Сессия не относится к проверке ЦИМ модели"),
             409,
@@ -696,6 +740,8 @@ def check_model_result(session_id: str):
     session_dir = os.path.join(manager.output_folder, session_id)
     report = session.get("check_model_report")
     if not isinstance(report, dict):
+        if session.get('session_type') != 'check_model':
+            session_dir = os.path.join(session_dir, 'check_model')
         report_path = os.path.join(session_dir, "Проверка_ЦИМ_модели_отчет.json")
         if os.path.isfile(report_path):
             try:
@@ -732,8 +778,23 @@ def check_model_result(session_id: str):
     )
 
 
+def _result_files(session):
+    # A recalculation replaces the workbook under the same name, also in old sessions.
+    files = list(session.get('files') or [])
+    for i, item in enumerate(files):
+        if item.get('filename') == 'Смета_по_сформированному_перечню.xlsx' and item.get('path'):
+            try:
+                stat = os.stat(item['path'])
+            except OSError:
+                continue
+            files[i] = dict(item, modified_at=stat.st_mtime, size=stat.st_size)
+    return files
+
+
 def _session_response(session):
     data = public_session(session)
+    data['check_status'] = session.get('model_check', {}).get('status')
+    data['files'] = _result_files(session)
     data['source_files'] = {label: name for label, (name, _) in source_files(session).items()}
     return SessionFull(**data)
 
@@ -888,7 +949,7 @@ def get_status(session_id: str):
         progress_message=s.get("progress_message", ""),
         error=s.get("error"),
         has_results=s.get("has_results", False),
-        files=s.get("files", []),
+        files=_result_files(s),
     ))
 
 
@@ -1061,24 +1122,14 @@ def restore_session(session_id: str):
     if not s:
         return _err(ErrorResponse(detail="Сессия не найдена"), 404)
 
-    # Получаем файлы текущего запуска
-    current_files = []
     current_run_id = s.get("current_run_id")
-    current_run_floor_height = None
-    current_run = {}
-    if current_run_id:
-        runs = s.get("runs", [])
-        for run in runs:
-            if run.get("run_id") == current_run_id:
-                current_files = run.get("files", [])
-                current_run = run
-                current_run_floor_height = run.get("floor_height")
-                break
-
-    if not current_files:
-        current_files = s.get("files", [])
+    current_run = next((run for run in s.get("runs", []) if current_run_id and run.get("run_id") == current_run_id), {})
+    current_files = _result_files(current_run if current_run.get("files") else s)
+    current_run_floor_height = current_run.get("floor_height")
 
     return _ok(RestoreResponse(
+        check_status=s.get('model_check', {}).get('status'),
+        source_files={label: name for label, (name, _) in source_files(s).items()},
         session_type=s.get("session_type", "reference" if s.get("is_reference_session") else "processing"),
         session_id=s["session_id"],
         status=s["status"],
@@ -2221,11 +2272,22 @@ def download_sources(session_id):
     folder = root / session_id
     if not items or folder.resolve().parent != root or folder.is_symlink():
         return _err(ErrorResponse(detail="Исходные файлы не найдены"), 404)
+    label = request.args.get("source")
+    if label is not None:
+        if label not in items:
+            return _err(ErrorResponse(detail="Исходный файл не найден"), 404)
+        items = {label: items[label]}
     with ExitStack() as stack:
         try:
             opened = open_sources(stack, folder, items)
         except OSError:
             return _err(ErrorResponse(detail="Часть исходных файлов недоступна на сервере"), 404)
+        if label is not None:
+            response = send_file(next(iter(opened.values())), as_attachment=True,
+                                 download_name=items[label][0], mimetype="application/octet-stream")
+            response.headers["Cache-Control"] = "private, no-store"
+            stack.pop_all()  # send_file closes the stream with the response.
+            return response
         response = Response(stream_zip(opened), mimetype="application/zip")
         response.headers.set("Content-Disposition", "attachment", filename=f"sources_{session_id[:8]}.zip")
         response.headers["Cache-Control"] = "private, no-store"
@@ -3290,6 +3352,37 @@ def _vor_comparison_run_dir(base, session_id):
     return vor_comparison.latest_run_with_final_works(base)
 
 
+@bp.get("/api/session/<session_id>/estimate-periods")
+def estimate_periods(session_id):
+    """Use the original calculation's prices when viewing a saved estimate."""
+    from src.services import estimate_export, works_fetcher
+    from src.services.estimate_formulas import period_method, period_addition
+
+    manager = _get_manager()
+    session = manager.get(session_id)
+    if not session or (session.get('owner') and session['owner'] != current_user.get_id()):
+        return jsonify(detail='Сессия не найдена'), 404
+
+    def summary(period):
+        return dict(index=period_method(period), addition=period_addition(period))
+
+    if request.args.get('saved') == '1':
+        folder = _vor_comparison_run_dir(os.path.join(manager.output_folder, session_id), session_id)
+        if not folder:
+            return jsonify({})
+        folder = Path(folder)
+        def saved_period(filename):
+            return estimate_export._json(folder / filename).get('period')
+        current = saved_period('Смета_данные_current.json')
+        if not current:
+            return jsonify(current=summary(saved_period(estimate_export.DATA_FILENAME)))
+        return jsonify(current=summary(current), selected=summary(saved_period('Смета_данные_selected.json')))
+    try:
+        return jsonify(current=summary(works_fetcher.fetch_actual_period()))
+    except (ValueError, RuntimeError, OSError):
+        return jsonify(detail='Период ТСН недоступен'), 503
+
+
 @bp.route("/api/session/<session_id>/estimate", methods=["GET"])
 def export_session_estimate(session_id):
     from src.services import estimate_export
@@ -3391,6 +3484,10 @@ def estimate_project_vor(session_id):
     base = Path(manager.output_folder) / session_id
     path = next((base / name for name in ('vor.xlsx', 'vor.pdf') if (base / name).is_file()), None)
     if path is None:
+        candidates = [f for f in base.glob('vor_*.pdf') if f.is_file() and not f.is_symlink()]
+        if len(candidates) == 1:
+            path = candidates[0]
+    if path is None:
         return jsonify(detail='ВОР проекта не найден'), 404
     sheet, row = request.args.get('sheet'), request.args.get('row', type=int)
     if sheet is None and row is None:
@@ -3435,10 +3532,10 @@ def compare_session_estimate(session_id):
             import json
             payload = request.get_json(silent=True) or {}
             if not isinstance(payload, dict):
-                raise ValueError('Некорректное решение экспертизы')
+                raise ValueError('Некорректное решение эксперта')
             row_id, decision, comment = payload.get('rowId'), payload.get('decision'), payload.get('comment', '')
             if not isinstance(row_id, str) or not row_id or len(row_id) > 4000 or decision not in ('Не рассмотрено', 'Пройдено', 'Требует корректировки', 'Согласовано', 'Требует уточнения', 'Отклонено') or not isinstance(comment, str) or len(comment) > 10000:
-                raise ValueError('Некорректное решение экспертизы')
+                raise ValueError('Некорректное решение эксперта')
             from src.services.vor_generation.formation_cache import session_lock
             with session_lock(run_dir):
                 reviews = json.loads(reviews_path.read_text(encoding='utf-8')) if reviews_path.is_file() else {}
@@ -3485,10 +3582,9 @@ def typical_vor(session_id: str):
             if res is None:
                 return _pd_jsonify({"status":"none"})
         else:
-            res = typical_fill.build(run_dir, session=_get_manager().get(session_id),
+            res, _ = typical_fill.prepare(run_dir, session,
                 force=request.args.get("rebuild", "").lower() in ("1", "true", "yes"),
                 on_file=lambda path: _get_manager().register_file(session_id, str(path)))
-            saved_comparisons.save(run_dir, res)
         _get_manager().register_file(session_id, res["file"])
         labels = {"generated":"Сформированная ВОР в типовой форме", "customer":"ВОР заказчика в типовой форме"}
         files = []
@@ -3499,13 +3595,6 @@ def typical_vor(session_id: str):
                           "download_url":f"/ifc-vor/api/session/{session_id}/download/{filename}",
                           "preview_url":f"/ifc-vor/api/session/{session_id}/preview_result/{filename}"})
         res["files"] = files
-        from src.services import final_report
-        try:
-            res["reportSummary"] = final_report.build(run_dir)["summary"]
-        except ValueError:
-            if not saved_only:
-                raise
-            res["reportSummary"] = None
         name = os.path.basename(res["file"])
         res.update(status="ready", file=name, download_url=f"/ifc-vor/api/session/{session_id}/download/{name}")
         return _pd_jsonify(res)
@@ -3521,7 +3610,8 @@ def session_final_report(session_id):
     from pathlib import Path
     from src.services import final_report
     manager = _get_manager()
-    if not manager.get(session_id):
+    session = manager.get(session_id)
+    if not session:
         return jsonify(detail='Сессия не найдена'), 404
     base = Path(manager.output_folder) / session_id
     folder = _vor_comparison_run_dir(str(base), session_id)
@@ -3531,6 +3621,16 @@ def session_final_report(session_id):
         return jsonify(detail='Сначала сформируйте типовые ВОР для итогового отчёта'), 409
     try:
         if request.method == 'GET':
+            from .services.vor_generation import typical_fill
+            if typical_fill.can_prepare(folder, session):
+                result, report = typical_fill.prepare(folder, session)
+                if not result.get('cacheHit'):
+                    for item in [*result['source_files'], result]:
+                        manager.register_file(session_id, item['file'])
+                    report['rebuilt'] = True
+                return jsonify(report)
+            if not session.get('vor_file_path') and not (Path(folder) / typical_fill.GENERATED_FILENAME).exists() and session.get('source_type'):
+                return jsonify(detail='Для сравнения нужна ВОР проекта. Добавьте её в документы проекта.'), 409
             return jsonify(final_report.build(folder))
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
@@ -3540,7 +3640,7 @@ def session_final_report(session_id):
             return send_file(output, as_attachment=True, download_name='Итоговый_отчёт.xlsx',
                              mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         if not all(isinstance(data.get(k), str) for k in ('rowId','decision')) or not isinstance(data.get('reason', 'none'), str):
-            return jsonify(detail='Укажите строку и решение экспертизы'), 400
+            return jsonify(detail='Укажите строку и решение эксперта'), 400
         return jsonify(final_report.save(folder, data['rowId'], data.get('reason', 'none'), data['decision'], data.get('comment')))
     except ValueError as error:
         return jsonify(detail=str(error)), 400
@@ -4244,6 +4344,7 @@ def typical_vor_estimate_status(job_id):
             except Exception:
                 logger.exception('Не удалось восстановить основания из проектных документов')
     return jsonify({'status': status, 'detail': job.get('error'), 'unresolved': job.get('unresolved', 0),
+                    'unpriced': job.get('unpriced', {}),
                     'missing_codes': job.get('missing_codes', []), 'estimate_warnings': job.get('estimate_warnings', 0), 'period': period,
                     'report_error': job.get('report_error'),
                     'progress': job.get('progress', 0), 'progress_message': job.get('progress_message', ''),
@@ -4347,6 +4448,7 @@ def calculate_typical_vor_estimate(job_id):
             manager._update(job_id, status='completed', has_results=True, progress=100,
                             progress_message='Смета сформирована', unresolved=result['unresolved'],
                             missing_codes=result['missing_codes'], estimate_warnings=len(result.get('warnings', [])),
+                            unpriced=result.get('unpriced', {}),
                             report_error=report_error, period=period, files=[{'path':str(target), 'filename':target.name, 'size':target.stat().st_size}])
         except Exception as exc:
             logger.exception('Ошибка формирования сметы по типовой ВОР')

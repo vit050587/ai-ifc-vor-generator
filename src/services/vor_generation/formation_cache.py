@@ -44,6 +44,11 @@ def fingerprint(folder, template_path, session):
         inputs.extend((final_works, str(Path(final_works).with_suffix('.xlsx'))))
     # Changes to calculation/rendering code must also invalidate the result.
     package = Path(__file__).parent
+    if (session or {}).get('processing_type') == 'ARCH':
+        from ..architecture.typical_reference import REFERENCE
+        inputs.extend([REFERENCE, folder / 'Подобранные_таблицы_работ.json'])
+        inputs.extend(package.parent / 'architecture' / name for name in
+                      ('typical_reference.py', 'typical_vor.py', 'area_recovery.py'))
     inputs.extend(package.glob('*.py'))
     inputs.extend((package.parent / 'customer_documents').glob('*.py'))
     inputs.extend(package.parent / name for name in (
@@ -60,6 +65,7 @@ def fingerprint(folder, template_path, session):
     for path in sorted({str(Path(p).resolve()) for p in inputs if p and Path(p).is_file()}):
         records.append((path, digest(path)))
     payload = {'version':VERSION, 'files':records, 'session':{
+        'architecture':(session or {}).get('processing_type') == 'ARCH',
         'original_filename':(session or {}).get('original_filename')},
         'llm':{'server':kb.OLLAMA_URL,'model':kb.KB_MODEL,
                'documents':cfg.documents_model,

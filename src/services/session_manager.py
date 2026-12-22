@@ -190,6 +190,10 @@ class SessionManager:
         if session.get('status') in ('ifc_processing', 'check_model_processing', 'processing'):
             session.update(status='error', error=message, progress_message=message)
             changed = True
+        check = session.get('model_check')
+        if check and check['status'] == 'check_model_processing':
+            check.update(status='error', error=message, progress_message=message)
+            changed = True
         if session.get('glb_status') == 'creating':
             session.update(glb_status='error', glb_error=message)
             changed = True
@@ -400,6 +404,7 @@ class SessionManager:
                     s.get('status') in ('ifc_processing', 'check_model_processing', 'processing')
                     or any(s.get(f'{k}_status') == f'{k}_processing' for k in ('pos', 'pz', 'pd', 'vor'))
                     or any(r.get('final_json_status') == 'building' for r in s.get('runs') or [])
+                    or s.get('model_check', {}).get('status') == 'check_model_processing'
                     or s.get('glb_status') == 'creating'
                 )):
                     raise SessionBusy('Дождитесь завершения обработки проекта')
@@ -468,7 +473,7 @@ class SessionManager:
                         if f.get("filename") == filename:
                             return f.get("path")
         
-        for f in s.get("files", []):
+        for f in s.get("files", []) + s.get("model_check", {}).get("files", []):
             if f.get("filename") == filename:
                 return f.get("path")
         return None
@@ -572,7 +577,7 @@ class SessionManager:
     #  ОБРАБОТКА IFC
     # =====================================================================
     
-    def process_ifc(self, file, original_name: str, processing_type: str = "KR", *, additional=()) -> Dict[str, Any]:
+    def process_ifc(self, file, original_name: str, processing_type: str = "KR", *, additional=(), check_only=False, owner=None) -> Dict[str, Any]:
         if not file or not original_name:
             raise ValueError("Отсутствует файл или имя файла")
         
@@ -632,8 +637,27 @@ class SessionManager:
             "has_results": False,
         }
         
+        if check_only:
+            session.update(status='awaiting_input', progress_message='Ожидает запуска обработки', owner=owner)
         self._commit(session_id, session)
-        
+        if check_only:
+            return self.check_project(session_id, owner)
+        return self._start_ifc(session_id, ifc_path, processing_type)
+
+    def start_checked_ifc(self, session_id, processing_type, owner):
+        with self._state_lock:
+            project = self._sessions.get(session_id)
+            if (not project or project.get('owner') != owner or not project.get('model_check')
+                    or project['status'] != 'awaiting_input' or session_id in self._reserved):
+                raise ValueError('Проект недоступен или обработка уже запущена')
+            if processing_type == 'ARCH' and project.get('uploaded_models'):
+                raise ValueError('Для АР выберите одну модель IFC')
+            project.update(status='ifc_processing', processing_type=processing_type,
+                           progress_message='Начало обработки IFC')
+            self._save(session_id)
+        return self._start_ifc(session_id, project['ifc_file_path'], processing_type)
+
+    def _start_ifc(self, session_id, ifc_path, processing_type):
         thread = threading.Thread(
             target=self._process_ifc_bg,
             args=(session_id, ifc_path, processing_type),
@@ -755,6 +779,24 @@ class SessionManager:
     #  ПРОВЕРКА ЦИМ МОДЕЛИ
     # =====================================================================
 
+    def check_project(self, session_id, owner):
+        with self._state_lock:
+            project = self._sessions.get(session_id)
+            if (not project or project.get('source_type') != 'ifc' or session_id in self._reserved
+                    or project.get('session_type', 'processing') != 'processing'
+                    or project.get('owner') not in (None, owner)):
+                raise ValueError('Проект IFC недоступен')
+            if project.get('model_check', {}).get('status') in ('check_model_processing', 'completed'):
+                raise ValueError('Проверка уже запущена')
+            models = project.get('uploaded_models') or [
+                dict(path=self._get_ifc_path(session_id), name=project['ifc_file_name'])]
+            if not all(m['path'] and os.path.isfile(m['path']) for m in models):
+                raise ValueError('Исходные модели IFC недоступны')
+            project['model_check'] = dict(status='check_model_processing', progress=0,
+                                          progress_message='Начало проверки ЦИМ')
+            self._save(session_id)
+        return self._start_check(session_id, models)
+
     def process_check_model(self, files, original_names: List[str]) -> Dict[str, Any]:
         """Принять один или несколько IFC-файлов и запустить проверку ЦИМ.
 
@@ -825,6 +867,9 @@ class SessionManager:
 
         self._commit(session_id, session)
 
+        return self._start_check(session_id, saved_items)
+
+    def _start_check(self, session_id, saved_items):
         thread = threading.Thread(
             target=self._process_check_model_bg,
             args=(session_id, saved_items),
@@ -842,9 +887,32 @@ class SessionManager:
         }
 
     def _process_check_model_bg(self, session_id: str, ifc_items: List[Dict[str, str]]) -> None:
+        embedded = 'model_check' in (self.get(session_id) or {})
+        session_dir = os.path.join(self.output_folder, session_id)
+        files = []
+
+        def update(**fields):
+            with self._state_lock:
+                session = self._sessions.get(session_id)
+                if session:
+                    session.get('model_check', session).update(fields)
+                    if 'status' in fields:
+                        self._save(session_id)
+
+        def progress(percent, message):
+            if embedded:
+                update(progress=max(0, min(100, percent)), progress_message=message)
+            else:
+                self._update_progress(session_id, percent, message)
+
+        def register(path, filename):
+            files.append(dict(path=path, filename=filename, size=os.path.getsize(path)))
+
         try:
-            session_dir = os.path.join(self.output_folder, session_id)
-            self._update_progress(session_id, 5, "Проверка IFC файлов...")
+            if embedded:
+                session_dir = os.path.join(session_dir, 'check_model')
+                os.makedirs(session_dir, exist_ok=True)
+            progress(5, "Проверка IFC файлов...")
 
             import ifcopenshell
             from src.services.ifc_raw_dump import (
@@ -878,14 +946,13 @@ class SessionManager:
             for index, item in enumerate(ifc_items, start=1):
                 ifc_path = item["path"]
                 original_name = item["name"]
+                if embedded and not os.path.exists(ifc_path) and len(ifc_items) == 1:
+                    ifc_path = self._get_ifc_path(session_id) or ifc_path
                 if not os.path.exists(ifc_path):
                     raise FileNotFoundError(f"IFC файл не найден: {ifc_path}")
 
-                self._update_progress(
-                    session_id,
-                    5 + int(25 * (index - 1) / len(ifc_items)),
-                    f"Выгрузка параметров элементов IFC: {original_name}...",
-                )
+                progress(5 + int(25 * (index - 1) / len(ifc_items)),
+                         f"Выгрузка параметров элементов IFC: {original_name}...")
                 ifc_model = ifcopenshell.open(ifc_path)
                 if index == 1:
                     self._set_project_address(session_id, ifc_model)
@@ -937,25 +1004,17 @@ class SessionManager:
 
                 # Дамп каждого файла доступен для скачивания под своим именем.
                 stem = os.path.splitext(original_name)[0] or f"model_{index:02d}"
-                self.register_file(
-                    session_id, raw_path, f"{stem}_IFC_исходные_параметры.xlsx"
-                )
-                self.register_file(
-                    session_id, raw_json_path, f"{stem}_IFC_исходные_параметры.json"
-                )
+                register(raw_path, f"{stem}_IFC_исходные_параметры.xlsx")
+                register(raw_json_path, f"{stem}_IFC_исходные_параметры.json")
 
             # Объединённый дамп всех файлов — вход пайплайна проверки.
             merged_json_path = os.path.join(session_dir, RAW_DUMP_JSON_FILENAME)
             with open(merged_json_path, "w", encoding="utf-8") as stream:
                 json.dump(merged_rows, stream, ensure_ascii=False)
-            self.register_file(
-                session_id, merged_json_path, RAW_DUMP_JSON_FILENAME
-            )
+            if not embedded:
+                register(merged_json_path, RAW_DUMP_JSON_FILENAME)
 
-            self._update_progress(
-                session_id, 40,
-                "Параметры выгружены. Определение требований ЦИМ и заполнение...",
-            )
+            progress(40, "Параметры выгружены. Определение требований ЦИМ и заполнение...")
 
             from src.services.check_model.pipeline import (
                 CHECK_MODEL_REPORT_JSON,
@@ -965,9 +1024,7 @@ class SessionManager:
             )
             report = run_check_model(
                 session_dir,
-                progress=lambda percent, message: self._update_progress(
-                    session_id, percent, message
-                ),
+                progress=progress,
                 class_totals=file_class_totals,
                 source_files=source_files,
             )
@@ -979,19 +1036,10 @@ class SessionManager:
             ):
                 path = os.path.join(session_dir, filename)
                 if os.path.isfile(path):
-                    self.register_file(session_id, path, filename)
+                    register(path, filename)
 
-            with self._state_lock:
-                if session_id in self._sessions:
-                    self._sessions[session_id]["status"] = "completed"
-                    self._sessions[session_id]["progress"] = 100
-                    self._sessions[session_id]["progress_message"] = (
-                        "Проверка ЦИМ модели завершена"
-                    )
-                    self._sessions[session_id]["has_results"] = True
-                    self._sessions[session_id]["error"] = None
-                    self._sessions[session_id]["check_model_report"] = report
-                    self._save(session_id)
+            update(status='completed', progress=100, progress_message='Проверка ЦИМ модели завершена',
+                   has_results=True, error=None, check_model_report=report, files=files)
         except Exception as exc:
             import traceback
             error_msg = f"{type(exc).__name__}: {exc}"
@@ -1000,8 +1048,7 @@ class SessionManager:
                 session_id,
                 traceback.format_exc(),
             )
-            self._update(
-                session_id,
+            update(
                 status="error",
                 error=error_msg,
                 progress_message="Ошибка проверки ЦИМ модели",
@@ -2696,7 +2743,6 @@ class SessionManager:
                 except Exception as exc:
                     raise RuntimeError(f'Финальный перечень работ не сформирован: {exc}') from exc
 
-                # Сверка с ВОР исполнителя запускается пользователем по кнопке.
 
                 self._update_progress(session_id, 95, f"Запуск {run_number}: Сохранение результатов...")
             
@@ -2893,6 +2939,31 @@ class SessionManager:
                     'Смета_по_сформированному_перечню.xlsx',
                 }
                 final_files = [f for f in final_files if f['filename'] in kr_final_files]
+
+            estimate_ready = not estimate_warning
+            # Publish the prepared VORs with this run, even if the user switches runs.
+            from .vor_generation import typical_fill
+            session = dict(self.get(session_id) or {}, processing_type=processing_type)
+            if typical_fill.can_prepare(run_dir, session):
+                self._update_progress(session_id, 99, 'Разложение типовых ВОР и формирование итогового отчёта')
+                try:
+                    comparison, _ = typical_fill.prepare(run_dir, session)
+                    for item in [*comparison['source_files'], comparison]:
+                        path = item['file']
+                        final_files.append(dict(path=path, filename=os.path.basename(path), size=os.path.getsize(path)))
+                except Exception:
+                    logger.exception('Не удалось подготовить типовые ВОР для запуска %s', run_id)
+                    estimate_warning += '. Не удалось подготовить отчёт по типовым ВОР'
+
+            customer_path = session.get('customer_estimate_path')
+            if estimate_ready and customer_path:
+                self._update_progress(session_id, 99, 'Сравнение смет и формирование итогового отчёта')
+                try:
+                    from .estimate_comparison import interactive_report
+                    interactive_report(run_dir, customer_path, session.get('customer_estimate_name'))
+                except Exception:
+                    logger.exception('Не удалось подготовить отчёт по сметам для запуска %s', run_id)
+                    estimate_warning += '. Не удалось подготовить отчёт по сметам'
 
             # Обновляем run
             with self._state_lock:

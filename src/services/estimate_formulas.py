@@ -8,7 +8,7 @@ from openpyxl.styles import Font, Alignment
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.workbook.properties import CalcProperties
 
-from .estimate_calculation import number, money, overhead, sum_known
+from .estimate_calculation import is_resource_code, number, money, overhead, sum_known
 
 MAIN = 'Смета по перечню'
 BLUE = '0000FF'
@@ -35,6 +35,12 @@ def period_addition(period):
     return int(match.group(1)) if match else None
 
 
+def separate_driver_charges(period):
+    # ТСН-2001.12, дополнение 78, локальная смета, графы 9–11.
+    return period_method(period) == 216 or (
+        period_method(period) == 217 and period_addition(period) == 78)
+
+
 def _round_money(expression):
     # Normalize floating-point noise at the final half-kopeck, never unit prices.
     return f'SIGN({expression})*ROUND(ROUND(ABS({expression})*100,6),0)/100'
@@ -49,14 +55,14 @@ def _sum_formula(refs, rounded=True):
 def round_costs(data):
     """Calculate from catalog base prices; keep source totals for control only."""
     warnings = []
-    legacy = period_method(data.get('period')) == 216
+    legacy = separate_driver_charges(data.get('period'))
     for record in data['rows']:
         if 'code' not in record:
             continue
         detail = record.get('catalog_detail') or record.get('work',{}).get('_price_detail') or {}
         record['catalog_detail'] = detail
         quantity = number(record['quantity_exact'])
-        resource = record['code'].startswith('1.')
+        resource = is_resource_code(record['code'])
         calculation = {}
         base_values = {}
         current_values = {}
@@ -151,7 +157,7 @@ def round_costs(data):
         base['driver_charges'] = (0 if resource else overhead(0, base_values['drivers'], 175)) if legacy else None
         if legacy and not resource and any(base[key] is None for key in ('overhead', 'profit', 'driver_charges')):
             record['incomplete'] = True
-            warnings.append(f"{record['code']}: не хватает базисных нормативов НР/СП или зарплаты для расчёта периода 216")
+            warnings.append(f"{record['code']}: не хватает базисных нормативов НР/СП или зарплаты для отдельного расчёта начислений на ЗПМ")
         values = [base_values[k] for k in ('labor','machines','materials')]
         base['direct'] = sum_known(values)
         base['total'] = sum_known([*values,base['overhead'],base['profit'],base['driver_charges']])
@@ -167,14 +173,14 @@ def round_costs(data):
                                             if hours is not None and quantity is not None and number(c['correction']) is not None else None)
         record['labor_hours']['unit'] = float(hours) if hours is not None else None
     addition = period_addition(data.get('period'))
-    data['method'] = ('ТСН-2001, дополнение 77, период 216' if legacy else
+    data['method'] = (f"ТСН-2001, дополнение {addition or 77}, период {period_method(data['period'])}" if legacy else
                       f'ТСН-2001.12, дополнение {addition}, пп. 3.4.19, 3.4.22–3.4.23'
                       if addition in (80, 81, 82, 83) else METHOD)
     # Do not retain warnings about the abandoned reconstruction of current prices.
     previous = [w for w in data.get('warnings',[]) if not any(text in w for text in
                 ('не подтверждено, какие множители учтены ранее', 'цена API расходится', '— неполные исходные данные для расчёта по базисной цене и индексу'))]
     previous = [w for w in previous if not w.startswith('Для дополнений ТСН до № 79 НР и СП')]
-    if period_method(data.get('period')) not in (216, 222) and addition not in (80, 81, 82, 83):
+    if not legacy and period_method(data.get('period')) != 222 and addition not in (80, 81, 82, 83):
         warnings.append('Методика НР и СП для выбранного периода не подтверждена: расчёт выполнен по схеме периода 222. Проверьте методику и нормативы выбранного периода.')
     data['warnings'] = list(dict.fromkeys([*previous,*warnings]))
 
@@ -185,7 +191,7 @@ def apply(book, data, layout, sheet_name=MAIN):
     from .quantity_comments import annotate
     round_costs(data)
     sheet = book[sheet_name]
-    legacy = period_method(data.get('period')) == 216
+    legacy = separate_driver_charges(data.get('period'))
     cache = {sheet_name:{}}
     editable = set()
 
@@ -212,7 +218,7 @@ def apply(book, data, layout, sheet_name=MAIN):
     sheet.column_dimensions['L'].width = 20
     sheet.column_dimensions['L'].hidden = True
     sheet['A20'] = 'Расчёт по '+data['method']+'. Стоимость рассчитана в базисных ценах и ценах выбранного периода с учётом поправок и зимнего удорожания.'
-    sheet['A21'] = ('Для периода 216 стоимость компонента округляется до копеек перед применением индекса. ' if legacy else
+    sheet['A21'] = ('В выбранном периоде стоимость компонента округляется до копеек перед применением индекса. ' if legacy else
                     'Денежные суммы округляются до копеек после вычислений. ') + 'Цены сохраняют исходную точность, отображаются с двумя знаками.'
     sheet['A22'] = 'Исходные значения можно менять; неполные данные отмечены в пояснениях.'
     sheet.row_dimensions[20].hidden = True
@@ -231,7 +237,7 @@ def apply(book, data, layout, sheet_name=MAIN):
 
     for entry in layout:
         p,record = entry['row'],entry['record']
-        resource = record['code'].startswith('1.')
+        resource = is_resource_code(record['code'])
         children = entry['resources']
         quantity = f'$E${p}'
         parent = entry['parent']
@@ -246,8 +252,10 @@ def apply(book, data, layout, sheet_name=MAIN):
         sheet[quantity].font = Font(name='Arial',size=10,color='000000')
         if sheet[quantity].data_type == 'f':
             sheet[quantity].number_format = '0.00########'
-        source_rows = ', '.join(str(row) for row in record.get('source_rows', [record['source_row']]))
-        annotate(sheet[quantity],f"Количество единиц расценки из строк {source_rows} сформированного перечня. "+
+        source_rows = ', '.join(str(row) for row in record.get('source_rows', [record['source_row']]) if row is not None)
+        origin = (f"Количество единиц расценки из строк {source_rows} сформированного перечня."
+                  if source_rows else (record.get('work') or {}).get('volume_source') or 'Количество по данным модели или ВОР.')
+        annotate(sheet[quantity], origin + ' ' +
                  ('Объём не определён: укажите количество для расчёта.' if record['quantity_exact'] is None else 'Повторное деление на 100 и норму расхода не выполняется.')+
                  ' Объём редактируемый; оба уровня цен пересчитываются.')
         if parent is not None and sheet[f'E{p}'].data_type == 'f':
@@ -325,7 +333,7 @@ def apply(book, data, layout, sheet_name=MAIN):
                       'В справочнике значение не указано. Дополнительная надбавка не начислена; необходимость её применения требует проверки.'))
             _comment(sheet[f'I{r}'],'Базисная стоимость: количество × базисная цена × поправочный коэффициент × зимний коэффициент для базисных цен. Результат округляется до копеек.')
             _comment(sheet[f'K{r}'],'Стоимость в ценах выбранного периода: количество × базисная цена × поправочный коэффициент × текущий зимний коэффициент × индекс пересчёта. Результат округляется до копеек. '+
-                     ('Для периода 216 стоимость до применения индекса также округляется до копеек. ' if legacy else '')+
+                     ('В выбранном периоде стоимость до применения индекса также округляется до копеек. ' if legacy else '')+
                      ('Недостаточно данных для расчёта. Исходная текущая сумма из перечня сохранена. После изменения объёма, цены, индекса или коэффициентов она не используется, пока не будет достаточно данных для пересчёта.'
                       if c['fallback'] is not None and any(value is None for value in
                           (c['base_price'], c['index'], record['quantity_exact'])) else
@@ -360,11 +368,11 @@ def apply(book, data, layout, sheet_name=MAIN):
                 rate_cell = f'E{r}' if legacy and col == 'I' else f'J{r}'
                 basis = f'{col}{p+1}' if legacy else f'SUM({col}{p+1},{col}{p+3})'
                 expression = f'=IF(AND(ISNUMBER({col}{p+1}),ISNUMBER({col}{p+3}),ISNUMBER({rate_cell})),{_round_money(f"{basis}*{rate_cell}/100")},"")'
-                formula(f'{col}{r}','=0' if record['code'].startswith('1.') else expression,initial)
+                formula(f'{col}{r}','=0' if is_resource_code(record['code']) else expression,initial)
                 charge = 'Накладные расходы' if field == 'overhead' else 'Сметная прибыль'
                 _comment(sheet[f'{col}{r}'],charge+(' = зарплата рабочих × норматив / 100. ' if legacy else ' = (зарплата рабочих + зарплата машинистов) × норматив / 100. ')+
                          f"Норматив взят из расценки за период {data['period']['title']}. Основание: п. 3.4.22 ТСН-2001.12. "+
-                         ('Для отдельной строки материала это начисление не применяется.' if record['code'].startswith('1.') else
+                         ('Для отдельной строки материала это начисление не применяется.' if is_resource_code(record['code']) else
                           'Недостаточно данных: проверьте зарплату рабочих, зарплату машинистов и норматив. Пустое значение не означает нулевые затраты.' if record[field] is None else ''))
         if legacy:
             driver_row = footer+2
@@ -373,7 +381,7 @@ def apply(book, data, layout, sheet_name=MAIN):
             for col,rate_cell,initial in (('I',f'E{driver_row}',record['base']['driver_charges']),
                                            ('K',f'J{driver_row}',record['driver_charges'])):
                 formula(f'{col}{driver_row}',f'=IF(AND(ISNUMBER({col}{p+3}),ISNUMBER({rate_cell})),{_round_money(f"{col}{p+3}*{rate_cell}/100")},"")',initial)
-                _comment(sheet[f'{col}{driver_row}'],'НР и СП от зарплаты машинистов для периода 216: отдельный норматив применяется к ЗПМ, входящей в ЭМ.')
+                _comment(sheet[f'{col}{driver_row}'],'НР и СП от зарплаты машинистов: отдельный норматив применяется к ЗПМ, входящей в ЭМ.')
         hours_row = footer+2+int(legacy)
         sheet[f'C{hours_row}'] = 'ЗТР'
         sheet[f'D{hours_row}'] = 'чел.-ч'

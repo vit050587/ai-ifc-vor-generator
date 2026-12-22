@@ -207,11 +207,9 @@ def build(run_dir, output_path=None, template_path=None, session=None, llm=None,
     from . import formation_cache
     root = Path(run_dir)
     root.mkdir(parents=True, exist_ok=True)
-    if str((session or {}).get('processing_type', '')).upper() == 'ARCH':
-        from ..architecture.typical_vor import build as build_architecture
-        with formation_cache.vor_lock(root):
-            return build_architecture(root, session or {}, output_path=output_path, llm=llm, on_file=on_file)
-    template_path = template_path or template.DEFAULT_TEMPLATE_PATH
+    architecture = (session or {}).get('processing_type') == 'ARCH'
+    if not architecture:
+        template_path = template_path or template.DEFAULT_TEMPLATE_PATH
     # Custom clients are intentionally not reused as a persistent model identity.
     use_cache = llm is None and output_path is None
     with formation_cache.vor_lock(root):
@@ -220,7 +218,12 @@ def build(run_dir, output_path=None, template_path=None, session=None, llm=None,
             cached = formation_cache.load(root, key)
             if cached is not None:
                 return cached
-        result = _build(run_dir, output_path=output_path, template_path=template_path, session=session, llm=llm, on_file=on_file)
+        if architecture:
+            from ..architecture import typical_reference, typical_vor
+            typical_reference.refresh()
+            result = typical_vor.build(root, session, output_path=output_path, llm=llm, on_file=on_file)
+        else:
+            result = _build(run_dir, output_path=output_path, template_path=template_path, session=session, llm=llm, on_file=on_file)
         result['cacheHit'] = False
         if use_cache:
             formation_cache.save(root, key, result)

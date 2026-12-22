@@ -377,18 +377,31 @@ def fetch_works_for_table(table_code: str, period_title: str) -> List[Dict[str, 
     return works
 
 
-def prepare_estimate_period(folder: str, session_dir: str, period_index: Optional[int]) -> None:
+def prepare_estimate_period(folder: str, session_dir: str, period_index: Optional[int], *, source_rows=None) -> Dict[str, Any]:
     """Resolve selected work and resource codes in the requested period."""
     from pathlib import Path
     from . import estimate_export
     folder = Path(folder)
-    _, metadata = estimate_export._metadata(folder)
-    rows = estimate_export._rows(estimate_export.source_file(folder), metadata)
-    codes = {row['code'] for row in rows if row.get('code')}
     period = fetch_period_by_index(period_index) if period_index is not None else fetch_actual_period()
+    if source_rows is None:
+        _, metadata = estimate_export._metadata(folder)
+        rows = estimate_export._rows(estimate_export.source_file(folder), metadata)
+    else:
+        from .ifc_estimate import select_mixes
+        rows = source_rows
+        if any(row.get('mix_spec') for row in rows):
+            url = WORK_PROCESS_URL.split('/catalog/work-process/list')[0] + '/tsn/resources/search2'
+            try:
+                mixes = _resource_pages(url, {'search': '1.3-1-', 'fuzzy_fields': 'PRESSMARK',
+                                              'search_mode': 'FUZZY', 'period': period['id']}, 100)
+            except Exception as exc:
+                logger.warning('Не удалось получить варианты бетонной смеси: %s', exc)
+                mixes = []
+            select_mixes(rows, mixes, period['id'])
+    codes = {row['code'] for row in rows if row.get('code')}
     resources = fetch_resource_details([code for code in codes if code.startswith('1.')], period['id'])
     tables = []
-    for table in sorted({code.rsplit('-', 1)[0] for code in codes if not code.startswith('1.')}):
+    for table in sorted({code.rsplit('-', 1)[0] for code in codes if code.startswith('3.') or (not code.startswith('1.') and '-' in code)}):
         works = fetch_works_for_table(table, period['title'])
         matched = []
         for code in codes:

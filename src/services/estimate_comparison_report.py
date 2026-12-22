@@ -41,13 +41,18 @@ def flatten(value, prefix=''):
         return {prefix: value}
     result = {}
     for key, child in value.items():
+        if key in ('correction_note', 'correction_expression', 'winter_shared'):
+            continue
         result.update(flatten(child, ' / '.join(filter(None, [prefix, NAMES.get(key, key)]))))
     return result
 
 
 def factor_metrics(a, b):
-    ours, theirs = (flatten({key: value for key, value in (side.get('factors') or {}).items() if key != 'drivers'})
-                    for side in (a, b))
+    from .estimate_comparison import comparison_factors
+    if not a or not b:
+        return []
+    ours, theirs = (flatten({key: value for key, value in side.items() if key != 'drivers'})
+                    for side in comparison_factors(a, b))
     keys = sorted(ours.keys() | theirs.keys())
     return [(key, ours.get(key), theirs.get(key), metric(ours.get(key), theirs.get(key), exact=True)[2]) for key in keys]
 
@@ -182,7 +187,8 @@ def write(result, path):
     ordered = sorted(enumerate(result['rows']), key=lambda pair: (
         {'Подземная часть': 0, 'Надземная часть': 1, 'Автостоянка': 2}.get(building_part(pair[1]['generated'] or pair[1]['customer']), 3),
         (pair[1]['generated'] or pair[1]['customer']).get('scope') or '', pair[0]))
-    for _, row in ordered:
+    from .estimate_comparison import pits_after_slabs
+    for _, row in pits_after_slabs(ordered, lambda pair: pair[1]['generated'] or pair[1]['customer']):
         a, b = row['generated'] or {}, row['customer'] or {}
         ref = a or b
         part, scope, code, name = building_part(ref), ref.get('scope'), ref.get('code'), ref.get('name')
@@ -191,7 +197,7 @@ def write(result, path):
         q = metric(a.get('quantity'), b.get('quantity'))
         money = metric(a.get('total'), b.get('total'))
         factors = factor_metrics(a, b)
-        fs = worst([item[3] for item in factors])
+        fs = worst([item[3] for item in factors]) if factors else ('equal' if a and b else 'unknown')
         state = worst([q[2], money[2], fs]) if a and b else 'different'
         if a and b and (not result['priceBasisComparable'] or a.get('incomplete') or b.get('incomplete')):
             state = worst([state, 'unknown'])
@@ -201,8 +207,8 @@ def write(result, path):
         if not result['priceBasisComparable']:
             note.append(('Разница рассчитана по указанным суммам; сопоставимость периода и уровня цен не подтверждена'
                          if money[0] is not None else 'Сопоставимость периода и уровня цен не подтверждена'))
-        if not factors:
-            note.append('Коэффициенты не указаны')
+        if not factors and a and b:
+            note.append('Поправочные коэффициенты не указаны, для сравнения приняты равными 1')
         if a.get('incomplete'):
             note.append('Наша стоимость неполная' + ('; разница рассчитана по известной сумме' if money[0] is not None else ''))
         if b.get('incomplete'):
@@ -280,7 +286,7 @@ def write(result, path):
     summary.append(['Правила сравнения', 'Разница = застройщик − мы. Процент считается от абсолютного значения нашей позиции. При нашем нуле ненулевая разница превышает допуск.'])
     summary.append(['Стоимость', 'Разница сумм показывается независимо от периода цен. Если период или уровень цен не подтверждён, это отмечено у позиции. Известная стоимость — сумма доступных значений; отсутствующие суммы не заменяются нулями. Полнота указана отдельно.'])
     summary.append(['Цвета', 'Зелёный — совпадает. Жёлтый — отклонение до 3% включительно. Красный — свыше 3%, любое различие коэффициентов или позиция только с одной стороны. Серый — недостаточно данных.'])
-    summary.append(['Коэффициенты', 'Допуск 3% не применяется. Отсутствующий коэффициент не считается равным 1. Общий результат учитывает худшее из сравнений.'])
+    summary.append(['Коэффициенты', 'Допуск 3% не применяется. Отсутствующий поправочный или зимний коэффициент принимается равным 1. Общий результат учитывает худшее из сравнений.'])
     summary.append(['Наличие шифров', 'Наличие определяется по шифру внутри части здания независимо от сопоставления отдельных позиций. Один шифр может повторяться в нескольких конструкциях. В сводке шифры и позиции считаются отдельно.'])
     summary.append(['Как работать', 'На листе «Сравнение смет» отфильтруйте часть здания, наличие шифра и результат. Коэффициенты и состав стоимости раскрыты по показателям на отдельном листе. Ресурсы сравниваются внутри родительской работы.'])
     for r in range(end + 2, summary.max_row + 1):

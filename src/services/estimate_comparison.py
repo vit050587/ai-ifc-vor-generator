@@ -124,8 +124,9 @@ def package(record, children=(), *, legacy=False):
     unit, factor = unit_and_factor(record.get('unit'))
     quantity = quantity * factor if quantity is not None and factor is not None else None
     records = [record, *children]
-    total = known_sum(row.get('total') for row in records)
-    incomplete = any(row.get('incomplete', False) for row in records)
+    coverage = cost_coverage(records)
+    total = coverage['knownTotal']
+    incomplete = bool(coverage['partial'] or coverage['missing'])
     components = {}
     for key in ('labor', 'machines', 'materials', 'drivers', 'overhead', 'profit', 'driver_charges'):
         amounts = []
@@ -175,6 +176,10 @@ def package(record, children=(), *, legacy=False):
                              for item in record['merged_sources']]
         if len({item.get('group') for item in record['merged_sources'] if item.get('group')}) > 1:
             result['scope'] = ' > '.join([*(record.get('section_path') or []), 'Сводная позиция нескольких строк ВОР'])
+    path = record.get('section_path') or []
+    if len(path) == 4 and record.get('estimate_group'):
+        result['scope'] = ' > '.join(path)
+        result['estimateGroup'] = record['estimate_group']
     return result
 
 
@@ -194,8 +199,8 @@ def from_data(data, filename=''):
             row['estimate_parent_id'] = parents[0]['estimate_id']
     if not any('total' in row for row in rows if row.get('code')):
         raise ValueError('В документе нет стоимости позиций сметы. ВОР сравнивается отдельно от ЛСР.')
-    from .estimate_formulas import period_method
-    legacy = period_method(data.get('period')) == 216
+    from .estimate_formulas import separate_driver_charges
+    legacy = separate_driver_charges(data.get('period'))
     positions = [package(record, children, legacy=legacy) for record, children in _position_groups(rows) if record.get('code')]
     for position in positions:
         if not isinstance(position['source'], dict):
@@ -445,6 +450,17 @@ def read_xlsx(path, *, sheet_names=None):
                                                 if (m := re.match(r'^\s*Поправка\s*:\s*(.+?)\s*$', line, re.I))],
                             'source':{'file':Path(path).name, 'sheet':sheet.title, 'row':row_index,
                                       'quantityColumn':schema['quantity'] + 1, 'costColumn':schema['total'] + 1}}
+                if schema.get('revision'):
+                    from .estimate_revisions import describe
+                    position['revision'] = describe(schema, values, number, factor)
+                    if position['total'] is not None:
+                        position['total'] = position['total'].quantize(Decimal('0.01'))
+                    parent_no = (active or {}).get('revision', {}).get('number')
+                    child_no = str(position['revision']['number'] or '').replace(',', '.').strip()
+                    if (code.startswith('1.') and parent_no is not None
+                            and re.fullmatch(re.escape(str(parent_no).strip()) + r'\.\d+', child_no)):
+                        active['resources'].append(position)
+                        continue
                 if block_layout and code.startswith('1.') and active is not None:
                     position['printed_native'] = True
                     position['factors'] = {'material': {'correction': cell('correction'), 'index': cell('index'),
@@ -482,6 +498,11 @@ def read_xlsx(path, *, sheet_names=None):
                 position['scope'] += ' > ' + element[1]
                 position['elementEvidence'] = f"Связь с элементом по объёму и строке бетонирования {parent['code']} (стр. {parent['source']['row']}); проверьте."
         for position in positions:
+            if position.get('revision') and position['resources']:
+                # Numbered resources in a change statement have their own additive cost.
+                coverage = cost_coverage([position, *position['resources']])
+                position['total'] = coverage['knownTotal']
+                position['incomplete'] = bool(coverage['missing'])
             position['directComponents'] = dict(position['components'])
             if position['resources'] and not position.get('hasFooter'):
                 # A top-row total can already include its resources; absent
@@ -530,6 +551,9 @@ def _compatible(a, b):
     # An unassigned position cannot borrow a known building part from its peer.
     if building_part(a) != building_part(b):
         return False
+    if (mapping.detect_kind(a.get('scope') or '') == 'crane_foundation') != (
+            mapping.detect_kind(b.get('scope') or '') == 'crane_foundation'):
+        return False
     left_method = detect({'Name': a.get('scope', '') + ' ' + a['name']})
     right_method = detect({'Name': b.get('scope', '') + ' ' + b['name']})
     if left_method in ('monolithic', 'precast') and right_method in ('monolithic', 'precast') and left_method != right_method:
@@ -546,7 +570,7 @@ def _compatible(a, b):
 
 def building_part(position):
     text = str(position.get('scope') or '') + ' ' + str(position.get('name') or '')
-    part = mapping.detect_part(text)
+    part = mapping.detect_part(position.get('scope')) or mapping.detect_part(text)
     if part is None:
         match = re.search(r'\b(ниже|выше)\s+отм(?:етки)?\.?\s*[+−-]?0[.,]0+\b', text, re.I)
         if match:
@@ -565,8 +589,10 @@ def _aggregate(positions):
         if len(members) == 1:
             result.append(members[0]); continue
         record = dict(members[0])
-        for field in ('total', 'quantity', 'baseTotal'): record[field] = known_sum(row.get(field) for row in members)
-        record['incomplete'] = any(row.get('incomplete') for row in members)
+        for field in ('quantity', 'baseTotal'): record[field] = known_sum(row.get(field) for row in members)
+        coverage = cost_coverage(members)
+        record['total'] = coverage['knownTotal']
+        record['incomplete'] = bool(coverage['partial'] or coverage['missing'])
         record['source'] = {'positions':[row['source'] for row in members]}
         record['vorSources'] = list(dict.fromkeys(source for row in members for source in row.get('vorSources', [])))
         record['vorRows'] = [source for row in members for source in row.get('vorRows', [])]
@@ -615,14 +641,16 @@ def compare_documents(generated, customer):
         else:
             qg, qc, tg, tc = (number(v) for v in (a['quantity'], b['quantity'], a['total'], b['total']))
             # Coefficients can be compared even when money or its price basis is missing.
-            for key in (set(a['factors']) & set(b['factors'])) - {'drivers'}:
-                ag, bc = a['factors'][key], b['factors'][key]
+            fa, fb = comparison_factors(a, b)
+            for key in (fa.keys() & fb.keys()) - {'drivers'}:
+                ag, bc = fa[key], fb[key]
                 if _canonical_factors(ag) != _canonical_factors(bc):
                     result['factorDifferences'][key] = {'generated': ag, 'customer': bc}
             for field in ('components', 'factors'):
                 for key in (set(a[field]) | set(b[field])) - {'drivers'}:
                     for side, position in (('generated', a), ('customer', b)):
-                        if position[field].get(key) is None:
+                        values = position[field] if field != 'factors' else (fa if side == 'generated' else fb)
+                        if values.get(key) is None:
                             result['missingDetails'].append({'side':side, 'field':field, 'key':key})
             result['quantityDifference'] = qc-qg if qc is not None and qg is not None else None
             # Show the arithmetic difference of declared amounts even when their
@@ -678,6 +706,27 @@ def compare_documents(generated, customer):
                        and not any(p.get('incomplete') for p in [*ours,*theirs]) else None}}
 
 
+COEFFICIENTS = ('correction', 'base_winter', 'current_winter', 'winter_base', 'winter_current')
+
+
+def comparison_factors(left, right):
+    # Identity applies only to multipliers, never to price indices or percentage rates.
+    a, b = (dict(side.get('factors') or {}) for side in (left, right))
+    def fill(x, y):
+        for key in COEFFICIENTS:
+            if key in x or key in y:
+                for side in (x, y):
+                    if side.get(key) in (None, ''):
+                        side[key] = 1
+    fill(a, b)
+    for key in ('labor', 'machines', 'materials', 'material'):
+        if isinstance(a.get(key), dict) or isinstance(b.get(key), dict):
+            if all(isinstance(side.get(key), dict) or side.get(key) is None for side in (a, b)):
+                a[key], b[key] = dict(a.get(key) or {}), dict(b.get(key) or {})
+                fill(a[key], b[key])
+    return a, b
+
+
 def _canonical_factors(value):
     if isinstance(value, dict): return {key:_canonical_factors(v) for key,v in value.items() if v is not None and key not in ('correction_expression', 'correction_note', 'correction_source', 'winter_shared')}
     if isinstance(value, list): return sorted((_canonical_factors(v) for v in value), key=lambda v:json.dumps(v,sort_keys=True))
@@ -720,8 +769,8 @@ def _customer_digest(path):
 
 def _parser_digest():
     from .works_comparison import units
-    from . import estimate_export
-    return _customer_digest(__file__) + _customer_digest(units.__file__) + _customer_digest(estimate_export.__file__)
+    from . import estimate_export, estimate_revisions
+    return _customer_digest(estimate_revisions.__file__) + _customer_digest(__file__) + _customer_digest(units.__file__) + _customer_digest(estimate_export.__file__)
 
 
 def _save_customer_cache(folder, source, document):
@@ -760,6 +809,8 @@ def _element_group(position):
             return 'landing', 'Лестничные площадки'
         if re.search(r'лестничн\w*\s+марш|марш\w*\s+лестниц', text):
             return 'flight', 'Лестничные марши'
+        if mapping.detect_kind(text) == 'crane_foundation':
+            return 'crane_foundation', 'Фундамент под башенный кран'
         if re.search(r'ростверк|свайн\w*\s+фундамент|фундамент', text):
             return 'foundation', 'Фундаменты'
         kind = mapping.detect_kind(text)
@@ -769,10 +820,42 @@ def _element_group(position):
                 'stair': ('stair', 'Лестницы')}.get(kind)
     if re.match(r'^3\.5-', str(position.get('code') or '')) and re.search(r'(?:погружени|испытани)\w*[^.;]{0,80}сва[йияе]', position.get('name') or '', re.I):
         return 'pile', 'Сваи'
-    for heading in reversed(str(position.get('scope') or '').split(' > ')[1:]):
+    if position.get('scope'):
+        group = position['scope'].split(' > ')[-1]
+        if group.startswith(('Стены толщиной', 'Балки сечением')):
+            return ('wall' if group.startswith('Стены') else 'beam', group)
+    for heading in reversed(str(position.get('scope') or '').split(' > ')):
         if kind := classify(heading):
+            if kind[0] == 'stair':
+                work = classify(position.get('name') or '')
+                if work and work[0] == 'flight':
+                    return work
             return kind
     return classify(position.get('name') or '')
+
+
+def _height_variant(position):
+    # Only the building height may differ. Keep method, thickness and other restrictions.
+    if not re.fullmatch(r'3\.6-\d+-\d+', str(position.get('code'))):
+        return None
+    title = norm(position.get('name'))
+    match = re.search(r' при высоте здания (?:(?:более|свыше) [\d.,]+ )?до [\d.,]+ м$', title)
+    return title[:match.start()] if match else None
+
+
+def pits_after_slabs(rows, position):
+    last, pits = {}, {}
+    for i, row in enumerate(rows):
+        item = position(row) or {}
+        path = str(item.get('scope') or '').split(' > ')
+        key = (building_part(item), tuple(path[:-1]))
+        if re.search(r'\bприям', path[-1], re.I):
+            pits.setdefault(key, []).append(i)
+        elif re.search(r'фундаментн\w*\s+плит', ' '.join(path[-2:]), re.I):
+            last[key] = i
+    moves = {last[k]: indices for k, indices in pits.items() if k in last}
+    skip = {i for indices in moves.values() for i in indices}
+    return [rows[j] for i in range(len(rows)) if i not in skip for j in (i, *moves.get(i, []))]
 
 
 def _interactive_rows(result):
@@ -794,32 +877,57 @@ def _interactive_rows(result):
         else:
             rows.append(row)
     grouped, consumed = [], set()
+    buckets, height_buckets, bars = {}, {}, {}
     for i, row in enumerate(rows):
-        if i in consumed or not row['generated']:
+        position = row['generated'] or row['customer']
+        element = _element_group(position)
+        part = building_part(position)
+        if not element or part == 'Часть здания не указана':
             continue
-        left = row['generated']
-        element = _element_group(left)
-        if not element:
+        key = (position['unit'], part, element)
+        buckets.setdefault((norm(position['code']), *key), []).append((i, row))
+        if mapping.is_bar_installation(position.get('name')):
+            bars.setdefault(('bars', *key), []).append((i, row))
+        if variant := _height_variant(position):
+            height_buckets.setdefault((variant, *key), []).append((i, row))
+    # Reserve exact codes first, including customer titles with additional specifications.
+    for key, candidates in [*buckets.items(), *height_buckets.items(),
+                            *bars.items()]:
+        if any(i in consumed for i, _ in candidates):
             continue
-        key = norm(left['code']), left['unit'], building_part(left), element[0]
-        candidates = [(j, r) for j, r in enumerate(rows) if j not in consumed and
-                      (p := r['generated'] or r['customer']) and
-                      (norm(p['code']), p['unit'], building_part(p), (_element_group(p) or (None,))[0]) == key]
+        element = key[3]
         left_rows = [r['generated'] for _, r in candidates if r['generated']]
         right_rows = [r['customer'] for _, r in candidates if r['customer']]
-        if not right_rows or not any(r['generated'] is None or r['customer'] is None for _, r in candidates) or key[2] == 'Часть здания не указана':
+        if not left_rows or not right_rows:
             continue
+        if not any(r['generated'] is None or r['customer'] is None for _, r in candidates):
+            continue
+        # Multiple price bands on one side cannot be allocated by total volume.
+        if any(len({item['code'] for item in side}) > 1 for side in (left_rows, right_rows)):
+            continue
+        codes = {left_rows[0]['code'], right_rows[0]['code']}
+        missing_rate = 'ВОР: стержни' in codes and len(codes) == 2
+        if key[0] == 'bars' and not missing_rate:
+            continue
+        variant = len(codes) == 2 and not missing_rate
         def combine(items):
             if len(items) == 1:
                 return items[0]
             copies = [dict(item, scope=key[2], name=items[0]['name']) for item in items]
             merged = _aggregate(copies)[0]
-            merged['scope'] = key[2] + ' > ' + element[1]
+            if merged['quantity'] is None:
+                known = [number(item.get('quantity')) for item in items if number(item.get('quantity')) is not None]
+                if known:
+                    merged['quantity'] = sum(known)
+                    merged['incomplete'] = True
+                    merged['partialQuantity'] = True
+            paths = {tuple((item.get('scope') or '').split(' > ')[:3]) for item in items}
+            merged['scope'] = ' > '.join(next(iter(paths))) if len(paths) == 1 else key[2] + ' > ' + element[1]
             merged['members'] = [{'scope': item.get('scope'), 'name': item.get('name'),
                                   'quantity': item.get('quantity'), 'unit': item.get('unit'),
                                   'total': item.get('total'), 'source': item.get('source')} for item in items]
             return merged
-        grouped.append({'a': combine(left_rows), 'b': combine(right_rows), 'grouped': len(left_rows) > 1 or len(right_rows) > 1, 'elementLabel': element[1]})
+        grouped.append({'a': combine(left_rows), 'b': combine(right_rows), 'grouped': len(left_rows) > 1 or len(right_rows) > 1, 'elementLabel': element[1], 'heightVariant': variant, 'missingRate': missing_rate})
         consumed.update(j for j, _ in candidates)
     def same_rate(a, b):
         return (a and b and norm(a['code']) == norm(b['code']) and a['unit'] == b['unit']
@@ -945,7 +1053,33 @@ def _interactive_rows(result):
     return grouped
 
 
-def _place_customer_rows(rows, generated_side):
+def _cold_joint_scope(position, works):
+    """Distinguish waterstops in cast concrete from ordinary panel joint seals."""
+    name = norm(position.get('name'))
+    if not re.search(r'шв|шов|стык', name) or re.search(r'деформацион', name):
+        return None
+    profiles = ' '.join(norm(r.get('name')) for r in position.get('resources') or [])
+    if not (re.search(r'холодн\w*[^.;]{0,20}(?:шов|шв)', name) or
+            ('герметизац' in name and re.search(r'набухающ|гидрофильн|бентонитов', profiles))):
+        return None
+    scope = norm(position.get('scope'))
+    if mapping.detect_part(scope) != 'underground':
+        return None
+    heading = scope.split(' > ')[-1]
+    if 'фундаментн' in heading and 'плит' in heading:
+        direction = 'горизонтальн'
+    elif re.search(r'\bстен[ыа]?\b', heading):
+        direction = 'вертикальн'
+    else:
+        return None
+    from .vor_generation import template
+    for work in works if works is not None else template.parse_template():
+        if (work.kind == 'work' and work.part == 'underground' and direction in norm(work.subsection)
+                and 'гидроизоляц' in norm(work.subsection) and 'холодн' in norm(work.name) and 'шв' in norm(work.name)):
+            return ' > '.join((work.part_text, work.section, work.subsection))
+
+
+def _place_customer_rows(rows, generated_side, works=None):
     """Use established matches to place unmatched rows without changing their source scope."""
     customer_side = 'b' if generated_side == 'a' else 'a'
     paths = {}
@@ -959,6 +1093,10 @@ def _place_customer_rows(rows, generated_side):
     for row in rows:
         customer = row.get(customer_side)
         if row.get(generated_side) or not customer:
+            continue
+        cold_joint = _cold_joint_scope(customer, works)
+        if cold_joint:
+            row['displayScope'] = cold_joint
             continue
         candidates = paths.get(customer.get('scope'), set())
         name = norm(customer.get('name'))
@@ -1020,6 +1158,56 @@ def check_customer_resources(document, folder):
         return {'status': 'unavailable', 'message': 'Не удалось получить состав расценок из цифрового сборника.'}
 
 
+def _template_order(works=None):
+    """Rank estimate operations by the first corresponding work in the KR template."""
+    from .vor_generation import template
+    from .vor_generation.rates import category
+    ranks = {}
+    for item in works if works is not None else template.parse_template():
+        if item.kind != 'work':
+            continue
+        operation = category(item.name)
+        if operation in ('other', 'count'):
+            continue
+        for part in (item.part, None):
+            ranks.setdefault((part, item.element_kind, operation), item.index)
+
+    def rank(position):
+        scope = position.get('scope') or ''
+        name = norm(position.get('name'))
+        kind = next((k for heading in reversed(scope.split(' > '))
+                     if (k := mapping.detect_kind(heading))), None) or mapping.detect_kind(name)
+        if kind == 'crane_foundation':
+            kind = 'foundation_slab'
+        part = mapping.detect_part(scope)
+        # «Установка арматурных изделий ... в опалубку» is reinforcement.
+        operation = category(re.split(r'\s+в\s+опалуб', name, maxsplit=1)[0])
+        if re.match(r'устройство (?:монолитных )?железобетонных балок', name):
+            operation = 'concrete'
+        if operation == 'curing':
+            operation, offset = 'concrete', 1
+        else:
+            offset = int(operation == 'formwork' and name.startswith(('демонтаж', 'разборка', 'снятие')))
+        index = ranks.get((part, kind, operation)) or ranks.get((None, kind, operation))
+        return 2 * index + offset if index else None
+
+    return rank
+
+
+def _reverse_pair(row):
+    """Reverse display sides without matching the same construction groups again."""
+    sides = {'a': 'b', 'b': 'a'}
+    result = dict(row, a=row['b'], b=row['a'])
+    if row.get('status') in ('only_generated', 'only_customer'):
+        result['status'] = 'only_customer' if row['status'] == 'only_generated' else 'only_generated'
+    if row.get('possibleWorks'):
+        result['possibleWorks'] = [dict(item, side=sides[item['side']]) for item in row['possibleWorks']]
+    if row.get('relatedResource'):
+        resource = row['relatedResource']
+        result['relatedResource'] = dict(resource, side=sides[resource['side']])
+    return result
+
+
 def _interactive_report(folder, customer_path=None, customer_name=None):
     """Prepare available estimate pairs for the interactive report."""
     folder = Path(folder)
@@ -1075,17 +1263,102 @@ def _interactive_report(folder, customer_path=None, customer_name=None):
                                           'missing': len(values) - len(known),
                                           'partial': sum(bool(p.get('incomplete')) for p in positions)})
     pairs = {}
+    from .vor_generation import template
+    works = template.parse_template()
+    rank = _template_order(works)
     for left, first in documents.items():
         for right, second in documents.items():
             if left == right:
                 continue
+            # Customer headings may be less specific than IFC groups. Keep the
+            # generated hierarchy authoritative regardless of the selected column.
+            if left == 'b' and any(p.get('estimateGroup') for p in second['positions']):
+                pairs[f'{left}:{right}'] = [_reverse_pair(row) for row in pairs[f'{right}:{left}']]
+                continue
             result = compare_documents(first, second)
             pairs[f'{left}:{right}'] = _interactive_rows(result)
             if 'b' in (left, right) and ({left, right} & {'a', 'c'}):
-                _place_customer_rows(pairs[f'{left}:{right}'], 'b' if left == 'b' else 'a')
-    return {'names': names, 'pairs': pairs, 'totals': totals, 'fingerprints': fingerprints, 'resourceCheck': resource_check,
+                _place_customer_rows(pairs[f'{left}:{right}'], 'b' if left == 'b' else 'a', works)
+            key = f'{left}:{right}'
+            pairs[key] = pits_after_slabs(pairs[key], lambda row: (row['b'] or row['a']) if left == 'b' else (row['a'] or row['b']))
+            for row in pairs[key]:
+                position = (row['b'] or row['a']) if left == 'b' else (row['a'] or row['b'])
+                if (order := rank(position)) is not None:
+                    row['templateOrder'] = order
+    from .estimate_revisions import price_check
+    check = price_check(documents['b']['positions']) if 'b' in documents else None
+    return {'priceCheck': check, 'names': names, 'pairs': pairs, 'totals': totals, 'fingerprints': fingerprints, 'resourceCheck': resource_check,
             'unselected': {key: doc.get('unselected', []) for key, doc in documents.items()},
             'periods': {key: doc.get('period') for key, doc in documents.items()}}
+
+
+def _pdf_vor_index(folder):
+    """Use source rows, never LLM summaries, as quotations."""
+    path = Path(folder) / 'ВОР_заказчика_разбор.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if data.get('status') != 'ready' or data.get('parser') not in ('legacy', 'deterministic'):
+        return {}
+    index = {}
+    for fact in data.get('facts', []):
+        page, pos = str(fact.get('page') or ''), str(fact.get('pos') or '').strip()
+        unit, factor = unit_and_factor(fact.get('unit'))
+        quantity = number(fact.get('volume_now'))
+        if not (page.isdigit() and pos and factor and quantity and fact.get('name')):
+            continue
+        key = (page, pos, unit, quantity * factor)
+        # A page may repeat position numbers in multiple sections.
+        index[key] = None if key in index else dict(page=int(page), position=pos, quote=fact['name'],
+                                                   quantity=str(quantity * factor), unit=unit)
+    return index
+
+
+def _pdf_vor_refs(row, index):
+    refs = []
+    unit, factor = unit_and_factor(row.get('unit'))
+    if not factor or not index:
+        return refs
+    for qty, page, pos in re.findall(r'([\d.,]+)\s*\[стр\.\s*(\d+),\s*поз\.\s*([^\]]+)\]',
+                                     row.get('customerCalculation') or ''):
+        value = number(qty)
+        ref = index.get((page, pos.strip(), unit, value * factor)) if value else None
+        if not ref:
+            return []
+        refs.append(ref)
+    total = number(row.get('customerQuantity'))
+    if total is None or sum(Decimal(ref['quantity']) for ref in refs) != total * factor:
+        return []
+    return refs
+
+
+def vor_evidence(folder):
+    """Expose aggregate VOR work pairs only, never add section duplicates."""
+    from .final_report import load_snapshot
+    try:
+        snapshot = load_snapshot(folder)
+    except (ValueError, OSError):
+        return []
+    rows = snapshot.get('comparisonRows', [])
+    count = snapshot.get('overallCount')
+    if count is None:  # Older snapshots append per-section rows without a boundary.
+        count = next((i for i, row in enumerate(rows) if row.get('sectionPartial')
+                      or row.get('sectionUnassigned') or row.get('sections') != rows[0].get('sections')), len(rows))
+    result = []
+    pdf_index = _pdf_vor_index(folder)
+    for row in rows[:count]:
+        if row.get('kind') != 'work':
+            continue
+        record = {'unit': row.get('unit'), 'work': row.get('work')}
+        for side in ('customer', 'generated'):
+            record[side + 'Code'] = (row.get(side + 'Rates') or {}).get('code')
+            for field in ('Quantity', 'Calculation', 'VolumeSource', 'Work'):
+                record[side + field] = row.get(side + field)
+        record['pdfRows'] = _pdf_vor_refs(row, pdf_index)
+        if record['generatedCode'] or record['customerCode']:
+            result.append(record)
+    return result
 
 
 def interactive_report(folder, customer_path=None, customer_name=None):
@@ -1096,11 +1369,15 @@ def interactive_report(folder, customer_path=None, customer_name=None):
     from .vor_generation.formation_cache import digest, session_lock
     folder = Path(folder)
     paths = [folder / name for name in ('Смета_данные_selected.json', 'Смета_данные_current.json', 'Смета_по_перечню_данные.json')]
+    from .final_report import SNAPSHOT
+    paths.extend([folder / SNAPSHOT, folder / 'ВОР_заказчика_разбор.json'])
     paths += sorted(folder.glob('Смета_периоды_*.xlsx'))
-    paths += [Path(__file__)]
+    paths += [Path(__file__), Path(__file__).with_name('estimate_revisions.py')]
     from .works_comparison import units
     paths.append(Path(units.__file__))
     paths.append(Path(__file__).with_name('estimate_export.py'))
+    from .vor_generation import template, rates
+    paths.extend([Path(template.DEFAULT_TEMPLATE_PATH), Path(template.__file__), Path(rates.__file__), Path(mapping.__file__)])
     if customer_path:
         paths.append(Path(customer_path))
     cache = folder / '.estimate_interactive_report.json'
@@ -1115,6 +1392,7 @@ def interactive_report(folder, customer_path=None, customer_name=None):
         except (OSError, ValueError, KeyError, TypeError):
             pass
         report = _interactive_report(folder, customer_path, customer_name)
+        report['vorEvidence'] = vor_evidence(folder)
         temp = cache.with_name(cache.name + '.' + uuid.uuid4().hex + '.tmp')
         try:
             temp.write_text(json.dumps({'key': key, 'report': report}, ensure_ascii=False, default=str), encoding='utf-8')

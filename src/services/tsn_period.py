@@ -33,7 +33,22 @@ def catalog_addition(index):
         return None
 
 
-def pdf_indexes(stream, additions=None):
+def document_role(title):
+    """Recognize a section heading without treating generic project cover text as a type."""
+    text = ' '.join(title[:3000].lower().split())
+    patterns = {
+        'vor': r'ведомость объ[её]мов (?:строительных )?работ',
+        'estimate': r'локальн(?:ая смета|ый сметный расч[её]т)',
+        'pos': r'проект организации строительства',
+        'pz': r'пояснительная записка',
+        'pd': r'(?:конструктивные|архитектурные) решения.{0,80}текстовая часть',
+        'drawing': r'план (?:\d+[- ]?(?:го )?этажа|типового этажа|фундаментов|перекрыти[яй])',
+    }
+    matches = [role for role, pattern in patterns.items() if re.search(pattern, text)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def pdf_indexes(stream, additions=None, roles=None):
     # Werkzeug spools multipart uploads to seekable files. Reuse that descriptor
     # rather than copying the PDF into RAM or sharing the HTTP process's GIL.
     if isinstance(stream, tempfile.SpooledTemporaryFile):
@@ -43,9 +58,11 @@ def pdf_indexes(stream, additions=None):
                 cwd=Path(__file__).resolve().parents[2], stdin=stream,
                 stdout=subprocess.PIPE, check=True, timeout=3600,
             )
-        found, extra = json.loads(result.stdout)
+        found, extra, role = json.loads(result.stdout)
     else:
-        found, extra = _read_indexes(stream)
+        found, extra, role = _read_indexes(stream)
+    if roles is not None and role:
+        roles.add(role)
     if additions is not None:
         additions.update(extra)
     return set(found)
@@ -54,13 +71,17 @@ def pdf_indexes(stream, additions=None):
 def _read_indexes(stream):
     import pdfplumber
     found, extra = set(), set()
+    role = None
     with pdfplumber.open(stream, pages=range(1, 31)) as book:
         for page in book.pages:
-            periods, additions = document_period(page.extract_text() or '')
+            text = page.extract_text() or ''
+            if page.page_number <= 2 and not role:
+                role = document_role(text)
+            periods, additions = document_period(text)
             found.update(periods)
             extra.update(additions)
             page.close()
-    return sorted(found), sorted(extra)
+    return sorted(found), sorted(extra), role
 
 
 def estimate_parameters(stream, filename):

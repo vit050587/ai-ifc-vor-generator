@@ -24,10 +24,12 @@ class SessionFile(CamelModel):
     path: str
     filename: str
     size: int
+    modified_at: Optional[float] = None
     download_url: Optional[str] = None
 
 
 class SessionFull(CamelModel):
+    check_status: Optional[str] = None
     source_files: Dict[str, str] = {}
     title: str = ""
     project_address: Optional[str] = None
@@ -157,6 +159,8 @@ class PreviewResponse(CamelModel):
 
 
 class RestoreResponse(CamelModel):
+    check_status: Optional[str] = None
+    source_files: Dict[str, str] = {}
     session_type: str = "processing"
     session_id: str
     status: str

@@ -40,7 +40,7 @@ def load(folder):
 
 def save(folder, row_id, reason, decision, comment=None):
     if reason not in REASONS or decision not in DECISIONS:
-        raise ValueError('Выберите причину и решение экспертизы из списка')
+        raise ValueError('Выберите причину и решение эксперта из списка')
     if comment is not None and (not isinstance(comment, str) or len(comment) > 10000):
         raise ValueError('Комментарий эксперта должен быть текстом до 10000 символов')
     with formation_cache.vor_lock(folder):
@@ -55,8 +55,8 @@ def save(folder, row_id, reason, decision, comment=None):
         return reviews[row_id]
 
 
-STATUS = {'matched':'Совпало', 'copied':'Совпало, скопировано из ВОР проекта', 'tolerance':'В допуске', 'different':'Отклонение',
-          'expert':'Только у экспертизы', 'customer':'Только в ВОР проекта', 'empty':'Нет данных',
+STATUS = {'matched':'Совпало', 'copied':'Совпало, скопировано из ВОР проекта', 'tolerance':'В допуске', 'different':'Отклонение', 'resources':'Отличие ресурсов',
+          'expert':'Только в расчёте', 'customer':'Только в ВОР проекта', 'empty':'Нет данных',
           'unassigned':'Без разбивки'}
 DEFAULT_TOLERANCES = {'concrete':3, 'formwork':3, 'rebar':3, 'pieces':0, 'other':3}
 
@@ -102,9 +102,14 @@ def inline_single_resources(rows):
     for row in rows:
         resources = children.get(row.get('reviewId'), []) if row.get('kind') == 'work' else []
         if resources and row.get('customerQuantity') is not None and row.get('generatedQuantity') is not None:
+            # Compare paired resources separately from the work's geometry.
+            if (all(any(r.get(side + 'Quantity') for r in resources) for side in ('customer', 'generated'))
+                    and any(bool(r.get('customerQuantity')) != bool(r.get('generatedQuantity'))
+                            or (r.get('parameterComparison') or {}).get('status') == 'mismatch' for r in resources)):
+                row = dict(row, resourceDifference=True)
             difference = concrete_difference(resources)
             if 'Проверить расхождение свойств IFC' in (row.get('generatedVolumeSource') or ''):
-                difference = (difference + ' В IFC расходятся характеристики бетона. См. обоснование экспертизы.').strip()
+                difference = (difference + ' В IFC расходятся характеристики бетона. См. обоснование расчёта.').strip()
             if difference:
                 row = dict(row, concreteDifference=difference)
         if len(resources) == 2 and row.get('concreteDifference'):
@@ -130,14 +135,14 @@ def inline_single_resources(rows):
             name = child.get('work') or child.get('generatedWork') or child.get('customerWork') or ''
             project, model = child.get('customerWork'), child.get('generatedWork')
             if project and model and project.strip() != model.strip():
-                name = f'{project} (проект), {model} (экспертиза)'
+                name = f'{project} (проект), {model} (расчёт)'
             detail = ''
             if (child.get('unit') != row.get('unit') or
                     any(child.get(side + 'Quantity') != row.get(side + 'Quantity') for side in ('customer', 'generated'))):
                 def amount(side):
                     value = child.get(side + 'Quantity')
                     return 'нет данных' if value is None else f'{value:.12g}'.replace('.', ',') + (f' {child["unit"]}' if child.get('unit') else '')
-                detail = f' (проект: {amount("customer")}; экспертиза: {amount("generated")})'
+                detail = f' (проект: {amount("customer")}; расчёт: {amount("generated")})'
             row['work'] = f'{row.get("work") or row.get("generatedWork") or row.get("customerWork")}. Ресурс: {name}{detail}'
             row['inlineResource'] = child
             removed.add(child['reviewId'])
@@ -186,9 +191,12 @@ def row_state(row, tolerances):
     if row.get('rebarTotalMismatch'):
         return 'different'
     state = quantity_state(row, tolerances)
-    if state in ('matched','tolerance') and ((row.get('parameterComparison') or {}).get('status') in ('mismatch','missing_data')
-                               or row.get('status') == 'group_composition_difference' or row.get('sectionResourceDifference') or row.get('pileMarkDifference') or row.get('concreteDifference')):
-        return 'different'
+    if state in ('matched', 'tolerance'):
+        if row.get('resourceDifference') or row.get('sectionResourceDifference') or row.get('concreteDifference'):
+            return 'resources'
+        if ((row.get('parameterComparison') or {}).get('status') in ('mismatch', 'missing_data')
+                or row.get('status') == 'group_composition_difference' or row.get('pileMarkDifference')):
+            return 'different'
     if state == 'matched' and row.get('sectionPartial'):
         return 'tolerance'
     if state == 'matched' and (row.get('copiedFromVor') or _copied_bars(row)):
@@ -233,7 +241,7 @@ def deviation_reason(row, tolerances):
     if state == 'unassigned':
         return 'Секция не определена; объёмы не сравниваются'
     if row.get('sectionPartial'):
-        reasons.append('Часть элементов группы не распределена по секциям; объём экспертизы неполный')
+        reasons.append('Часть элементов группы не распределена по секциям; расчётный объём неполный')
     if row.get('sectionCounterpartUnassigned'):
         reasons.append('На другой стороне есть объёмы без указания секции')
     if state in ('empty','customer','expert'):
@@ -247,15 +255,15 @@ def deviation_reason(row, tolerances):
         reasons.append(source[source.index(marker):] if marker else 'Проверка марки бетона по ПОС, ПД и ПЗ не подтверждена; сформируйте ВОР повторно')
     if row.get('status') == 'group_composition_difference':
         reasons.append(row.get('groupDifference') or group_difference(row))
-    if row.get('sectionResourceDifference'):
+    if row.get('sectionResourceDifference') or (row.get('resourceDifference') and not row.get('concreteDifference')):
         reasons.append('Различается состав или параметры ресурсов')
     parameters = row.get('parameterComparison') or {}
     status = parameters.get('status')
     if status in ('mismatch', 'missing_data'):
-        details = [f"{item['label']}: в проекте — {item.get('customer') or 'не указано'}, у экспертизы — {item.get('generated') or 'не указано'}"
+        details = [f"{item['label']}: в проекте — {item.get('customer') or 'не указано'}, в расчёте — {item.get('generated') or 'не указано'}"
                    for item in parameters.get('differences', [])]
         details.extend(f"{label}: в проекте — не указано" for label in parameters.get('missingCustomer', []))
-        details.extend(f"{label}: у экспертизы — не указано" for label in parameters.get('missingGenerated', []))
+        details.extend(f"{label}: в расчёте — не указано" for label in parameters.get('missingGenerated', []))
         reasons.append('Сметные параметры: ' + '; '.join(details) if details else 'Сметные параметры не совпадают или не заполнены')
     if (row.get('groupDifference') or row.get('concreteDifference') or status in ('mismatch','missing_data')) and state in ('matched', 'tolerance'):
         reasons.insert(0, 'Объём совпадает' if state == 'matched' else 'Объём в допуске')
@@ -375,16 +383,16 @@ def export(folder, row_ids, tolerances, show_empty=False):
     sheet = book.active
     sheet.title = 'Сравнение ВОР'
     sheet.sheet_view.showGridLines = False
-    sheet.append(['Сравнение ВОР: проект → экспертиза'])
+    sheet.append(['Сравнение ВОР: проект → расчёт'])
     sheet.merge_cells('A1:O1')
     labels = {'concrete':'Бетон','formwork':'Опалубка','rebar':'Арматура','pieces':'Штучные','other':'Прочее'}
     sheet.append(['Допуски: ' + '; '.join(f'{labels[k]} {v:g}%' for k,v in tolerances.items())])
     sheet.merge_cells('A2:O2')
-    sheet.append(['Разность = экспертиза − проект. Выгружены строки по текущим фильтрам окна.'])
+    sheet.append(['Разность = расчёт − проект. Выгружены строки по текущим фильтрам окна.'])
     sheet.merge_cells('A3:O3')
-    headers = ['Секции','№ п/п','Позиция типового ВОР','Ед. проекта','Ед. экспертизы',
-               'Объём проекта','Объём экспертизы','Δ абс.','Δ, %','Статус','Причина отклонения','Комментарий эксперта',
-               'Решение экспертизы','Обоснование проекта','Обоснование экспертизы']
+    headers = ['Секции','№ п/п','Позиция типового ВОР','Ед. проекта','Ед. расчёта',
+               'Объём проекта','Расчётный объём','Δ абс.','Δ, %','Статус','Причина отклонения','Комментарий эксперта',
+               'Решение эксперта','Обоснование проекта','Обоснование расчёта']
     sheet.append(headers)
     selected = set(row_ids)
     allowed = {row['reviewId'] for row in report_rows(rows.values())}
@@ -494,7 +502,7 @@ def load_snapshot(folder):
 
 
 EXPLANATION = ('Сравнение: часть здания → раздел → подраздел → объект → номер подпункта. '
-               'Разность = экспертиза − проект; процент — относительно объёма проекта. '
+               'Разность = расчёт − проект; процент — относительно объёма проекта. '
                'Точное равенство объёмов — «Совпало», расхождение в пределах процентного допуска — «В допуске», включая оценочные объёмы. '
                'Различия сметных параметров и состава группы проверяются отдельно. '
                'Строки без ненулевых объёмов считаются пустыми.')
@@ -557,6 +565,30 @@ def prepare_rows(rows):
     for r in rows:
         if r.get('kind') == 'work' and re.fullmatch(r'\d+', str(r.get('code') or '')):
             owners.setdefault((tuple(r.get(k) or '' for k in fields), str(r.get('code'))), []).append(r)
+    # Keep disputed reinforcement and its diameters together without splitting other works by floor.
+    disputed = {}
+    for key, works in owners.items():
+        if len(works) != 1:
+            continue
+        work = works[0]
+        heading = work['displayGroup']
+        note = work.get('customerVolumeSource') or ''
+        if not (heading.startswith('Стены толщиной') and 'по диаметрам' in note.lower()
+                and mapping.is_bar_installation(work.get('work') or work.get('customerWork') or '')):
+            continue
+        context = work.get('elementGroup') or ''
+        floors = set(re.findall(r'\bстены\s+(\d+)(?:-?го)?\s+этажа\b', context, re.I))
+        if len(floors) == 1:
+            floor = floors.pop()
+            disputed[key] = heading.replace('Стены ', f'Стены {floor}-го этажа ', 1)
+    if disputed:
+        for row in rows:
+            key = (tuple(row.get(k) or '' for k in fields), re.split(r'[.,]', str(row.get('code')))[0])
+            if key in disputed:
+                row['displayGroup'] = disputed[key]
+
+    beam_priority = {'formwork': 0, 'rebar': 1, 'concrete': 2}
+
     def work_order(row):
         code = tuple(int(n) for n in re.findall(r'\d+', str(row.get('code') or ''))) or (float('inf'),)
         scope = tuple(row.get(k) or '' for k in fields)
@@ -569,6 +601,8 @@ def prepare_rows(rows):
                 or row.get('parentWork') or row.get('work') or row.get('generatedWork') or row.get('customerWork') or '')
         name = name.split('; Ресурс:', 1)[0]
         kind = mapping.detect_kind(row.get('subsection')) or mapping.detect_kind(row.get('displayGroup'))
+        if kind == 'beam':
+            return beam_priority.get(mapping.classify_work(name), 3), code[0], scope, code[1:]
         kind = 'foundation_slab' if kind == 'crane_foundation' else kind
         part = mapping.detect_part(row.get('part'))
         candidates = [r for r in template_works if r.element_kind == kind and (not part or r.part == part)]
@@ -589,12 +623,23 @@ def prepare_rows(rows):
         for field in ('part','section','subsection'):
             branch = branch.setdefault(row.get(field) or '', OrderedDict())
         branch.setdefault(row['displayGroup'], []).append(row)
-    def walk(branch):
-        for value in branch.values():
+    def beam_order(group):
+        # Empty template positions with rates must not determine the visible group order.
+        for row in group:
+            if row.get('customerQuantity') or row.get('generatedQuantity'):
+                return work_order(row)[0]
+        return 4
+
+    def walk(branch, depth=0):
+        for key, value in branch.items():
             if isinstance(value, list):
                 yield from sorted(value, key=work_order)
+            elif depth == 2 and mapping.detect_kind(key) == 'beam':
+                groups = [sorted(group, key=work_order) for group in value.values()]
+                for group in sorted(groups, key=beam_order):
+                    yield from group
             else:
-                yield from walk(value)
+                yield from walk(value, depth + 1)
     result = list(walk(tree))
     from .comparison_typical import norm as normalize_name
     section_parents = {(tuple(row.get(k) or '' for k in fields), str(row.get('code'))): row
@@ -614,28 +659,37 @@ def prepare_rows(rows):
             if (all(names) and names[0] != names[1]) or (row.get('parameterComparison') or {}).get('status') in ('mismatch', 'missing_data'):
                 parent['sectionResourceDifference'] = True
     result = identify(result)
-    scope, work, resource = None, 0, 0
     parents = {}
     for row in result:
         code = str(row.get('code') or '')
+        source = tuple(row.get(k) or '' for k in (*fields, 'sections'))
         if re.fullmatch(r'\d+', code):
-            parents[(tuple(row.get(k) or '' for k in ('part','section','subsection','elementGroup')), code)] = row['reviewId']
+            parents[source, code] = row['reviewId']
         elif re.fullmatch(r'\d+[.,]\d+', code) and (row.get('kind') == 'resource' or not row.get('isAggregate')):
-            parent = parents.get((tuple(row.get(k) or '' for k in ('part','section','subsection','elementGroup')), re.split(r'[.,]', code)[0]))
+            # Saved section rows may still point to a different section's work.
+            row.pop('parentReviewId', None)
+            parent = parents.get((source, re.split(r'[.,]', code)[0]))
             if parent:
                 row['parentReviewId'] = parent
-        current = group_key(row)
-        if current != scope:
-            scope, work, resource = current, 0, 0
-        if row.get('kind') == 'resource' or re.fullmatch(r'\d+[.,]\d+', str(row.get('code') or '')) and not row.get('isAggregate'):
-            if not work:
-                work = 1
-            resource += 1
-            row['displayCode'] = f'{work}.{resource}'
+    return number_rows(result)
+
+
+def number_rows(rows):
+    """Number visible works within each group and section, keeping source codes intact."""
+    from collections import Counter
+    works, resources = Counter(), Counter()
+    parents = {}
+    for row in rows:
+        key = group_key(row), row.get('sections')
+        owner = row.get('parentReviewId')
+        if owner in parents:
+            resources[owner] += 1
+            row['displayCode'] = f'{parents[owner]}.{resources[owner]}'
         else:
-            work, resource = work + 1, 0
-            row['displayCode'] = str(work)
-    return result
+            works[key] += 1
+            row['displayCode'] = str(works[key])
+            parents[row['reviewId']] = row['displayCode']
+    return rows
 
 
 def prepare_architecture_rows(rows):
@@ -946,6 +1000,23 @@ def summarize(rows, tolerances=None):
             'filled_both':sum(row.get('generatedQuantity') not in (None, 0) and row.get('customerQuantity') not in (None, 0) for row in rows)}
 
 
+def prepared_report(folder):
+    """Read the last completed report with the current expert decisions."""
+    try:
+        snapshot = load_snapshot(folder)
+        if snapshot.get('formationDigest') != formation_cache.digest(Path(folder) / formation_cache.CACHE_FILENAME):
+            return None
+    except (OSError, ValueError):
+        return None
+    if not snapshot.get('summary'):
+        return None
+    rows = snapshot['comparisonRows']
+    split = snapshot['overallCount']
+    return {**{k: snapshot[k] for k in ('summary', 'sectionLabels', 'sectionDataAvailable', 'templateOutline', 'emptyWorks')},
+            'comparisonRows':rows[:split], 'sectionRows':rows[split:], 'expertReviews':load(folder),
+            'reviewReasons':REASONS, 'reviewDecisions':DECISIONS}
+
+
 def build(folder):
     """Read finished workbooks. Never rebuild or change an input report."""
     from .comparison_typical import compare_workbooks, NATIVE_FILES
@@ -967,8 +1038,8 @@ def build(folder):
             section_data = {}
         section_rows = (prepare_architecture_rows(section_data.get('rows', [])) if comparison.get('discipline') == 'ARCH'
                         else prepare_rows(section_data.get('rows', [])))
-        rows = inline_single_resources(report_rows(rows))
-        section_rows = inline_single_resources(report_rows(section_rows))
+        rows = number_rows(inline_single_resources(report_rows(rows)))
+        section_rows = number_rows(inline_single_resources(report_rows(section_rows)))
         from .vor_generation.section_reports import UNASSIGNED
         section_labels = [label for label in section_data.get('sections', []) if label != UNASSIGNED]
         sections = object_sections(folder, section_labels)
@@ -1002,7 +1073,11 @@ def build(folder):
         if warnings:
             summary['explanation'] = ' '.join([*warnings, summary['explanation']])
         outline, missing = ([], []) if comparison.get('discipline') == 'ARCH' else template_outline(rows + section_rows)
-        _write(folder / SNAPSHOT, {'comparisonRows':rows + section_rows, 'warnings':warnings, 'templateOutline':outline, 'emptyWorks':missing})
+        cache = folder / formation_cache.CACHE_FILENAME
+        _write(folder / SNAPSHOT, {'formationDigest': formation_cache.digest(cache) if cache.is_file() else None,
+                                   'summary':summary, 'sectionLabels':section_labels,
+                                   'sectionDataAvailable':section_data.get('available', False),
+                                   'overallCount':len(rows), 'comparisonRows':rows + section_rows, 'warnings':warnings, 'templateOutline':outline, 'emptyWorks':missing})
         return {'comparisonRows':rows, 'templateOutline':outline, 'emptyWorks':missing, 'summary':summary, 'expertReviews':load(folder),
                 'sectionRows': section_rows, 'sectionLabels': section_labels, 'sectionDataAvailable': section_data.get('available', False),
                 'reviewReasons':REASONS, 'reviewDecisions':DECISIONS}

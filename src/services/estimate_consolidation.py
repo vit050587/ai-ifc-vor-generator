@@ -68,10 +68,15 @@ def signature(row):
     return json.dumps(payload, sort_keys=True, default=str)
 
 
-def consolidate(rows):
+def _empty(row):
+    return not number(row.get('quantity_exact')) and not any(
+        number(value) for value in [row.get('source_total'), *row.get('amounts', {}).values()])
+
+
+def consolidate(rows, *, omitted=None):
     from .estimate_export import _position_groups
     from .work_sections import sectioned_positions
-    positions = list(sectioned_positions(_position_groups(rows)))
+    positions = list(sectioned_positions(_position_groups(rows), estimate_groups=True))
     result, lookup, children_by_parent, lists_by_parent = [], {}, {}, {}
     heading = ''
     for record, resources in positions:
@@ -110,6 +115,13 @@ def consolidate(rows):
                 merge_rows(children[resource_key], resource)
     output = []
     for heading, parent, children in result:
+        if omitted is not None:
+            # Drop empty IFC packages only after linking resources to their owners.
+            children = [child for child in children if not _empty(child)]
+            if _empty(parent) and not children:
+                if parent.get('quantity_exact') is None:
+                    omitted.append(f"Нет объёма: {parent['code']} {parent['title']} — {parent.get('group') or heading}")
+                continue
         if heading:
             output.append({'heading': heading})
         output.extend([parent, *children])

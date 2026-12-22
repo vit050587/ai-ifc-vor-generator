@@ -419,7 +419,7 @@ def render_template(output_rows: List[OutputRow], path: str = None,
         from .allocation import write_control
         write_control(out, ws, allocation_rows, output_rows, FIRST_DATA_ROW)
     from ..workbook_notes import move_notes
-    move_notes(out)
+    move_notes(out, volume_warnings=True)
     out.save(output_path)
     out.close()
     from .model_links import save as save_model_links

@@ -403,6 +403,39 @@ def _stair_parent_storeys(raw: List[dict]) -> Dict[str, Tuple[str, str]]:
     return result
 
 
+def crane_specifications(rows):
+    active, removed = [], []
+    for row in rows:
+        name = str(row.get('name') or '')
+        context = ' '.join(str(row.get(key) or '') for key in ('section', 'block', 'name'))
+        if mapping.detect_kind(context) != 'crane_foundation' or not re.search(r'плит|фундамент', name, re.I):
+            continue
+        thicknesses = mapping.thickness_values(name)
+        pairs = re.findall(r'(\d+(?:[.,]\d+)?)\s*[*xх×]\s*(\d+(?:[.,]\d+)?)', name)
+        footprints = []
+        for a, b in pairs:
+            a, b = float(a.replace(',', '.')), float(b.replace(',', '.'))
+            if max(a, b) > 100:
+                a, b = a / 1000, b / 1000
+            footprints.append((a * b, 2 * (a + b)))
+        if not thicknesses or not footprints:
+            continue
+        current, previous = row.get('volume_now'), row.get('volume_was')
+        if current is not None and current > 0:
+            active.append((thicknesses, footprints))
+        elif current == 0 and previous is not None and previous > 0:
+            removed.append((thicknesses, footprints))
+
+    return active, removed
+
+
+def matches_crane(specifications, depth, area, perimeter):
+    # IFC depth in mm, area in m² and perimeter in m.
+    return any(any(abs(depth - t) < 1 for t in thicknesses)
+               and any(abs(area - a) < .02 and abs(perimeter - p) < .02 for a, p in footprints)
+               for thicknesses, footprints in specifications)
+
+
 class ElementIndex:
     """Индекс элементов IFC: выборка и агрегация по группам."""
 
@@ -678,7 +711,6 @@ class ElementIndex:
         covers = {(source_section(r), r.thickness) for r in basement
                   if r.thickness and source_section(r) and re.search(r'перекрыти\w*\s+(?:подвала|над подвалом)', r.name, re.I)}
         ground = set()
-        active, removed = [], []
         for row in rows:
             name = str(row.get('name') or '')
             context = ' '.join(str(row.get(key) or '') for key in ('section', 'block', 'name'))
@@ -686,30 +718,11 @@ class ElementIndex:
                     and 'плит' in name.lower() and 'бетон' in name.lower() and not mapping.preparation(name) and 'м3' in str(row.get('unit')).lower().replace('³', '3')
                     and (row.get('volume_now') or 0) > 0):
                 ground.update(mapping.thickness_values(name))
-            if mapping.detect_kind(context) != 'crane_foundation' or not re.search(r'плит|фундамент', name, re.I):
-                continue
-            thicknesses = mapping.thickness_values(name)
-            pairs = re.findall(r'(\d+(?:[.,]\d+)?)\s*[*xх×]\s*(\d+(?:[.,]\d+)?)', name)
-            footprints = []
-            for a, b in pairs:
-                a, b = float(a.replace(',', '.')), float(b.replace(',', '.'))
-                if max(a, b) > 100:
-                    a, b = a / 1000, b / 1000
-                footprints.append((a * b, 2 * (a + b)))
-            if not thicknesses or not footprints:
-                continue
-            current, previous = row.get('volume_now'), row.get('volume_was')
-            if current is not None and current > 0:
-                active.append((thicknesses, footprints))
-            elif current == 0 and previous is not None and previous > 0:
-                removed.append((thicknesses, footprints))
+        active, removed = crane_specifications(rows)
 
         def matches(element, specifications):
-            depth = element.geometry.get('thickness') or 0
-            area, perimeter = element.quantity('area'), element.quantity('perimeter') / 1000
-            return any(any(abs(depth - t) < 1 for t in thicknesses)
-                       and any(abs(area - a) < .02 and abs(perimeter - p) < .02 for a, p in footprints)
-                       for thicknesses, footprints in specifications)
+            return matches_crane(specifications, element.geometry.get('thickness') or 0,
+                                 element.quantity('area'), element.quantity('perimeter') / 1000)
 
         def ground_depth(element):
             depth = element.geometry.get('thickness')

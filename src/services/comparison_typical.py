@@ -395,7 +395,7 @@ def compare_rows(generated, customer):
             if g and c and g.get('kind') == 'resource' and g['work'] != c['work']:
                 from .vor_generation.mapping import classify_resource
                 if classify_resource(g['work']) == classify_resource(c['work']) == 'concrete':
-                    result[-1]['work'] = f"{c['work']} (проект), {g['work']} (экспертиза)"
+                    result[-1]['work'] = f"{c['work']} (проект), {g['work']} (расчёт)"
             if g and c and (('; Ресурс:' in c['work'] and '; Ресурс:' not in g['work']) or
                     ('вилатерм' in norm(g.get('work')) and re.search(r'\bd\s*мм', norm(g.get('work'))) and re.search(r'\bd\s*\d+(?:[.,]\d+)?\s*мм', norm(c.get('work'))))):
                 result[-1]['work'] = c['work']

@@ -728,7 +728,6 @@ def get_specific_properties(element):
                                         elif prop.is_a('IfcPropertyEnumeratedValue'):
                                             if prop.EnumerationValues:
                                                 properties[col_name] = str(prop.EnumerationValues[0].wrappedValue)
-                                        break
     except Exception as e:
         logger.error(f"Ошибка при извлечении специфических свойств: {e}")
     

@@ -13,7 +13,7 @@ def filter_geometry(groups, *, thickness_mm=None, building_height_m=None, perime
         item = deepcopy(group)
         candidates, missing = [], set()
         for rate in item['расценки']:
-            title = rate['наименование']
+            title = rate['наименование'] = ' '.join(rate['наименование'].split())
             thickness = perechen_kb._parse_range(title, 'толщин')
             height = perechen_kb._parse_range(title, 'высоте здания')
             perimeter = perechen_kb._parse_range(title, 'периметр')
@@ -308,6 +308,8 @@ def candidates_for(row, catalog, *, building_height_m=None):
     context = ' '.join(row.get(key, '') for key in ('часть', 'раздел', 'подраздел', 'блок', 'наименование'))
     part = mapping.detect_part(context)
     kind = kind_for(row.get('подраздел')) or kind_for(context)
+    if 'сборн' in row['наименование'].lower() and 'марш' in row['наименование'].lower():
+        kind = 'precast'
     if kind == 'pile':
         from .vor_generation import rates
         operation = rates.category(row['наименование'])
@@ -388,6 +390,9 @@ def select_groups(row, groups, ask):
         if not isinstance(answer, dict) or not isinstance(answer.get('выбор'), list):
             error = 'некорректный формат ответа'
             continue
+        if not answer['выбор']:
+            error = 'не выбрано ни одной расценки. Проверь соответствие позиции и единиц ещё раз'
+            continue
         selected, seen, codes = [], {}, set()
         for choice in answer['выбор']:
             if not isinstance(choice, dict):
@@ -407,6 +412,16 @@ def select_groups(row, groups, ask):
             codes.add(code)
             selected.append({'группа': group, **available[group][code]})
         else:
+            material_groups = {g['id'] for g in groups if g.get('ресурс')}
+            if len(seen.keys() & material_groups) > 1 and (len(material_groups) == len(groups)
+                                                          or 'мембран' in row.get('наименование', '').lower()):
+                error = 'для одного материала выбрано несколько ресурсов'
+                continue
+            placing = {g['id'] for g in groups if g.get('тип') == 'concrete' and not g.get('ресурс')}
+            variants = {code for key in placing for code in available[key]}
+            if len(variants) > 1 and len(seen.keys() & placing) != 1:
+                error = 'нужна одна работа бетонирования, уход за бетоном её не заменяет'
+                continue
             if use_cache and selected and not (cached and attempt == 0):
                 try:
                     perechen_kb._save_cache({cache_key: answer})
@@ -416,6 +431,46 @@ def select_groups(row, groups, ask):
             return selected
     raise ValueError(f'Ответ модели не прошёл проверку после повтора: {error}')
 
+
+
+def _bar_rates(candidates, diameter, steel):
+    from .vor_generation.mapping import parse_rebar_spec
+    # Prefer the specified class. The existing A500 → А-III estimate analogue needs review.
+    analog = {'А240': 'I', 'А400': 'III', 'А500': 'III'}.get((steel or '').rstrip('С'))
+    matches = []
+    for rate in candidates:
+        title = rate['наименование']
+        if re.search(r'^(каркасы|сетки)|закладн', title, re.I):
+            continue
+        size = re.search(r'диаметр\s+(?:от\s+)?(\d+)(?:\s+до\s+(\d+))?\s*мм', title, re.I)
+        if size and diameter and not int(size[1]) <= diameter <= int(size[2] or size[1]):
+            continue
+        exact = steel and parse_rebar_spec(title.upper())[1] == steel
+        if steel and not exact and not (analog and re.search(rf'\b[АA]-{analog}\b', title, re.I)):
+            continue
+        matches.append(((bool(exact), bool(size)), rate))
+    best = max((key for key, _ in matches), default=None)
+    return [rate for key, rate in matches if key == best]
+
+
+def _mix_rank(text, title):
+    """Match specified aggregate, then prefer the nearest non-inferior W and F."""
+    for kind in ('гранитн', 'гравийн', 'мелкозернист'):
+        if kind in text.lower() and kind not in title.lower():
+            return None
+    rank = []
+    for mark in ('W', 'F', 'П'):
+        pattern = rf'\b{mark}\s*(\d+)\b'
+        required = re.search(pattern, text, re.I)
+        if required:
+            actual = re.search(pattern, title, re.I)
+            if not actual:
+                return None
+            delta = int(actual[1]) - int(required[1])
+            if delta < 0 or (mark == 'П' and delta):
+                return None
+            rank.append(delta)
+    return tuple(rank)
 
 
 def _formwork_key(rate):
@@ -470,10 +525,14 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
     from .vor_generation import mapping
     parent = None
     bar_end = 0
+    context_keys = ('часть', 'раздел', 'подраздел', 'блок')
+    orphan_mix = False
     for index, row in enumerate(rows):
         number = row['номер'].replace(',', '.')
         child = bool(re.fullmatch(r'\d+\.\d+', number))
-        parent_matches = child and parent is not None and rows[parent]['номер'].replace(',', '.') == number.split('.')[0]
+        parent_matches = (child and parent is not None and all(rows[parent][k] == row[k] for k in context_keys)
+                          and (orphan_mix or rows[parent]['номер'].replace(',', '.') == number.split('.')[0]))
+        orphan_mix = False
         if child and not parent_matches and rates.category(row['наименование']) == 'concrete':
             child = False
         if index < bar_end:
@@ -495,8 +554,16 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
         if not child and number.isdigit():
             for following in rows[index + 1:]:
                 n = following['номер'].replace(',', '.')
-                if n.isdigit() or (following['часть'], following['раздел'], following['подраздел']) != (row['часть'], row['раздел'], row['подраздел']):
+                if n.isdigit() or any(following[k] != row[k] for k in context_keys):
                     break
+                # A misnumbered adjacent mix can still own the full volume of this block.
+                if (following is rows[index + 1] and re.fullmatch(r'\d+\.\d+', n)
+                        and n.split('.')[0] != number and row['блок'] and row['объём']
+                        and row['объём'] == following['объём'] and row['единица'] == following['единица']
+                        and re.match(r'^бетон\s+[вb]\s*\d', following['наименование'], re.I)
+                        and mapping.detect_kind(row['наименование'])):
+                    siblings.append(following)
+                    orphan_mix = True
                 if re.fullmatch(re.escape(number) + r'\.\d+', n):
                     siblings.append(following)
         if row['объём'] is None or row['объём'] == 0:
@@ -510,8 +577,11 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
         screed_adjustments = {rate['шифр']: {'группа': group['id'], **rate}
                               for group in groups for rate in group['расценки'] if rate['шифр'] == '3.11-10-2'}
         grade = mapping.parse_concrete_grade(row['наименование'])
+        if orphan_mix:
+            warnings.append('Номер смеси не совпадает с номером работы. Смесь учтена отдельно по соседней строке того же блока с тем же объёмом')
         if grade and groups and ('бетон' in row['наименование'].lower()) and not any(
                 mapping.parse_concrete_grade(rate['наименование']) == grade
+                and _mix_rank(row['наименование'], rate['наименование']) is not None
                 for group in groups if group['ресурс'] and group['тип'] == 'concrete' for rate in group['расценки']):
             try:
                 available = _concrete_resources_from_catalog(grade)
@@ -536,6 +606,7 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
             groups = [group for group in groups if group['ресурс'] and group['тип'] == 'concrete']
         elif not child and (operation == 'concrete' or
                             (operation == 'other' and mapping.detect_kind(row['наименование']) not in (None, 'pile') and row['единица'].lower() in ('м3', 'м³'))):
+            operation = 'concrete'
             groups = [group for group in groups if group['тип'] in ('concrete', 'curing')]
         group_ids = {group['id'] for group in groups}
         warnings = [warning for warning in warnings
@@ -614,6 +685,72 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
                                      or (pile_volume and 'свая железобетонная' in rates.norm(r['наименование'])
                                          and rates.rate_quantity(1, 'м3', r['единица']) is not None)]
         name = row['наименование'].lower()
+        precast_flight = 'сборн' in name and 'марш' in name
+        if precast_flight and child:
+            mark = re.search(r'марка\s+([\w.-]+)', name)
+            if mark:
+                for g in groups:
+                    g['расценки'] = [r for r in g['расценки'] if re.search(
+                        rf'\b(?:марка|типа)\s+{re.escape(mark[1])}(?![\w.-])', r['наименование'], re.I)]
+                warnings.append('Изделие подобрано по марке. Проверьте исполнение и отделку поверхности')
+        elif precast_flight and 'установка' in name:
+            spec = name + ' ' + str(row.get('примечание') or '').lower()
+            welding = re.search(r'\b(без|со?)\s+сварк', spec)
+            mass = re.search(r'(?:масс\w*|вес\w*)\s*(?:марша|изделия)?\s*[:=]?\s*(\d+(?:[.,]\d+)?)\s*(кг|т)\b', spec)
+            if not welding or not mass:
+                groups = []
+                warnings.append('Для монтажа сборного марша нужны масса одного изделия и сведения о сварке')
+            else:
+                tonnes = float(mass[1].replace(',', '.')) / (1000 if mass[2] == 'кг' else 1)
+                for g in groups:
+                    g['расценки'] = [r for r in g['расценки']
+                                     if ('без сварки' in r['наименование'].lower()) == (welding[1] == 'без')
+                                     and (bounds := perechen_kb._parse_range(r['наименование'], 'масс'))
+                                     and perechen_kb._in_range(bounds, tonnes)]
+        if grade:
+            mixes = [g for g in groups if g['ресурс'] and g['тип'] == 'concrete']
+            ranks = {r['шифр']: rank for g in mixes for r in g['расценки']
+                     if (rank := _mix_rank(name, r['наименование'])) is not None}
+            best = min(ranks.values(), default=None)
+            for g in mixes:
+                g['расценки'] = [r for r in g['расценки'] if best is not None and ranks.get(r['шифр']) == best]
+            if best and any(best):
+                warnings.append('Точного совпадения W/F нет. Выбрана смесь с повышенными характеристиками, проверьте замену и цену')
+            if best is not None and not re.search('гранитн|гравийн|мелкозернист', name):
+                warnings.append('В позиции не указан заполнитель смеси, проверьте материал и цену')
+            if mixes and best is None and not siblings:
+                warnings.append('Нет смеси с подтверждёнными характеристиками ВОР, снижение марки запрещено')
+        if operation == 'pile_driving':
+            length = re.search(r'длин\w*\s+сва\w*\s*[-–:=]?\s*(\d+(?:[.,]\d+)?)\s*м\b', name + ' ' + str(row.get('примечание') or ''), re.I)
+            if length:
+                metres = float(length[1].replace(',', '.'))
+                for g in groups:
+                    g['расценки'] = [r for r in g['расценки'] if not
+                                     (span := re.search(r'длиной\s+(\d+)\s*[-–]\s*(\d+)\s*м\b', r['наименование'], re.I))
+                                     or int(span[1]) <= metres <= int(span[2])]
+        stairs = re.search(r'лестничн\w*\s+(марш|площад)', name + ' ' + row['подраздел'], re.I)
+        if stairs and not child and operation in ('concrete', 'rebar_bars', 'formwork'):
+            for g in groups:
+                if g['ресурс'] or g['тип'] == 'curing':
+                    continue
+                direct = [r for r in g['расценки'] if stairs[1].lower() in r['наименование'].lower()]
+                g['расценки'] = direct or ([r for r in g['расценки'] if 'перекрыти' in r['наименование'].lower()]
+                                            if stairs[1].lower() == 'площад' and operation != 'concrete' else [])
+            if stairs[1].lower() == 'площад' and any('перекрыти' in r['наименование'].lower() for g in groups for r in g['расценки']):
+                warnings.append('Для лестничной площадки использован аналог по перекрытиям, проверьте применимость')
+        if 'галтель' in name and 'цпс' in name:
+            mortar = re.search(r'\b[мm]\s*(\d+)\b', name)
+            for g in groups:
+                g['расценки'] = [r for r in g['расценки'] if 'раствор цемент' in r['наименование'].lower()
+                                 and mortar and re.search(rf'\b[мm]\s*{mortar[1]}\b', r['наименование'], re.I)]
+            if not mortar:
+                warnings.append('Не указана марка раствора для галтели')
+        if 'бентонит' in name:
+            for g in groups:
+                if g['ресурс']:
+                    g['расценки'] = [r for r in g['расценки'] if 'бентонит' in r['наименование'].lower()]
+            if not any(g['расценки'] for g in groups):
+                warnings.append('Нет бентонитового профиля, резиновый и ПВХ не равноценны')
         thermoliner = not child and operation == 'thermoliner'
         if thermoliner:
             for group in groups:
@@ -642,23 +779,19 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
         if bar_resource:
             diameter, steel = mapping.parse_rebar_spec(row['наименование'].upper())
             for group in groups:
-                if not diameter or group['тип'] != 'rebar':
+                if group['тип'] != 'rebar':
+                    group['расценки'] = []
                     continue
-                compatible = []
-                for rate in group['расценки']:
-                    title = rate['наименование'].lower()
-                    size = re.search(r'диаметр\s+(?:от\s+)?(\d+)(?:\s+до\s+(\d+))?\s*мм', title)
-                    if size and not int(size[1]) <= diameter <= int(size[2] or size[1]):
-                        continue
-                    if re.match(r'(каркасы|сетки)', title):
-                        continue
-                    if steel and ('240' in steel and 'периодическ' in title or '500' in steel and 'гладкая' in title):
-                        continue
-                    compatible.append(rate)
-                group['расценки'] = compatible
+                group['расценки'] = _bar_rates(group['расценки'], diameter, steel)
+            if steel and not any(g['расценки'] for g in groups):
+                warnings.append(f'Нет совместимой расценки для класса {steel} и указанного диаметра. Проверьте обозначение в ВОР')
         bars = {r['шифр']: {'группа': g['id'], **r} for g in groups for r in g['расценки']
                 if (bar_work and mapping.is_bar_installation(r['наименование'])) or
                    (bar_resource and g['тип'] == 'rebar' and g['ресурс'])}
+        options = {r['шифр']: {'группа': g['id'], **r} for g in groups for r in g['расценки']}
+        concrete = {kind: {r['шифр']: options[r['шифр']] for g in groups
+                           if (g.get('тип'), g['ресурс']) == kind for r in g['расценки']}
+                    for kind in [('concrete', False), ('concrete', True), ('curing', False)]}
         if len(bars) == 1:
             chosen = list(bars.values())
         elif len(thermoliner_choices) == 1 and confirmed_insulation:
@@ -666,20 +799,28 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
             warnings.append('Для термовкладышей выбрана единственная расценка теплоизоляции по материалу ВОР; проверьте применимость')
         elif len(pairs) == 1:
             chosen = list(pairs[0])
-        elif any(group['расценки'] for group in groups):
+        elif len(options) == 1 and (pile_volume or precast_flight or operation in ('pile_driving', 'preparation')
+                                    or (child and grade and concrete['concrete', True])):
+            chosen = list(options.values())
+        elif (operation == 'concrete' and not child and concrete['concrete', False]
+              and all(len(values) <= 1 for values in concrete.values())):
+            chosen = [rate for values in concrete.values() for rate in values.values()]
+        elif options:
             try:
                 chosen = select_groups(row, groups, ask)
-            except ValueError as exc:
+            except (ValueError, RuntimeError) as exc:
                 chosen = []
-                warnings.append(str(exc))
+                warnings.append(str(exc) if isinstance(exc, ValueError) else 'Модель не вернула корректный ответ после повтора')
         else:
             chosen = []
+        if not child and operation == 'concrete' and len(concrete['concrete', False]) > 1:
+            warnings.append('Несколько вариантов бетонирования. Проверьте технологию и геометрию по проекту')
         if bar_resource and steel and '500' in steel and any('А-III' in r['наименование'] for r in chosen):
             warnings.append('Для стали класса А500 выбран аналог А-III из каталога. Требуется проверка класса и цены')
         if not child and operation == 'concrete':
-            concrete_works = {rate['шифр']: {'группа': group['id'], **rate}
-                              for group in groups if group['тип'] == 'concrete' and not group['ресурс']
-                              for rate in group['расценки']}
+            concrete_works = concrete['concrete', False]
+            if len(concrete_works) != 1 and not any(r['шифр'] in concrete_works for r in chosen):
+                chosen = [r for r in chosen if r['шифр'] not in concrete['curing', False]]
             if len(concrete_works) == 1 and not any(rate['шифр'] in concrete_works for rate in chosen):
                 chosen.append(next(iter(concrete_works.values())))
                 warnings.append('Выбрана единственная подходящая работа бетонирования; проверьте технологию производства')
@@ -698,22 +839,22 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
                 chosen.append(required[required_code])
                 warnings.append('Добавлена работа по указанной в ВОР технологии; проверьте применимость расценки и состав материалов')
         if 'опалуб' in name and 'монтаж' in name and 'демонтаж' in name:
-            def operation(rate):
+            def formwork_operation(rate):
                 title = rate['наименование'].lower()
                 return ('монтаж' if re.search(r'(?<!де)монтаж', title) else '',
                         'демонтаж' if 'демонтаж' in title else '') if 'опалуб' in title else ('', '')
-            formwork = [rate for rate in chosen if any(operation(rate))]
-            operations = {op for rate in formwork for op in operation(rate) if op}
+            formwork = [rate for rate in chosen if any(formwork_operation(rate))]
+            operations = {op for rate in formwork for op in formwork_operation(rate) if op}
             if len(formwork) == 1 and len(operations) == 1:
                 selected_rate = formwork[0]
                 key = _formwork_key(selected_rate)
                 opposite = [{'группа': group['id'], **rate} for group in groups for rate in group['расценки']
-                            if set(operation(rate)) - {'', *operations}
+                            if set(formwork_operation(rate)) - {'', *operations}
                             and _formwork_key(rate) == key]
                 if len(opposite) == 1:
                     chosen.append(opposite[0])
-                    operations.update(op for op in operation(opposite[0]) if op)
-            formwork = [rate for rate in chosen if any(operation(rate))]
+                    operations.update(op for op in formwork_operation(opposite[0]) if op)
+            formwork = [rate for rate in chosen if any(formwork_operation(rate))]
             keys = {_formwork_key(rate) for rate in formwork}
             if operations != {'монтаж', 'демонтаж'} or len(keys) != 1:
                 chosen = [rate for rate in chosen if rate not in formwork]
@@ -740,7 +881,9 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
                     warnings.append('Не найдена расценка изменения толщины стяжки 3.11-10-2')
         if not chosen:
             warnings.append('Подходящие расценки не выбраны; требуется проверка')
-        if not child and (rates.category(row['наименование']) == 'concrete' or inferred_concrete):
+        if not child and operation == 'concrete':
+            if any(r['шифр'] in concrete['curing', False] for r in chosen):
+                warnings.append('Проверьте температурный режим ухода за бетоном и объём работ по сезону')
             picked = {item['группа'] for item in chosen}
             required = [('бетонирование', lambda g: g['тип'] == 'concrete' and not g['ресурс']),
                         ('уход за бетоном', lambda g: g['тип'] == 'curing')]

@@ -572,7 +572,9 @@ def _is_height_compatible(title: str, building_height: Optional[float]) -> bool:
 
 
 def _get_building_height(run_dir: str) -> Optional[float]:
-    path = os.path.join(os.path.dirname(os.path.abspath(run_dir)), IFC_CONSTANTS_FILENAME)
+    path = os.path.join(run_dir, IFC_CONSTANTS_FILENAME)
+    if not os.path.isfile(path):
+        path = os.path.join(os.path.dirname(os.path.abspath(run_dir)), IFC_CONSTANTS_FILENAME)
     if not os.path.isfile(path):
         return None
     try:
@@ -1510,7 +1512,7 @@ def _build_work_row(
                             or work.get("unit") or work.get("measure")),
         "work_id": work.get("id"),
         "table_code": table["code"],
-        "table_name": table["name"],
+        "table_name": table.get("name", ""),
         "salary": work.get("salary"),
         "cur_salary": work.get("curSalary"),
         "operation_of_machines": work.get("operationOfMachines"),
@@ -1532,7 +1534,7 @@ def _build_work_row(
 def _price_shared_bars(entries, tables, height):
     """Price a shared tonnage once, without distributing it across IFC groups."""
     from .vor_generation.mapping import is_bar_installation, detect_part
-    targets = {'wall': 'стен', 'slab': 'перекрытий', 'column': 'колонн'}
+    targets = {'wall': 'стен', 'slab': 'перекрытий', 'column': 'колонн', 'flight': 'лестничных маршей'}
     rates = {}
     for table in tables:
         for rate in table.get('works') or []:
@@ -1544,20 +1546,40 @@ def _price_shared_bars(entries, tables, height):
             part = _work_part(title)
             if part == 'above' and not height:
                 continue
+            if re.search(r'в опалубку массивов, отдельных фундаментов и плит', title, re.I):
+                rates.setdefault(('foundation', 'universal'), []).append((table, rate))
             for kind, word in targets.items():
                 if re.search(r'конструкций\s+' + word + r'\s+(?:надземной|подземной)', title, re.I):
                     rates.setdefault((kind, part), []).append((table, rate))
     for entry in entries:
         if not entry.get('source_only'):
             continue
-        key = (entry['element'].get('source_kind'), detect_part(entry.get('part')))
-        choices = rates.get(key, [])
+        element = entry['element']
+        kind, part = element.get('source_kind'), detect_part(entry.get('part'))
+        name = (element.get('name') or '').split(' — ')[0].lower()
+        reason = 'Общий тоннаж ВОР. Расценка по конструкции и части здания.'
+        if kind in ('foundation_slab', 'crane_foundation') and 'ленточн' not in name:
+            kind, part = 'foundation', 'universal'
+        elif kind == 'parapet' and re.search(r'монолитн.*(?:ж/б|железобетон)', element.get('name', ''), re.I):
+            kind = 'wall'
+            reason = 'Монолитный железобетонный парапет. Аналог по стенам, проверьте применимость.'
+        elif kind == 'stair':
+            if 'площад' in name and 'марш' not in name:
+                kind = 'slab'
+                reason = 'Лестничная площадка. Аналог по перекрытиям, проверьте применимость.'
+            elif 'марш' in name and 'площад' not in name:
+                kind = 'flight'
+        choices = rates.get((kind, part), [])
         if len(choices) != 1:
             continue
         table, rate = choices[0]
         for work in entry['selected_works']:
             if work.get('pressmark') == 'ВОР: стержни' and work.get('customer_rebar_tonnes'):
-                work.update(_build_work_row(entry, table, rate, 'Общий тоннаж ВОР. Расценка по конструкции и части здания.', False, quantity={}))
+                old_title = work.get('title')
+                work.update(_build_work_row(entry, table, rate, reason, False, quantity={}))
+                for child in entry['selected_works']:
+                    if old_title and child.get('parent_work') == old_title:
+                        child['parent_work'] = work['title']
 
 
 def _enrich_selected_works_with_costs(result_elements, period_id):

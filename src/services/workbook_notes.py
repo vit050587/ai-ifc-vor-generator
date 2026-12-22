@@ -67,7 +67,21 @@ def _context(sheet, cell, text):
     return element, parameter
 
 
-def move_notes(book):
+def _volume_warning(cell, text):
+    if cell.column == 4:
+        reason = str(cell.parent.cell(cell.row, 6).value or text)
+        if cell.value in (None, ''):
+            if 'работа не является типовой' in reason.lower():
+                return 'Нетиповая позиция. Объём по исходным данным независимо не рассчитан. Проверьте объём по проекту.'
+            return 'Объём не рассчитан. ' + reason
+        if 'оценка площади контакта' in reason.lower():
+            return 'Площадь опалубки оценочная. Сверьте с проектом условия опирания и примыкания, от которых зависит площадь контакта с бетоном.'
+    else:
+        reason = text
+    return 'Требуется проверка. ' + reason
+
+
+def move_notes(book, *, volume_warnings=False):
     notes = [(sheet, cell, cell.comment) for sheet in list(book.worksheets)
              for row in sheet.iter_rows() for cell in row if cell.comment]
     if not notes:
@@ -79,7 +93,6 @@ def move_notes(book):
         suffix += 1
     details = book.create_sheet(name)
     details.append(HEADERS)
-    details.freeze_panes = 'C2'
     for i, width in enumerate((25, 16, 48, 34, 10, 110, 24), 1):
         details.column_dimensions[chr(64+i)].width = width
     for cell in details[1]:
@@ -89,6 +102,23 @@ def move_notes(book):
     # openpyxl scans every populated cell for max_row/max_column.
     widths = {sheet: sheet.max_column for sheet in book.worksheets}
     last_row = 1
+    warnings = {cell for _, cell, _ in notes if volume_warnings and cell.fill.patternType == 'solid'
+                and cell.fill.fgColor.type == 'rgb' and cell.fill.fgColor.rgb.endswith('FFF2CC')}
+    if warnings:
+        details.merge_cells('A2:F2')
+        legend = details['A2']
+        legend.value = ('Жёлтая подсветка — требуется проверка объёма. Значение может быть оценочным, '
+                        'данные — неполными или противоречивыми. Пустая ячейка означает, что объём не определён. '
+                        'Причина указана в столбце H «Причина проверки».')
+        legend.fill = PatternFill('solid', fgColor='FFF2CC')
+        legend.alignment = Alignment(wrap_text=True, vertical='center')
+        details.row_dimensions[2].height = 42
+        details['H1'] = 'Причина проверки'
+        details['H1'].font = copy(details['A1'].font)
+        details['H1'].fill = copy(details['A1'].fill)
+        details.column_dimensions['H'].width = 65
+        last_row = 2
+    details.freeze_panes = 'C3' if warnings else 'C2'
     for (sheet, _), group in groupby(notes, key=lambda item: (item[0], item[1].row)):
         group = list(group)
         first = last_row + 1
@@ -120,6 +150,14 @@ def move_notes(book):
                 if original_link and number == 1:
                     original_link.ref = details.cell(last_row, 7).coordinate
                     details.cell(last_row, 7).hyperlink = original_link
+            if cell in warnings:
+                reason_row = destinations[cell.coordinate]
+                warning = details.cell(reason_row, 8, _volume_warning(cell, text))
+                warning.fill = copy(legend.fill)
+                warning.alignment = Alignment(wrap_text=True, vertical='top')
+                height = details.row_dimensions[reason_row]
+                lines = sum(1 + len(line) // 55 for line in warning.value.splitlines())
+                height.height = max(height.height, min(400, 18 * lines))
             cell.comment = None
         for cell in anchors:
             if cell.hyperlink and all(cell is not noted for _, noted, _ in group):

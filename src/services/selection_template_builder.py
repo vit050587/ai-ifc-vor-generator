@@ -236,6 +236,8 @@ def _resolve_constants(session_dir, project_constants=None):
     # ПОС, затем IFC (документированный порядок: UI → IFC → ПОС → ПЗ).
     constants = _load_pz_constants(session_dir)
     constants.update(_load_pos_constants(session_dir))
+    if os.path.isfile(os.path.join(session_dir, IFC_CONSTANTS_FILENAME)):
+        constants.pop("building_height_m", None)
 
     # Константы, определённые по модели IFC — приоритет выше ПОС и ПЗ.
     constants.update(_load_ifc_constants(session_dir))

@@ -245,6 +245,12 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
                 number = str(max((int(r.number) for r in template_rows if r.subsection == source.subsection
                                   and r.kind == 'work' and r.number.isdigit()), default=0)+offset)
             non_typical = bucket == 'releases' and not any(r.kind == 'work' and r.subsection == source.subsection and mapping.rebar_bucket(r.name) == 'releases' for r in template_rows)
+            warnings = dict.fromkeys(row.discrepancy for row in members if row.discrepancy)
+            # A disputed source position must not invalidate other sections in the rollup.
+            if generated and warnings:
+                confirmed = [row for row in members if not row.discrepancy]
+                if confirmed:
+                    members = confirmed
             allowed = not generated or (bucket == 'bars' and not any(
                 r.discrepancy or re.search(r'металлическ\w*\s+лестниц|ограждени\w*\s+лестниц', r.external_scope, re.I)
                 for r in members))
@@ -254,12 +260,14 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
             if not allowed:
                 note = 'Нет независимого объёма' + ('. Работа не является типовой' if non_typical else '')
             resource_note = note
-            warnings = dict.fromkeys(row.discrepancy for row in members if row.discrepancy)
             if warnings:
                 note += '. ' + ' '.join(warnings)
                 if allowed:
                     amount = f'{sum(row.volume for row in members):.12g}'.replace('.', ',')
-                    note += f' В объёме работы {amount} т учтена сумма по диаметрам.'
+                    if generated:
+                        note += f' Спорные позиции исключены. По остальным позициям учтено {amount} т.'
+                    else:
+                        note += f' В объёме работы {amount} т учтена сумма по диаметрам.'
             result.append(OutputRow(source.index, label=number, name_override=work_name,
                                     volume=None if not allowed else sum(row.volume for row in members),
                                     justification=note, extra={**item.extra, 3: 'т'}))

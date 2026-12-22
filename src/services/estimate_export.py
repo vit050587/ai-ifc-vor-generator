@@ -17,7 +17,7 @@ from openpyxl.styles import Alignment, Border, Font, Side, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.page import PageMargins
 
-from .estimate_calculation import money, number, sum_known
+from .estimate_calculation import is_resource_code, money, number, sum_known
 
 logger = logging.getLogger(__name__)
 FILENAME = 'Смета_по_сформированному_перечню.xlsx'
@@ -191,9 +191,33 @@ def _rows(path, metadata):
                          'amounts':{k:money(number(d[c])) for k,c in [('labor','ЗП'),('machines','ЭМ'),('materials','МР')]},
                          'source_total':money(number(d['Стоимость'])), 'group':group,'group_id':group_id,'source_row':source_row,
                          'work':work,'facts':facts})
+        if any(row.get('code') == 'ВОР: стержни' for row in rows):
+            _restore_bar_rates(rows, Path(path).parent)
         return rows
     finally:
         book.close()
+
+
+def _restore_bar_rates(rows, folder):
+    """Reprice saved IFC lists without rewriting their source Excel."""
+    from .works_final_selector import _price_shared_bars, _get_building_height
+    groups = {}
+    for row in rows:
+        if 'work' in row:
+            groups.setdefault(row['group_id'], []).append(row['work'])
+    entries = []
+    for row in rows:
+        if row.get('code') != 'ВОР: стержни' or not row['work'].get('source_only'):
+            continue
+        entries.append(dict(source_only=True, element=row['facts'], part=row['facts'].get('part'),
+                            selected_works=groups[row['group_id']]))
+    tables = _json(folder / 'Подобранные_работы.json').get('tables', [])
+    height = _get_building_height(folder)
+    _price_shared_bars(entries, tables, height)
+    for row in rows:
+        if row.get('code') == 'ВОР: стержни' and str(row['work'].get('pressmark')).startswith('3.'):
+            work = row['work']
+            row.update(code=work['pressmark'], title=work['title'], unit=work['unit_of_measure'])
 
 
 def _details(folder, rows, period):
@@ -430,12 +454,12 @@ def _position_groups(rows, *, resource_links=None):
         entries = [(record,[]) for record in section]
         attached = set()
         for resource,_ in entries:
-            if not resource['code'].startswith('1.'):
+            if not is_resource_code(resource['code']):
                 continue
             resource.pop('resource_parent_basis',None)
             resource.pop('resource_parent_issue',None)
             works = [(parent,children) for parent,children in entries
-                     if not parent['code'].startswith('1.')
+                     if not is_resource_code(parent['code'])
                      and parent.get('group_id',parent.get('group')) == resource.get('group_id',resource.get('group'))]
             declared_parent = (resource.get('work') or {}).get('parent_work')
             candidates = [(parent,children) for parent,children in works
@@ -517,7 +541,7 @@ def _row_decisions(rows, extra, provider, model_state, warnings, progress=None):
     decisions={}
     by_input={}
     for index,row in enumerate(rows):
-        if 'code' not in row or row['code'].startswith('1.'):
+        if 'code' not in row or is_resource_code(row['code']):
             continue
         if progress:
             progress(index, len(rows), row['code'])
@@ -567,7 +591,7 @@ def _row_decisions(rows, extra, provider, model_state, warnings, progress=None):
                 parents[id(resource)] = parent
     indices = {id(row):index for index,row in enumerate(rows)}
     for index,row in enumerate(rows):
-        if 'code' not in row or not row['code'].startswith('1.'):
+        if 'code' not in row or not is_resource_code(row['code']):
             continue
         parent = parents.get(id(row))
         found = decisions.get(indices[id(parent)],[]) if parent is not None else []
@@ -623,7 +647,7 @@ def _corrections(decisions, row):
                 text += ' Одновременно подтверждены взаимоисключающие условия; требуется проверка.'
             if d.get('ambiguous'):
                 text += ' Условие или значение коэффициента требует ручной проверки по сборнику.'
-            is_resource=row['code'].startswith('1.') or bool((row.get('work') or {}).get('is_resource'))
+            is_resource=is_resource_code(row['code']) or bool((row.get('work') or {}).get('is_resource'))
             if key == 'materials' and d.get('resource') and (not is_resource or _norm(d['resource']) not in _norm(row['title'])):
                 eligible = False
                 text += ' Поправка относится к отдельному ресурсу; к общей сумме МР не применяется.'
@@ -669,12 +693,13 @@ def _unit_rate(row, detail, key):
     return detail.get(camel)
 
 
-def prepare(folder, *, project_name='', project_address='', detail_provider=None, coefficient_provider=None, progress=None, document_paths=None, ifc_run=None):
+def prepare(folder, *, project_name='', project_address='', detail_provider=None, coefficient_provider=None, progress=None, document_paths=None, ifc_run=None, source_rows=None):
     folder = Path(folder)
     source = source_file(folder)
     data, metadata = _metadata(folder)
     period = _period(folder, data)
-    source_rows = _rows(source, metadata)
+    if source_rows is None:
+        source_rows = _rows(source, metadata)
     from .coefficient_evidence import attach_opening_hosts
     attach_opening_hosts(ifc_run or folder, source_rows)
     saved_rates = _json(folder / 'Подобранные_работы.json')
@@ -727,6 +752,14 @@ def prepare(folder, *, project_name='', project_address='', detail_provider=None
         warnings.append('Редакция общих указаний ТСН-2001.12 для выбранного периода не загружена; поправки главы 12 требуют ручной проверки.')
     else:
         warnings.append('Из общих указаний ТСН-2001.12 проверяются пункты 3.4.6, 3.4.16 и 3.4.30; остальные пункты требуют ручной проверки.')
+    for row in source_rows:
+        if row.get('code') == 'ВОР: стержни':
+            warnings.append(f"{row['group']}: нет однозначной расценки на установку стержней ({row['quantity_exact']} т).")
+        elif 'Аналог по ' in str((row.get('work') or {}).get('reason')):
+            warnings.append(f"{row['code']}: {row['work']['reason']}")
+        if row.get('estimate_note'):
+            warnings.append(row['estimate_note'])
+    source_rows = [row for row in source_rows if not row.get('warning_only')]
     model_state = {}
     decisions_by_row=_row_decisions(source_rows,extra,coefficient_provider,model_state,warnings,progress)
     for row_index,row in enumerate(source_rows):
@@ -734,7 +767,7 @@ def prepare(folder, *, project_name='', project_address='', detail_provider=None
             records.append(row)
             continue
         detail = dict(details.get(row['code']) or {})
-        if row['code'].startswith('1.'):
+        if is_resource_code(row['code']):
             for key in ('baseWinterRisePriceMat', 'winterRisePriceMat'):
                 values = group_winters.get((row['group_id'], key), set())
                 if number(detail.get(key)) is None and len(values) == 1:
@@ -753,7 +786,7 @@ def prepare(folder, *, project_name='', project_address='', detail_provider=None
         if any(d.get('decision') == 'неясно' for d in decisions):
             warnings.append(f"{row['code']}: есть поправки с неподтверждёнными условиями; они не применены")
         calculated = {}
-        resource = row['code'].startswith('1.')
+        resource = is_resource_code(row['code'])
         for key in factors:
             winter_key = 'winterRisePriceMat' if key == 'materials' else 'winterRisePrice'
             winter = detail.get(winter_key)
@@ -770,7 +803,10 @@ def prepare(folder, *, project_name='', project_address='', detail_provider=None
                    driver_unit_rate=0 if resource else detail.get('curSalaryDrivers'))
         records.append(row)
     from .estimate_consolidation import consolidate
-    records = consolidate(records)
+    if not data.get('typical_vor_estimate') and (Path(ifc_run or folder) / 'filtered_elements.xlsx').exists():
+        records = consolidate(records, omitted=warnings)
+    else:
+        records = consolidate(records)
     if not project_address:
         from .pd_parser import _trim_address
         for name in ('ПЗ_глобальные_константы.json', 'ПОС_глобальные_константы.json'):
@@ -887,10 +923,10 @@ def write_workbook(data, path, *, reference_format=False, book=None, sheet_name=
             i+=2
             section_totals.clear()
     layout = []
-    from .estimate_formulas import period_method
-    legacy = period_method(data.get('period')) == 216
+    from .estimate_formulas import separate_driver_charges
+    legacy = separate_driver_charges(data.get('period'))
     from .work_sections import sectioned_positions
-    for record, resources in sectioned_positions(_position_groups(data['rows']), show_groups=False):
+    for record, resources in sectioned_positions(_position_groups(data['rows']), show_groups=False, estimate_groups=True):
         if 'heading' in record:
             level = record.get('heading_level', 'source')
             if level != 'group':
@@ -909,7 +945,7 @@ def write_workbook(data, path, *, reference_format=False, book=None, sheet_name=
         annotate(sheet.cell(i,5), quantity_note(record),
                  'Объём не определён; позиция не имеет подтверждённого количества.' if record['quantity_exact'] is None else None,
                  warning=record['quantity_exact'] is None)
-        if record['code'].startswith('1.'):
+        if is_resource_code(record['code']):
             for column,value in enumerate([position,record['code'],record['title'],record['unit'],record['quantity_exact']],1):
                 sheet.cell(i,column,value)
             sheet.row_dimensions[i].height=max(18,12*(len(record['title'])//40+1),12*(len(record['unit'] or '')//9+1))
@@ -1086,6 +1122,11 @@ def _fingerprint(folder, project_name, project_address=''):
     paths.update(Path(tsn_coeffs.TSN_DIR).glob('*.json'))
     paths.update((Path(__file__).parents[2] / 'data' / 'tsn_general').glob('*.json'))
     paths.update((Path(__file__).parents[2] / 'data' / 'tsn_supplements').glob('*.json'))
+    paths.add(Path(__file__).with_name('ifc_estimate.py'))
+    paths.update(Path(__file__).parent / 'vor_generation' / name for name in ('elements.py', 'source_totals.py', 'mapping.py'))
+    if (folder / 'ВОР_заказчика_разбор.json').is_file():
+        paths.add(folder / 'ВОР_заказчика_разбор.json')
+    paths.add(Path(__file__).with_name('works_final_selector.py'))
     paths.add(Path(__file__).with_name('coefficient_evidence.py'))
     paths.add(Path(__file__).parent / 'architecture' / 'document_context.py')
     paths.update(base / (kind + ext) for base in (folder, folder.parent, folder.parent.parent)
@@ -1153,6 +1194,9 @@ def build_periods(folder, period_index, *, addition=None, project_name='', proje
     if period_index is not None:
         periods.insert(0, ('selected', period_index, 'Выбранный период'))
     results = []
+    from .ifc_estimate import measured_groups
+    from copy import deepcopy
+    measured = measured_groups(folder) if selected_data is None else None
     with TemporaryDirectory(prefix='estimate_periods_', dir=folder.parent) as temp:
         root = Path(temp)
         for label, index, sheet in periods:
@@ -1177,7 +1221,8 @@ def build_periods(folder, period_index, *, addition=None, project_name='', proje
             shutil.copy2(source_file(folder), work / source_file(folder).name)
             if progress:
                 progress(1 if label == 'selected' else 2, 4, ('Выбранный' if label == 'selected' else 'Текущий') + ' период: получение цен из сборника')
-            period = works_fetcher.prepare_estimate_period(work, work, index)
+            inputs = {'source_rows': deepcopy(measured)} if measured else {}
+            period = works_fetcher.prepare_estimate_period(work, work, index, **inputs)
             actual_addition = period_addition({'title':period['title']})
             if label == 'selected' and addition is not None and actual_addition != addition:
                 raise ValueError(f'Дополнение {addition} не соответствует периоду цифрового сборника: {period["title"]}')
@@ -1185,7 +1230,7 @@ def build_periods(folder, period_index, *, addition=None, project_name='', proje
                 progress(2 if label == 'selected' else 3, 4, ('Выбранный' if label == 'selected' else 'Текущий') + ' период: подбор коэффициентов')
             options = {'progress': lambda i, n, code: progress(2 if label == 'selected' else 3, 4,
                 f'{"Выбранный" if label == "selected" else "Текущий"} период: подбор коэффициентов {code} ({i + 1}/{n})')} if progress else {}
-            results.append(prepare(work, ifc_run=folder, project_name=project_name, project_address=project_address, document_paths=document_paths, **options))
+            results.append(prepare(work, ifc_run=folder, project_name=project_name, project_address=project_address, document_paths=document_paths, **inputs, **options))
         if progress:
             progress(4, 4, 'Формирование файла сметы')
         book = Workbook()
@@ -1215,6 +1260,8 @@ def build_periods(folder, period_index, *, addition=None, project_name='', proje
             (folder / 'Смета_данные_selected.json').unlink(missing_ok=True)
     return {'file':str(target), 'positions':sum('code' in r for r in results[0]['rows']),
             'warnings':list(dict.fromkeys(w for data in results for w in data['warnings'])),
+            'unpriced': {sheet: sorted({r['code'] for r in data['rows'] if r.get('code') and r.get('total') is None})
+                         for data, (_, _, sheet) in zip(results, periods)},
             'period':results[0]['period'], 'current_period':results[-1]['period']}
 
 
@@ -1223,14 +1270,14 @@ def _apply_mix_allowance(rows):
     import pandas as pd
     from .works_cost import _get_corrected_volume
     measured = [r for r in rows if 'code' in r]
-    if not any(r['code'].startswith('1.') and re.search(r'смесь бетон|^бетон', r['title'], re.I) for r in measured):
+    if not any(is_resource_code(r['code']) and re.search(r'смесь бетон|^бетон', r['title'], re.I) for r in measured):
         return
     frame = pd.DataFrame([{'Шифр ТСН':r['code'], 'Наименование расценки/ресурса':r['title'],
                            'Объём работ':r['quantity_exact'], '_norm_group':r['group_id'],
                            'Источник объёма':r['work'].get('volume_source', '')} for r in measured])
     corrected = _get_corrected_volume(frame)
     for row, (_, value) in zip(measured, corrected.iterrows()):
-        if not row['code'].startswith('1.') or not re.search(r'смесь бетон|^бетон', row['title'], re.I):
+        if not is_resource_code(row['code']) or not re.search(r'смесь бетон|^бетон', row['title'], re.I):
             continue
         before, after = row['quantity_exact'], number(value['Объём работ'])
         if before is None or after is None or before == float(after):

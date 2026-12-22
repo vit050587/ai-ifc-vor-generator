@@ -3,6 +3,11 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from itertools import product
 
 
+def is_resource_code(code):
+    # A mix without a compatible catalogue grade still belongs to the concrete work.
+    return code.startswith('1.') or code == 'Смесь IFC'
+
+
 def number(value):
     if value is None or isinstance(value, bool):
         return None

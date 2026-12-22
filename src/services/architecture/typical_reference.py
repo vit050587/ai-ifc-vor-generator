@@ -9,6 +9,12 @@ import math
 REFERENCE = Path(__file__).resolve().parents[3] / 'data' / 'architecture_vor_reference.json'
 
 
+def refresh():
+    """A changed reference invalidates both rows and their derived matching indexes."""
+    for cached in (rows, _vocabulary, _repair_words, _tokens, _index):
+        cached.cache_clear()
+
+
 def _norm(value):
     return re.sub(r'\s+', ' ', str(value or '').casefold().replace('ё', 'е')).strip()
 

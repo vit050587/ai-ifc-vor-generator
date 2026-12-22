@@ -49,6 +49,9 @@ class SectionCatalog:
         source_path = tuple(str(v) for v in source_path if v)
         text = ' '.join(str(facts.get(k) or '') for k in ('Name', 'Имя', 'ObjectType', 'name', 'typeName'))
         text = text or title or ' '.join(source_path)
+        if facts.get('source_kind'):
+            # A source heading can mention several structures after the component name.
+            text = text.split(' — общий объём армирования', 1)[0]
         context = ' '.join(source_path)
         pit = pit_scope(facts, source_path)
         part_text = str(facts.get('part') or facts.get('Тип_этажа') or facts.get('levelType') or '')
@@ -59,7 +62,7 @@ class SectionCatalog:
                 from .vor_generation.elements import _storey_part
                 _, resolved = _storey_part(storey, facts.get('Отметка_этажа', ''))
                 part = resolved
-        kind = mapping.detect_kind(text)
+        kind = 'crane_foundation' if facts.get('crane_foundation') else mapping.detect_kind(text)
         if re.search(r'лестничн.*(?:площад|клетк)|(?:площад|клетк).*лестничн', norm(text)):
             kind = 'stair'
         if pit:
@@ -162,7 +165,27 @@ def group_facts(rows):
     return facts
 
 
-def sectioned_positions(positions, section_catalog=None, *, show_groups=True):
+def _estimate_group(section, facts):
+    """Use confirmed IFC dimensions or the original reinforcement heading."""
+    from .estimate_calculation import number
+    from .vor_generation.source_totals import wall_band
+    kind = section.kind
+    name = str(facts.get('Имя') or facts.get('name') or '').split(' — общий объём')[0]
+    if kind == 'wall':
+        width = number(facts.get('Длина_Width_мм')) or number(facts.get('Ширина, мм'))
+        widths = mapping.thickness_values(name)
+        return wall_band(width or (widths[0] if len(widths) == 1 else None))
+    if kind == 'beam':
+        pair = re.search(r'(\d+)\s*[xх×]\s*(\d+)\s*мм', name, re.I)
+        if pair:
+            a, b = map(int, pair.groups())
+            return f'Балки сечением {a}х{b}; периметр {2*(a+b)} мм'
+        return 'Балки без указания полного сечения'
+    return {'foundation_slab': 'Фундаментная плита', 'slab': 'Плиты перекрытия',
+            'parapet': 'Парапеты', 'column': 'Колонны и пилоны'}.get(kind)
+
+
+def sectioned_positions(positions, section_catalog=None, *, show_groups=True, estimate_groups=False):
     """Apply the project hierarchy and omit pit formwork without recalculating amounts."""
     section_catalog = section_catalog or catalog()
     blocks, heading, used = [], '', True
@@ -186,17 +209,35 @@ def sectioned_positions(positions, section_catalog=None, *, show_groups=True):
         section = (Section(tuple(explicit_path), None, mapping.detect_part(explicit_path[0]),
                            'unknown', facts.get('source_vor_order', 0), 'source')
                    if explicit_path else section_catalog.resolve(facts, source_path, record.get('title') or heading))
-        if pit and section:
-            heading = 'Фундаментная плита'
+        if estimate_groups and section and not explicit_path:
+            if len(section.path) == 3 and (facts.get('Тип элемента') or facts.get('source_kind')):
+                group = _estimate_group(section, facts)
+                if group:
+                    section = replace(section, path=(*section.path, group))
+            if len(section.path) == 4:
+                record['estimate_group'] = section.path[-1]
         record['section_path'] = list(section.path) if section else []
         for resource in resources:
             resource['section_path'] = list(record['section_path'])
-        blocks.append((section, heading, record, resources))
+        blocks.append((section, 'Приямки' if pit and section else heading, record, resources))
     retain_empty()
     # Unclassified source groups retain their original order and heading.
     part_order = {'underground': 0, 'above': 1, 'parking': 2}
-    blocks.sort(key=lambda b: (part_order.get(b[0].part, 3), b[0].order, b[0].path)
-                if b[0] else (4, len(section_catalog.sections), ()))
+    def order(block):
+        section, heading, record, _ = block
+        if not section:
+            return 4, len(section_catalog.sections), ()
+        group = (record or {}).get('estimate_group')
+        rank = 0
+        if group:
+            from .vor_generation.source_totals import wall_order
+            if group == 'Фундамент под башенный кран':
+                rank = 1
+            elif group.startswith('Стены '):
+                rank = wall_order(group)
+        return (part_order.get(section.part, 3), section.order, rank, section.path,
+                pit_scope((record or {}).get('facts') or {}, [heading]))
+    blocks.sort(key=order)
     previous_path, previous_group = (), None
     for section, heading, record, resources in blocks:
         path = section.path if section else ()
