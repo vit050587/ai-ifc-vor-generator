@@ -665,6 +665,7 @@ class SessionManager:
             name=f"IFC-Processing-{session_id[:8]}"
         )
         thread.start()
+        self._start_3d_model_bg(session_id)
         
         return {
             "session_id": session_id,
@@ -731,8 +732,6 @@ class SessionManager:
                     raise RuntimeError("Не удалось найти созданный Excel файл")
             
             # Перемещаем исходные файлы в original/
-            # Примечание: GLB-модель больше не создаётся автоматически.
-            # Она формируется по запросу пользователя (кнопка "3D модель").
             original_dir = self._prepare_original_dir(session_dir)
             
             # Находим Excel в original/
@@ -768,6 +767,10 @@ class SessionManager:
             # Только для КР: в АР цифровой сборник не используется.
             if processing_type == "KR":
                 self._start_position_links_bg(session_id)
+
+            # GLB готовится в фоне, чтобы кнопка «Просмотр 3D-модели» открывала модель сразу.
+            # Для нескольких IFC общая модель появляется только после сборки в воркере.
+            self._start_3d_model_bg(session_id)
 
         except Exception as e:
             import traceback
@@ -877,6 +880,8 @@ class SessionManager:
             name=f"Check-Model-{session_id[:8]}",
         )
         thread.start()
+        # GLB готовится в фоне параллельно проверке, чтобы подсветка открывалась сразу.
+        self._start_3d_model_bg(session_id)
 
         return {
             "session_id": session_id,
@@ -955,8 +960,6 @@ class SessionManager:
                     formwork=False,
                 )
 
-                del ifc_model
-
                 if not raw_path or not os.path.exists(raw_path):
                     raise RuntimeError(
                         f"Не удалось выгрузить параметры элементов IFC: {original_name}"
@@ -970,6 +973,14 @@ class SessionManager:
                     )
                 with open(raw_json_path, "r", encoding="utf-8") as stream:
                     rows = json.load(stream)
+                # Фрагмент стены (U-образная стена, короткий переход) касается
+                # явной стены — проверке сечения нужна эта отметка.
+                from src.services.check_model.adjacency import mark_adjacent_walls
+                try:
+                    mark_adjacent_walls(ifc_model, rows)
+                except Exception:
+                    logger.warning("Не удалось отметить смежные стены", exc_info=True)
+                del ifc_model
                 for row in rows:
                     row["Файл"] = original_name
                 merged_rows.extend(rows)
@@ -3266,6 +3277,13 @@ class SessionManager:
                 if os.path.isfile(p) and os.path.getsize(p) > 0:
                     return p
         return None
+
+    def _start_3d_model_bg(self, session_id: str) -> None:
+        """Фоновая генерация GLB при старте обработки/проверки; ошибка не прерывает основной процесс."""
+        try:
+            self.ensure_3d_model(session_id)
+        except Exception as e:
+            logger.info(f"3D модель не запущена в фоне для сессии {session_id}: {e}")
 
     def ensure_3d_model(self, session_id: str) -> Dict[str, Any]:
         """Запускает генерацию GLB по запросу (только для IFC-сессий).

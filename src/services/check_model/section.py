@@ -29,6 +29,8 @@ BBOX_LENGTH = "QTO_bbox::Длина_мм"    # больший горизонта
 BBOX_WIDTH = "QTO_bbox::Ширина_мм"    # меньший горизонтальный габарит меша
 BBOX_HEIGHT = "QTO_bbox::Высота_мм"
 MESH_VOLUME = ("QTO_geom::Объём_м3", "QTO_bbox::Объём_м3")  # объём меша, не габарита
+# Отметка смежности (adjacency.mark_adjacent_walls): элемент касается явной стены.
+ADJACENT_WALL = "QTO_bbox::Смежная_стена"
 
 WALL_CLASSES = frozenset({"IfcWall", "IfcWallStandardCase", "IfcWallElementedCase"})
 COLUMN_CLASSES = frozenset({"IfcColumn", "IfcColumnStandardCase"})
@@ -81,6 +83,13 @@ def _footprint_mm2(row: Mapping[str, Any], height_mm: Optional[float]) -> Option
     if volume is None or not height_mm:
         return None
     return volume * 1_000_000_000.0 / height_mm
+
+
+def _adjacent_wall(row: Mapping[str, Any]) -> bool:
+    """Элемент касается другой явной стены (отметка из ``adjacency.py``)."""
+    return str(row.get(ADJACENT_WALL) or "").strip().lower() in (
+        "true", "1", "да", "yes",
+    )
 
 
 def _load_bearing(row: Mapping[str, Any]) -> Optional[bool]:
@@ -200,6 +209,18 @@ def check(
         result["candidates"] = ["pylon"]
     else:
         result["candidates"] = ["wall"]
+    # Фрагмент стены (U-образная стена из нескольких элементов, короткий
+    # переход) касается явной стены — это стена, а не колонна/пилон.
+    # shortcut: сечение с b/a <= 2,5 остаётся колонной даже в стене,
+    # уточнять по оси стены, когда такой случай появится.
+    if (
+        kind == "wall"
+        and result["candidates"] != ["wall"]
+        and ratio > COLUMN_RATIO
+        and _adjacent_wall(data)
+    ):
+        result["candidates"] = ["wall"]
+        notes.append("Касается явной стены: фрагмент стены, а не колонна/пилон")
     expected = "column" if result["candidates"][0] in ("column", "pylon") else "wall"
     # Без высоты элемента критерий h/b > 3 не проверен: вывод делается только
     # там, где он не может изменить результат (b/a <= 2,5 — колонна).
@@ -256,6 +277,28 @@ if __name__ == "__main__":  # самопроверка: python -m src.services.c
         {"IfcClass": "IfcWall", **_bearing, **_bbox(300, 730, 4800), **_mesh(4800, 1.05)}, {}
     )
     assert _short["candidates"] == ["column"] and _short["status"] == "conflict", _short
+    # Фрагмент стены (U-образная стена из трёх элементов) касается явной
+    # стены: 300x1800x6350 — стена, а не колонна.
+    _fragment = check(
+        {"IfcClass": "IfcWall", **_bearing, **_bbox(300, 1800, 6350),
+         ADJACENT_WALL: True},
+        {},
+    )
+    assert _fragment["candidates"] == ["wall"] and _fragment["status"] == "confirmed", _fragment
+    # Короткий переход стены 250x800x400 (b/a = 3,2) — стена, а не пилон.
+    _transition = check(
+        {"IfcClass": "IfcWall", **_bearing, **_bbox(250, 800, 400),
+         ADJACENT_WALL: True},
+        {},
+    )
+    assert _transition["candidates"] == ["wall"] and _transition["status"] == "confirmed", _transition
+    # Колонное сечение b/a <= 2,5 остаётся колонной даже при касании стены.
+    _pier = check(
+        {"IfcClass": "IfcWall", **_bearing, **_bbox(300, 600, 6350),
+         ADJACENT_WALL: True},
+        {},
+    )
+    assert _pier["candidates"] == ["column"] and _pier["status"] == "conflict", _pier
     # Подоконная часть 160x1320 высотой 860 при этаже 4050: высота элемента
     # даёт h/b = 0,65 — это стена, а не колонна.
     _sill = check(
