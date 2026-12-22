@@ -1,37 +1,30 @@
 (() => {
   let reportLocks=0, previousOverflow;
   const esc=value=>String(value??'').replace(/ВОР (?:заказчика|застройщика)/gi, 'ВОР проекта').replace(/заказчика|застройщика/gi, 'проекта').replace(/заказчик|застройщик/gi, 'проект').replace(/[&<>"']/g, char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-  const reportUrl=new URL('report.html?v=12',document.currentScript.src);
-  window.openFinalReport=async (sid, API_BASE)=>{
+  const reportUrl=new URL('report.html',document.currentScript.src);
+  window.openFinalReport=async (sid, API_BASE,mount)=>{
     if(!sid)return;
     const button=document.getElementById('finalReportBtn');
     if(button)button.disabled=true;
-    let message=document.getElementById('finalReportMessage');
+    let message=document.getElementById('typVorMsg') || document.getElementById('finalReportMessage');
     if(!message){message=document.createElement('span');message.id='finalReportMessage';message.setAttribute('role','status');if(button)button.after(message);}
     message.textContent='Загрузка итогового отчёта…';
     try{
       const response=await fetch(`${API_BASE}/session/${sid}/final-report`),data=await response.json();
+      if(button && !button.isConnected)return;
       if(!response.ok)throw new Error(data.detail||'Не удалось открыть итоговый отчёт');
-      message.textContent='';showTypicalReview(data,sid,API_BASE);
+      message.textContent='';(mount||createReportHost(sid,API_BASE))('vor',{type:'final-report-data',data});
+      return data.rebuilt;
     }catch(error){message.textContent=error.message;}
     finally{if(button)button.disabled=false;}
   };
-  const estimateReportUrl=new URL('estimate_report.html?v=14',document.currentScript.src);
-  window.openEstimateReport=async (sid, API_BASE)=>{
+  const estimateReportUrl=new URL('estimate_report.html',document.currentScript.src);
+  window.openEstimateReport=async (sid, API_BASE,mount)=>{
     if(!sid)return;
     try{
       const response=await fetch(`${API_BASE}/session/${encodeURIComponent(sid)}/estimate/compare`),report=await response.json();
       if(!response.ok||report.status!=='ready')throw new Error(report.detail||'Не удалось открыть сравнение смет');
-      const opener=document.activeElement,dialog=document.createElement('dialog'),frame=document.createElement('iframe');
-      dialog.className='vor-report-host';dialog.setAttribute('aria-label','Итоговый отчёт по сметам');
-      if(reportLocks++===0){previousOverflow=[document.body.style.overflow,document.documentElement.style.overflow];document.body.style.overflow='hidden';document.documentElement.style.overflow='hidden';}
-      frame.title='Итоговое сравнение смет';frame.src=estimateReportUrl.href;
-      frame.onload=()=>frame.contentWindow.postMessage({type:'estimate-report-data',report,sid,API_BASE},location.origin);
-      const receive=event=>{if(event.origin===location.origin&&event.source===frame.contentWindow&&event.data?.type==='close-estimate-report')dialog.close();};
-      window.addEventListener('message',receive);
-      dialog.addEventListener('cancel',event=>event.preventDefault());
-      dialog.addEventListener('close',()=>{window.removeEventListener('message',receive);dialog.remove();if(--reportLocks===0){document.body.style.overflow=previousOverflow[0];document.documentElement.style.overflow=previousOverflow[1];}if(opener?.isConnected)opener.focus();},{once:true});
-      dialog.appendChild(frame);document.body.appendChild(dialog);dialog.showModal();
+      (mount||createReportHost(sid,API_BASE))('estimate',{type:'estimate-report-data',report});
     }catch(error){alert(error.message);}
   };
   function typicalQuantityState(row, tolerances){
@@ -55,7 +48,10 @@
   function typicalRowState(row, tolerances){
     if(row.rebarTotalMismatch)return 'different';
     const state=typicalQuantityState(row,tolerances);
-    if(['matched','tolerance'].includes(state)&&(['mismatch','missing_data'].includes(row.parameterComparison?.status)||row.status==='group_composition_difference'||row.sectionResourceDifference||row.pileMarkDifference||row.concreteDifference))return 'different';
+    if(['matched','tolerance'].includes(state)){
+      if(row.resourceDifference||row.sectionResourceDifference||row.concreteDifference)return 'resources';
+      if(['mismatch','missing_data'].includes(row.parameterComparison?.status)||row.status==='group_composition_difference'||row.pileMarkDifference)return 'different';
+    }
     if(state==='matched'&&row.sectionPartial)return 'tolerance';
     if(state==='matched'&&row.copiedFromVor)return 'copied';
     return state;
@@ -71,7 +67,7 @@
     if(row.parentRebarCheck&&state==='customer')return '—';
     if((row.generatedVolumeSource||row.customerVolumeSource||'').includes('Работа не является типовой'))return 'Работа не является типовой';
     if(state==='unassigned')return 'Секция не определена; объёмы не сравниваются';
-    if(row.sectionPartial)reasons.push('Часть элементов группы не распределена по секциям; объём экспертизы неполный');
+    if(row.sectionPartial)reasons.push('Часть элементов группы не распределена по секциям; расчётный объём неполный');
     if(row.sectionCounterpartUnassigned)reasons.push('На другой стороне есть объёмы без указания секции');
     if(state==='empty')reasons.push('Нет данных об объёмах');
     else if(state==='customer')reasons.push('Не найдено в IFC модели');
@@ -85,12 +81,12 @@
     }
     if(row.status==='group_composition_difference')reasons.push(row.groupDifference||'Различается состав группы');
     if(row.concreteDifference)reasons.push(row.concreteDifference);
-    if(row.sectionResourceDifference)reasons.push('Различается состав или параметры ресурсов');
+    if(row.sectionResourceDifference||(row.resourceDifference&&!row.concreteDifference))reasons.push('Различается состав или параметры ресурсов');
     const parameters=row.parameterComparison||{};
     if(['mismatch','missing_data'].includes(parameters.status)){
-      const details=(parameters.differences||[]).map(item=>`${item.label}: в проекте — ${item.customer||'не указано'}, у экспертизы — ${item.generated||'не указано'}`);
+      const details=(parameters.differences||[]).map(item=>`${item.label}: в проекте — ${item.customer||'не указано'}, в расчёте — ${item.generated||'не указано'}`);
       details.push(...(parameters.missingCustomer||[]).map(label=>`${label}: в проекте — не указано`));
-      details.push(...(parameters.missingGenerated||[]).map(label=>`${label}: у экспертизы — не указано`));
+      details.push(...(parameters.missingGenerated||[]).map(label=>`${label}: в расчёте — не указано`));
       reasons.push(details.length?'Сметные параметры: '+details.join('; '):'Сметные параметры не совпадают или не заполнены');
     }
     if((row.status==='group_composition_difference'||row.concreteDifference||['mismatch','missing_data'].includes(parameters.status))&&['matched','tolerance'].includes(state))reasons.unshift(state==='matched'?'Объём совпадает':'Объём в допуске');
@@ -99,24 +95,118 @@
   function typicalReview(row,reviews,tolerances){
     return reviews[row.reviewId]||(['matched','copied'].includes(typicalRowState(row,tolerances))?{reason:'none',decision:'passed'}:{});
   }
-  function showTypicalReview(data, sid, API_BASE){
-    document.getElementById('typicalReviewModal')?.close();
-    const opener=document.activeElement,dialog=document.createElement('dialog'),frame=document.createElement('iframe');
-    dialog.id='typicalReviewModal';dialog.className='vor-report-host';dialog.setAttribute('aria-label','Итоговый отчёт');
-    if(reportLocks++===0){previousOverflow=[document.body.style.overflow,document.documentElement.style.overflow];document.body.style.overflow='hidden';document.documentElement.style.overflow='hidden';}
-    frame.title='Сравнение ВОР';frame.src=reportUrl.href;
-    frame.onload=()=>frame.contentWindow.postMessage({type:'final-report-data',data,sid,API_BASE},location.origin);
-    const close=event=>{
-      if(event.origin!==location.origin||event.source!==frame.contentWindow)return;
-      if(event.data?.type==='close-final-report')dialog.close();
-      if(event.data?.type==='download-final-report'&&event.data.blob instanceof Blob){
+  function createReportHost(sid,API_BASE){
+    const opener=document.activeElement,dialog=document.createElement('dialog');
+    dialog.className='vor-report-host';
+    dialog.setAttribute('aria-label','Сравнительный анализ');
+    const frames={},tabs={};
+    const labels={vor:'Сравнительный анализ ВОР',estimate:'Сравнительный анализ Сметы'};
+    const buttons={vor:'finalReportBtn',estimate:'estimateReportBtn'};
+    const current=()=>typeof currentSessionId!=='undefined'&&sid===currentSessionId;
+    let active,busy=false;
+    const nav=document.createElement('nav'),list=document.createElement('div'),status=document.createElement('span');
+    nav.id='reportNavigation';
+    list.setAttribute('role','tablist');
+    list.setAttribute('aria-label','Сравнительные анализы');
+    status.setAttribute('role','status');
+    function select(kind){
+      active=kind;
+      for(const [key,frame] of Object.entries(frames))frame.hidden=key!==kind;
+      for(const [key,tab] of Object.entries(tabs)){
+        tab.setAttribute('aria-selected',String(key===kind));
+        tab.tabIndex=key===kind?0:-1;
+      }
+    }
+    async function switchTab(kind){
+      if(busy||!current()||kind===active)return;
+      busy=true;
+      try{
+        const report=frames[active].contentWindow;
+        if(active==='estimate'&&report.canLeaveEstimate&&!await report.canLeaveEstimate())return;
+        if(active==='vor'&&report.document.getElementById('saveReview')?.disabled)return;
+        if(!dialog.open)return;
+        status.textContent='';
+        if(frames[kind])select(kind);
+        else{
+          status.textContent='Загрузка…';
+          const source=document.getElementById(buttons[kind]);
+          await source.loadReport(mount);
+          const message=document.getElementById(kind==='vor'?'typVorMsg':'estimateMsg');
+          status.textContent=frames[kind]?'':message?.textContent||'Не удалось открыть отчёт';
+        }
+      }finally{
+        busy=false;
+        if(dialog.open)tabs[active].focus();
+      }
+    }
+    if(current()){
+      for(const [kind,id] of Object.entries(buttons)){
+        const source=document.getElementById(id);
+        if(!source||source.hidden)continue;
+        const tab=tabs[kind]=document.createElement('button');
+        tab.type='button';
+        tab.textContent=labels[kind];
+        tab.setAttribute('role','tab');
+        tab.setAttribute('aria-controls','report-'+kind);
+        tab.onclick=()=>switchTab(kind);
+        tab.onkeydown=event=>{
+          if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+          event.preventDefault();
+          const keys=Object.keys(tabs);
+          switchTab(event.key==='Home'?keys[0]:event.key==='End'?keys.at(-1):keys.find(key=>key!==kind)||kind);
+        };
+        list.appendChild(tab);
+      }
+      if(Object.keys(tabs).length===2)nav.appendChild(list);
+      nav.appendChild(status);
+      const downloads=document.createElement('div');
+      nav.appendChild(downloads);
+      nav.refresh=()=>{
+        downloads.replaceChildren();
+        if(!current())return;
+        for(const id of ['downloadVor','downloadEstimate']){
+          const source=document.getElementById(id);
+          if(!source||source.hidden)continue;
+          const link=source.cloneNode(true);
+          link.removeAttribute('id');
+          downloads.appendChild(link);
+        }
+      };
+      nav.refresh();
+      dialog.appendChild(nav);
+    }
+    function mount(kind,payload){
+      if(!dialog.open)return;
+      const frame=frames[kind]=document.createElement('iframe');
+      frame.id='report-'+kind;
+      frame.title=labels[kind];
+      frame.setAttribute('role','tabpanel');
+      frame.src=(kind==='vor'?reportUrl:estimateReportUrl).href;
+      frame.onload=()=>frame.contentWindow.postMessage({...payload,sid,API_BASE},location.origin);
+      dialog.appendChild(frame);
+      select(kind);
+    }
+    const receive=event=>{
+      if(event.origin!==location.origin||!dialog.open)return;
+      const type=event.data?.type;
+      if(event.source===frames[active]?.contentWindow&&type===(active==='vor'?'close-final-report':'close-estimate-report'))dialog.close();
+      if(type==='download-final-report'&&event.source===frames.vor?.contentWindow&&event.data.blob instanceof Blob){
         const url=URL.createObjectURL(event.data.blob),link=document.createElement('a');
         link.href=url;link.download='Итоговый_отчёт.xlsx';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
       }
     };
-    window.addEventListener('message',close);
-    dialog.addEventListener('close',()=>{window.removeEventListener('message',close);dialog.remove();if(--reportLocks===0){document.body.style.overflow=previousOverflow[0];document.documentElement.style.overflow=previousOverflow[1];}if(opener?.isConnected)opener.focus();},{once:true});
-    dialog.appendChild(frame);document.body.appendChild(dialog);dialog.showModal();
+    window.addEventListener('message',receive);
+    dialog.addEventListener('cancel',event=>event.preventDefault());
+    dialog.addEventListener('close',()=>{
+      window.removeEventListener('message',receive);
+      dialog.remove();
+      if(--reportLocks===0){document.body.style.overflow=previousOverflow[0];document.documentElement.style.overflow=previousOverflow[1];}
+      if(opener?.isConnected)opener.focus();
+    },{once:true});
+    if(reportLocks++===0){previousOverflow=[document.body.style.overflow,document.documentElement.style.overflow];document.body.style.overflow='hidden';document.documentElement.style.overflow='hidden';}
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    return mount;
   }
 
   function mountReport(data,sid,API_BASE){
@@ -126,10 +216,10 @@
     let rows=data.comparisonRows||[];const reviews=data.expertReviews||{};
     const reasons=data.reviewReasons||{},decisions=data.reviewDecisions||{};
     const tolerances={...(data.summary?.tolerances||{concrete:3,formwork:3,rebar:3,pieces:0,other:3})};
-    const labels={matched:'Совпало',copied:'Совпало, скопировано из ВОР проекта',tolerance:'В допуске',different:'Отклонение',expert:'Только у экспертизы',customer:'Только в ВОР проекта',empty:'Нет данных',unassigned:'Без разбивки'};
-    const classes={matched:'s-m',copied:'s-m',tolerance:'s-t',different:'s-b',expert:'s-o',customer:'s-o',empty:'s-u',unassigned:'s-u'};
+    const labels={matched:'Совпало',copied:'Совпало, скопировано из ВОР проекта',tolerance:'В допуске',different:'Отклонение',resources:'Отличие ресурсов',expert:'Только в расчёте',customer:'Только в ВОР проекта',empty:'Нет данных',unassigned:'Без разбивки'};
+    const classes={matched:'s-m',copied:'s-m',tolerance:'s-t',different:'s-b',resources:'s-t',expert:'s-o',customer:'s-o',empty:'s-u',unassigned:'s-u'};
     const filterState=row=>{const state=typicalRowState(row,tolerances);return state==='copied'?'matched':state;};
-    const colors={matched:'ok',tolerance:'tol',different:'bad',expert:'only',customer:'only',empty:'unit',unassigned:'unit'};
+    const colors={matched:'ok',tolerance:'tol',different:'bad',resources:'tol',expert:'only',customer:'only',empty:'unit',unassigned:'unit'};
     const number=v=>v==null?'—':Number(v).toLocaleString('ru-RU',{maximumFractionDigits:5});
     const byId=id=>document.getElementById(id);
     const tbody=byId('tb'),kpis=byId('kpis'),aside=byId('aside'),card=byId('card'),tip=byId('tip');
@@ -184,7 +274,7 @@
         return (row.templateOnly||!sectionFilter.value||mode.value!=='sections'||(sectionFilter.value==='__unassigned__'?row.sectionUnassigned:!row.sectionUnassigned&&row.sections===sectionFilter.value))&&(!selectedStatus||state===selectedStatus)&&!(onlyBad&&['empty','matched','tolerance','unassigned'].includes(state))&&
           (!query||['work','generatedWork','customerWork','elementGroup','displayGroup','section','subsection','part','code'].map(k=>row[k]||'').join(' ').toLocaleLowerCase('ru').includes(query));
       }).map(row=>row.reviewId));
-      if(['different','expert','customer'].includes(selectedStatus)||onlyBad){
+      if(['different','resources','expert','customer'].includes(selectedStatus)||onlyBad){
         const families=new Set(rows.filter(row=>visible.has(row.reviewId)).map(row=>row.parentReviewId||row.reviewId));
         rows.forEach(row=>{
           const inSection=!sectionFilter.value||mode.value!=='sections'||(sectionFilter.value==='__unassigned__'?row.sectionUnassigned:!row.sectionUnassigned&&row.sections===sectionFilter.value);
@@ -230,11 +320,11 @@
       const block=(label,text)=>`<h4>${label}</h4><div class="txt">${esc(text||'—')}</div>`;
       card.innerHTML=`<h3>${esc(row.work||row.generatedWork||row.customerWork)}</h3><div class="hint">${esc(row.displayGroup??row.elementGroup)} · № ${esc(row.displayCode||row.code)} · <span class="pill ${classes[state]}">${labels[state]}</span></div>`+
         (row.displayGroup!==undefined&&row.displayGroup!==row.elementGroup?block('Группа в исходных данных',row.elementGroup):'')+
-        (row.inlineResource?block('Ресурс — обоснование проекта',volumeNote(row.inlineResource,'customer'))+block('Ресурс — обоснование экспертизы',volumeNote(row.inlineResource,'generated')):'')+
+        (row.inlineResource?block('Ресурс — обоснование проекта',volumeNote(row.inlineResource,'customer'))+block('Ресурс — обоснование расчёта',volumeNote(row.inlineResource,'generated')):'')+
         block('Причина отклонения',typicalDeviationReason(row,tolerances))+
         block('Обоснование — проект',row.customerVolumeSource||row.customerReason)+block('Расчёт — проект',row.customerCalculation)+
-        block('Обоснование — экспертиза',row.generatedVolumeSource||row.modelReason)+block('Расчёт — экспертиза',row.generatedCalculation)+
-        `<form><h4><label for="cs">Комментарий эксперта к строке</label></h4><textarea id="cs" name="comment" maxlength="10000" rows="5">${esc(review.comment??(review.reason==='none'?'':reasons[review.reason]||''))}</textarea><h4><label for="ds">Решение экспертизы</label></h4><select id="ds" name="decision" required>${options(decisions,review.decision)}</select><button id="saveReview" type="submit">Сохранить решение</button><p id="reviewMessage" role="status"></p></form>`;
+        block('Обоснование — расчёт',row.generatedVolumeSource||row.modelReason)+block('Расчёт — расчёт',row.generatedCalculation)+
+        `<form><h4><label for="cs">Комментарий эксперта к строке</label></h4><textarea id="cs" name="comment" maxlength="10000" rows="5">${esc(review.comment??(review.reason==='none'?'':reasons[review.reason]||''))}</textarea><h4><label for="ds">Решение эксперта</label></h4><select id="ds" name="decision" required>${options(decisions,review.decision)}</select><button id="saveReview" type="submit">Сохранить решение</button><p id="reviewMessage" role="status"></p></form>`;
       card.querySelector('form').onsubmit=async event=>{
         event.preventDefault();const button=byId('saveReview'),message=byId('reviewMessage'),rowId=row.reviewId;
         button.disabled=true;
@@ -273,3 +363,6 @@
     window.addEventListener('message',receive);
   }
 })();
+
+
+
