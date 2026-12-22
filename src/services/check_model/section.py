@@ -110,6 +110,29 @@ def _load_bearing(row: Mapping[str, Any]) -> Optional[bool]:
     return found.pop() if len(found) == 1 else None
 
 
+_MATERIAL_KEY = re.compile(r"(?:^|::|_)(?:Материал|Material)$", re.I)
+_BEARING_MATERIAL = re.compile(r"железобетон|ж/б", re.I)
+_NON_BEARING_MATERIAL = re.compile(
+    r"гипсокартон|гкл|гвл|перегород|минват|пенополистирол|стекл", re.I
+)
+
+
+def _material_bearing(row: Mapping[str, Any]) -> Optional[bool]:
+    """Несущая роль по материалу, если атрибут LoadBearing не заполнен.
+
+    Монолитный железобетон — несущий материал; лёгкие материалы (ГКЛ,
+    минвата, стекло) — ненесущие. ``None`` — материал ответа не даёт.
+    """
+    texts = [
+        str(value) for key, value in row.items()
+        if value not in (None, "") and _MATERIAL_KEY.search(str(key))
+    ]
+    joined = " ".join(texts)
+    bearing = bool(_BEARING_MATERIAL.search(joined))
+    non_bearing = bool(_NON_BEARING_MATERIAL.search(joined))
+    return bearing if bearing != non_bearing else None
+
+
 def check(
     row: Mapping[str, Any],
     values: Optional[Mapping[str, Any]] = None,
@@ -160,10 +183,21 @@ def check(
         "message": "",
     }
     bearing = _load_bearing(data)
+    material_bearing = None
+    if bearing is None:
+        material_bearing = _material_bearing(data)
+        bearing = material_bearing
+    bearing_note = ""
+    if material_bearing is not None:
+        bearing_note = (
+            "Атрибут несущей роли не заполнен; роль принята по материалу: "
+            + ("несущий" if material_bearing else "ненесущий")
+        )
     if bearing is False:
         result.update(
             status="not_applicable",
-            message="Элемент ненесущий; критерий несущих стен, колонн и пилонов не применяется.",
+            message="Элемент ненесущий; критерий несущих стен, колонн и пилонов не применяется."
+            + (f" {bearing_note}." if bearing_note else ""),
         )
         return result
     if re.search(r"кругл|кругов|оваль|тавров|двутавр|[Ø⌀]", text, re.I):
@@ -203,6 +237,8 @@ def check(
         sources=[BBOX_WIDTH, BBOX_LENGTH] + ([BBOX_HEIGHT] if height else []),
     )
     notes = [f"b/a = {ratio:g}" + (f"; h/b = {height / b:g}" if height else "")]
+    if bearing_note:
+        notes.append(bearing_note)
     if ratio <= COLUMN_RATIO or (height is not None and height / b > COLUMN_HEIGHT_RATIO):
         result["candidates"] = ["column"]
     elif ratio <= PYLON_RATIO:
@@ -325,4 +361,27 @@ if __name__ == "__main__":  # самопроверка: python -m src.services.c
         {"IfcClass": "IfcColumn", **_bearing}, {"RUS_Width": 500, "RUS_Height": 500}
     )
     assert _empty["candidates"] == [] and _empty["status"] == "unverified", _empty
+    # Атрибут несущей роли не заполнен: монолитный железобетон — несущий элемент.
+    _concrete = check(
+        {"IfcClass": "IfcWall", "Материал": "ADSK_Бетон_Железобетон_В30",
+         **_bbox(300, 63270, 3000), **_mesh(3000, 56.9)},
+        {},
+    )
+    assert _concrete["status"] == "confirmed", _concrete
+    assert "по материалу" in _concrete["message"], _concrete
+    # Короткая ж/б стена без атрибута — расхождение класса IFC с геометрией.
+    _concrete_short = check(
+        {"IfcClass": "IfcWall",
+         "Свойство::ExpCheck_Wall::MGE_Material": "Железобетон монолитный",
+         **_bbox(300, 730, 4800), **_mesh(4800, 1.05)},
+        {},
+    )
+    assert _concrete_short["status"] == "conflict", _concrete_short
+    # Гипсокартонная перегородка без атрибута — ненесущая, вне критерия.
+    _gkl = check(
+        {"IfcClass": "IfcWall", "Материал": "ГКЛ", **_bbox(300, 730, 4800),
+         **_mesh(4800, 1.05)},
+        {},
+    )
+    assert _gkl["status"] == "not_applicable", _gkl
     print("section.py: ok")

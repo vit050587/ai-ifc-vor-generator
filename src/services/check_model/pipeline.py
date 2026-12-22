@@ -20,7 +20,14 @@ import pandas as pd
 
 from src.core.logger import setup_logger
 
-from .section import COLUMN_CLASSES, LABELS, WALL_CLASSES, check as check_section
+from .section import (
+    COLUMN_CLASSES,
+    COLUMN_HEIGHT_RATIO,
+    COLUMN_RATIO,
+    LABELS,
+    WALL_CLASSES,
+    check as check_section,
+)
 from .summary import build_summary
 
 logger = setup_logger(__name__)
@@ -63,6 +70,22 @@ def _element_status(check: Optional[Dict[str, Any]]) -> Tuple[str, Optional[str]
     if check.get("status") == "confirmed":
         return STATUS_OK, kind
     return STATUS_UNVERIFIED, kind
+
+
+def _issue_reason(check: Dict[str, Any]) -> str:
+    """Причина вывода по геометрии: тот критерий, который сработал."""
+    kind = check["candidates"][0]
+    ratio = check.get("section_ratio")
+    height_ratio = check.get("height_ratio")
+    if kind == "column" and ratio and ratio > COLUMN_RATIO and height_ratio:
+        height, b = check.get("height_mm"), check.get("b_mm")
+        sizes = f" ({height:g} / {b:g} мм)" if height and b else ""
+        criterion = f"h/b = {height_ratio:g}{sizes}"
+    elif ratio:
+        criterion = f"b/a = {ratio:g}"
+    else:
+        criterion = ""
+    return f"{criterion}; по геометрии — {LABELS[kind].lower()}"
 
 
 def _now_iso() -> str:
@@ -304,10 +327,7 @@ def run_check_model(
                     "name": row.get("Name", ""),
                     "file": row.get("Файл", ""),
                     "kind": check["candidates"][0],
-                    "value": (
-                        f"b/a = {check['section_ratio']:g}; по геометрии — "
-                        f"{LABELS[check['candidates'][0]].lower()}"
-                    ),
+                    "value": _issue_reason(check),
                 }
                 for row, check in items
             ],
@@ -404,4 +424,17 @@ if __name__ == "__main__":  # самопроверка: python -m src.services.c
     assert _element_status({"status": "unverified", "candidates": []}) == (
         STATUS_UNVERIFIED, None,
     )
+    # Колонна по высоте (h/b > 3) — в причине именно h/b, а не b/a.
+    assert _issue_reason({
+        "candidates": ["column"], "section_ratio": 8.1, "height_ratio": 3.24,
+        "height_mm": 5250, "b_mm": 1620,
+    }) == "h/b = 3.24 (5250 / 1620 мм); по геометрии — колонна"
+    # Колонна по сечению — b/a.
+    assert _issue_reason({
+        "candidates": ["column"], "section_ratio": 1.5, "height_ratio": 4.0,
+    }) == "b/a = 1.5; по геометрии — колонна"
+    # Пилон и стена — по сечению.
+    assert _issue_reason({
+        "candidates": ["pylon"], "section_ratio": 3.0, "height_ratio": 2.0,
+    }) == "b/a = 3; по геометрии — пилон"
     print("pipeline.py: ok")
