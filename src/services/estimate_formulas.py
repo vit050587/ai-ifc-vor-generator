@@ -484,3 +484,51 @@ def cache_results(path, cache):
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def estimate_download(path):
+    """Remove old quantity warnings without rewriting formula caches or the stored estimate."""
+    from copy import deepcopy
+    from io import BytesIO
+
+    with ZipFile(path) as source:
+        raw = source.read('xl/styles.xml')
+        if b'FFF2CC' not in raw:
+            return path
+        styles = ET.fromstring(raw)
+        fills = {str(i) for i, fill in enumerate(styles.find('{*}fills'))
+                 if any(c.get('rgb', '').endswith('FFF2CC') for c in fill.findall('.//{*}fgColor'))}
+        formats = styles.find('{*}cellXfs')
+        warnings = {str(i): xf for i, xf in enumerate(formats) if xf.get('fillId') in fills}
+        replacements = {}
+        changed = {}
+        # The estimate writer uses sequential worksheet parts in workbook order.
+        sheets = ET.fromstring(source.read('xl/workbook.xml')).find('{*}sheets')
+        for index, sheet in enumerate(sheets, 1):
+            if sheet.get('name') not in (MAIN, 'Выбранный период', 'Текущий период'):
+                continue
+            name = f'xl/worksheets/sheet{index}.xml'
+            root = ET.fromstring(source.read(name))
+            for cell in root.iterfind('{*}sheetData/{*}row/{*}c'):
+                style = cell.get('s')
+                if style not in warnings or len(cell) or not re.fullmatch(r'E[0-9]+', cell.get('r', '')):
+                    continue
+                if style not in replacements:
+                    plain = deepcopy(warnings[style])
+                    plain.set('fillId', '0')
+                    replacements[style] = str(len(formats))
+                    formats.append(plain)
+                cell.set('s', replacements[style])
+                changed[name] = root
+        if not changed:
+            return path
+        formats.set('count', str(len(formats)))
+        changed['xl/styles.xml'] = styles
+        output = BytesIO()
+        with ZipFile(output, 'w') as destination:
+            for info in source.infolist():
+                name = info.filename
+                payload = ET.tostring(changed[name], encoding='utf-8') if name in changed else source.read(info)
+                destination.writestr(info, payload)
+        output.seek(0)
+        return output

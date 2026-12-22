@@ -36,7 +36,10 @@ def _finish(workbook, target):
             title=str(sheet.cell(1,index).value or '')
             sheet.column_dimensions[get_column_letter(index)].width=52 if any(word in title for word in ('Наименование','Раздел','Конструкция','Секции')) else 22
     target.parent.mkdir(parents=True,exist_ok=True)
-    tmp=target.with_suffix('.tmp.xlsx');workbook.save(tmp);tmp.replace(target)
+    tmp=target.with_suffix('.tmp.xlsx')
+    from .vor_generation.workbook import save_vor
+    save_vor(workbook, tmp)
+    tmp.replace(target)
 
 
 def build_comparison_exports(folder, models=None, projects=None):

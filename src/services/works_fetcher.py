@@ -399,16 +399,33 @@ def prepare_estimate_period(folder: str, session_dir: str, period_index: Optiona
                 mixes = []
             select_mixes(rows, mixes, period['id'])
     codes = {row['code'] for row in rows if row.get('code')}
-    resources = fetch_resource_details([code for code in codes if code.startswith('1.')], period['id'])
     tables = []
     for table in sorted({code.rsplit('-', 1)[0] for code in codes if code.startswith('3.') or (not code.startswith('1.') and '-' in code)}):
         works = fetch_works_for_table(table, period['title'])
+        if table == '3.6-1' and source_rows is not None:
+            from .vor_generation.companion import reprice_preparation
+            reprice_preparation(rows, works)
+            codes = {row['code'] for row in rows if row.get('code')}
         matched = []
         for code in codes:
             found = [work for work in works if work.get('pressmark') == code and work.get('id')]
             if len(found) == 1:
                 matched.append(found[0])
         tables.append({'code': table, 'works': matched})
+    if source_rows is not None:
+        from .vor_generation.companion import add_materials
+        add_materials(rows, period['id'])
+        codes = {row['code'] for row in rows if row.get('code')}
+    resources = fetch_resource_details([code for code in codes if code.startswith('1.')], period['id'])
+    if '1.1-1-1794' in codes and '1.1-1-1794' not in resources:
+        rolls = [r for r in rows if r.get('code') == '1.1-1-1794' and r['work'].get('companion_material')]
+        if rolls:
+            alternative = fetch_resource_details(['1.1-1-1313'], period['id'])
+            if alternative.get('1.1-1-1313', {}).get('unitOfMeasure') == 'м2':
+                resources.update(alternative)
+                for row in rolls:
+                    row['code'] = row['work']['pressmark'] = '1.1-1-1313'
+                    row['estimate_note'] = 'Цена 1.1-1-1794 отсутствует. Применён аналог ЭПП 1.1-1-1313. Проверьте характеристики.'
     (folder / 'Подобранные_работы.json').write_text(json.dumps({
         'period_id': period['id'], 'period': period['title'], 'force_period_prices': True,
         'tables': tables, 'resources': resources}, ensure_ascii=False), encoding='utf-8')

@@ -145,14 +145,14 @@ def detect(vor, documents, folder, *, analyze_conditions=False):
     indexes = {}
     additions = set()
     table_heights = set()
-    from .estimate_conditions import analyze, passages, FUND_SOURCE, NO_CITY_BUDGET, project_requirements
+    from .estimate_conditions import analyze, passages, FUND_SOURCE, NO_CITY_BUDGET, project_requirements, APPENDIX_REQUIREMENT
     requirements = []
     fund = exclusion = None
     fragments = []
     project_evidence = {}
     addresses = {}
     if Path(vor).suffix.lower() == '.xlsx':
-        index = estimate_period_index(vor)
+        index = estimate_period_index(vor, additions)
         if index:
             indexes.setdefault(index, []).append('смета на втором листе ВОР')
     pdfs = dict(documents)
@@ -177,7 +177,7 @@ def detect(vor, documents, folder, *, analyze_conditions=False):
             if label in ('pos', 'pz', 'pd'):
                 source = f"{ {'pos':'ПОС', 'pz':'ПЗ', 'pd':'ПД'}[label] }, стр. {page}"
                 fragments.extend(passages(text, source))
-                if re.search(r'3\.4\.30\b|адресн\w+ инвестиционн', text, re.I):
+                if re.search(r'3\.4\.30\b|адресн\w+ инвестиционн', text, re.I) or APPENDIX_REQUIREMENT.search(text):
                     requirements.append((source, text))
                 if match := NO_CITY_BUDGET.search(text):
                     exclusion = dict(value='', source=source, quote=match.group(), inferred=True,

@@ -269,8 +269,13 @@ def build(path):
                 sheet.cell(sheet.max_row, 5).hyperlink = f"#'Данные'!D{item['source_row']}"
                 if _is_rebar(item) and item['source_row'] in rebar_locations:
                     sheet.cell(sheet.max_row, 5).hyperlink = f"#'{REBAR_SHEET}'!A{rebar_locations[item['source_row']]}"
-        for entry in data.get("elements", []):
-            if not entry.get("selected_works") and entry.get("note"):
+        for entry in data.get("elements", []) or data.get("groups", []):
+            companion = entry.get("companion")
+            if companion and not (entry.get("selected_works") or entry.get("rows")):
+                _heading(sheet, 'Требуется проверка — ' + companion['heading'])
+                sheet.append([None, companion['name'], companion['unit'], companion['amount'],
+                              (companion['reason'] or 'Расценка не подтверждена') + '. ' + companion['source']])
+            elif not entry.get("selected_works") and entry.get("note"):
                 name = (entry.get("element") or {}).get("name") or entry.get("group_header")
                 _heading(sheet, f"Требуется проверка — {name}. {entry['note']}")
         _format(sheet, (18, 85, 14, 18, 65), quantity_column=4)

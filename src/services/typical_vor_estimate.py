@@ -49,8 +49,9 @@ def filter_geometry(groups, *, thickness_mm=None, building_height_m=None, perime
     return result
 
 
-def estimate_period_index(stream):
+def estimate_period_index(stream, additions=None):
     """Read an unambiguous construction index from the second Excel sheet."""
+    from .tsn_period import document_period
     from openpyxl import load_workbook
     book = load_workbook(stream, read_only=True, data_only=True)
     try:
@@ -58,8 +59,9 @@ def estimate_period_index(stream):
             return None
         text = ' '.join(str(value) for row in book.worksheets[1].iter_rows(max_row=20, values_only=True)
                         for value in row if isinstance(value, str))
-        matches = re.findall(r'строительств\w*\s*(?:№|номер)\s*(\d+)|(\d+)\s+индекс\b', text, re.I)
-        indexes = {int(first or second) for first, second in matches}
+        indexes, extra = document_period(text)
+        if additions is not None:
+            additions.update(extra)
         return indexes.pop() if len(indexes) == 1 else None
     finally:
         book.close()

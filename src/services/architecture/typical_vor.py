@@ -526,7 +526,8 @@ def _write_workbook(path, buckets, unresolved, keys):
         audit.append(["'" + value if isinstance(value, str) and value.startswith('=') else value for value in values])
     audit.freeze_panes = 'C2'
     audit.auto_filter.ref = f'A1:G{audit.max_row}'
-    book.save(path)
+    from ..vor_generation.workbook import save_vor
+    save_vor(book, path)
     book.close()
 
 
@@ -798,7 +799,8 @@ def _write_section_comparison(output, generated_file, customer_file, generated, 
                 counts[label] = {'model_works': len(g), 'customer_works': len(c)}
         from ..workbook_notes import move_notes
         move_notes(book)
-        book.save(output)
+        from ..vor_generation.workbook import save_vor
+        save_vor(book, output)
     finally:
         book.close()
     _write(Path(output).parent / SECTION_SNAPSHOT, {'rows': report_rows, 'sections': list(counts),

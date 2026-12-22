@@ -224,6 +224,10 @@ def _unpriced_elements(model, selected, rows):
                          amounts=dict.fromkeys(('labor','materials','machines')),
                          work=dict(title=title, pressmark=code, volume_source=reason, unit=unit),
                          estimate_note=f'{title}. Расценка не подобрана, стоимость не учтена.'))
+        if flight:
+            volumes = [getattr(e, 'quantities', {}).get('volume') or 0 for e in elements]
+            if min(volumes) > 0:
+                rows[-1]['work']['flight_volume'] = sum(volumes)
 
 
 def _restore_confirmed_bars(rows, facts):
@@ -263,6 +267,143 @@ def _restore_confirmed_bars(rows, facts):
             work = _resource(name, bar.volume)
             work['parent_work'] = peer['title']
             rows.append(item(work['pressmark'], name, bar.volume, 'т', work))
+
+
+def _stair_specs(facts):
+    """Use only active, unambiguous concrete specifications by building part."""
+    found = defaultdict(dict)
+    for fact in facts:
+        name = fact.get('name') or ''
+        if not (fact.get('volume_now') or 0) > 0 or not re.search('лестничн.*марш', name, re.I):
+            continue
+        if re.search('сборн|наружн|благоустройств', name, re.I):
+            continue
+        scope = ' '.join((fact.get('part') or '', fact.get('section') or '', name))
+        if re.search('подвал|подземн|ниже (?:отм|0)', scope, re.I):
+            part = 'Подземная'
+        elif re.search('надземн|выше', scope, re.I):
+            part = 'Надземная'
+        else:
+            continue
+        match = re.search(r'[ВB](\d+)\s*[,]?\s*W(\d+)\s*[,]?\s*F(\d+)', name, re.I)
+        if match:
+            spec = 'B{} W{} F{}'.format(*match.groups())
+            found[part].setdefault(spec, f"ВОР, стр. {fact.get('page')}, поз. {fact.get('pos')}")
+    return {part: next(iter(specs.items())) for part, specs in found.items() if len(specs) == 1}
+
+
+def _separate_steel(rows, facts):
+    """Preserve steel as a resource where a standalone installation would double charge."""
+    beams = {r['facts'].get('part') for r in rows if r.get('code') in ('3.6-12-3','3.6-12-4')
+             and r.get('quantity_exact')}
+    groups = defaultdict(list)
+    for r in rows:
+        if r.get('code'):
+            groups[r['group_id']].append(r)
+    for group in groups.values():
+        parent = group[0]
+        if parent['code'] != 'ВОР: стержни' or len(group) < 2:
+            continue
+        bars = group[1:]
+        if not all(b['code'].startswith('1.3-4-') and b['unit'] == 'т' for b in bars):
+            continue
+        if not isclose(sum(b['quantity_exact'] or 0 for b in bars), parent['quantity_exact'] or 0, abs_tol=.0001):
+            continue
+        info = parent['facts']
+        if info.get('source_kind') == 'beam' and info.get('part') in beams:
+            note = 'Арматура балок. Монтаж входит в комплексную расценку 3.6-12. Отдельно учтена только сталь по ВОР.'
+        elif info.get('source_kind') == 'unscoped' and 'шпунт' in parent['group'].lower() and any(
+                'шпунт' in (x.get('section') or '').lower() and re.search(r'арм.*(?:d|ø|⌀)\s*\d', x.get('name') or '', re.I)
+                and (x.get('volume_now') or 0) > 0 for x in facts):
+            note = 'Материал шпунтового ограждения по ВОР. Отдельная работа по установке арматурных стержней не указана.'
+            for bar in bars:
+                bar.update(group='Шпунтовое ограждение', facts=dict(bar['facts'], name='Шпунтовое ограждение',
+                           part='Подземная', path=['Подземная', 'Шпунтовое ограждение']))
+        else:
+            continue
+        parent.update(warning_only=True, estimate_note=note)
+        for bar in bars:
+            bar['work'].pop('parent_work', None)
+            bar['work']['volume_source'] = note + ' ' + bar['work'].get('volume_source', '')
+            bar['estimate_note'] = note
+
+
+def _comparison_materials(row, positions, facts):
+    """Conditional cost analogues only when confirmed by both project documents."""
+    joint = row['group_id'] == 'companion:joint'
+    if joint:
+        code, unit = '3.7-58-1', '100 м шва'
+        scope, evidence = r'гидроизоляц.*под фундаментн', r'холодн.*шо?в.*плита\s*[-–—]\s*стена.*ПНР'
+        resources = {'1.1-1-4128': ('27311060', 'м'), '1.1-1-394': ('27311240', 'кг')}
+        caveat = 'Холодный шов плита–стена. Норма для стыков панелей, вместо прокладки принят набухающий профиль.'
+    else:
+        code, unit = '3.26-27-1', '1 м3 изоляции'
+        scope, evidence = r'перекрыти', r'термовклад.*пенополистирол'
+        resources = {'1.1-1-3305': ('27322339', 'м3')}
+        caveat = ('Термовкладыши. По смете проекта принят пенополистирол вместо минваты нормы. '
+                  'Материал и способ монтажа требуют проверки по IFC и спецификации.')
+    refs = [x for x in facts if re.search(evidence, x.get('name') or '', re.I) and (x.get('volume_now') or 0) > 0]
+    matches = [x for x in positions if x['code'] == code and re.search(scope,x.get('scope') or '',re.I)]
+    if not refs or len(matches) != 1:
+        return
+    position = matches[0]
+    names = {x['code']:x['name'] for x in position['resources']}
+    if set(names) != set(resources):
+        return
+    note = (f"Оценка по аналогу заказчика, строка {position['source']['row']}, ВОР, стр. {refs[0].get('page')}. "
+            + caveat + ' Применимость расценки не подтверждена.')
+    amount = row['quantity_exact']
+    if joint:
+        amount /= 100
+    basis = row['work']['volume_source'].replace(' Проверить расценку. Стоимость не начислена.', '')
+    row.update(code=code, title=position['name'], unit=unit, quantity_exact=amount, estimate_note=note)
+    row['work'].update(pressmark=code,title=row['title'],unit=unit,volume_source=basis+' '+note,
+                       comparison_materials=[(k,names[k],family,u) for k,(family,u) in resources.items()])
+
+
+def _documented_methods(folder, rows, facts=()):
+    """Use a unique project technology as a flagged estimate assumption, never its quantities."""
+    from .estimate_comparison import _cached_customer
+
+    source = folder.parent / 'customer_estimate.xlsx'
+    targets = [r for r in rows if r.get('group_id') in ('companion:thermal','companion:joint') or r.get('code') == 'IFC: термовкладыши' or
+               (r.get('code') == 'IFC: сборные марши' and r['work'].get('flight_volume'))]
+    if not targets or not source.is_file():
+        return
+    try:
+        document, _ = _cached_customer(folder, source)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning('Не проверена технология по смете: %s', type(exc).__name__)
+        return
+    for row in targets:
+        if row.get('group_id') == 'companion:joint' or row['code'] == 'IFC: термовкладыши':
+            _comparison_materials(row, document['positions'], facts)
+            continue
+        flight = row['code'] == 'IFC: сборные марши'
+        if flight:
+            code, scope, family = '3.7-20-3', r'сборн.*марш|марш.*сборн', '3.7-20-'
+            check = 'Масса монтажных элементов до 5 т не подтверждена независимо.'
+        else:
+            if not re.search('экстру[дз]и.*пенополистирол', row['work']['volume_source'], re.I):
+                continue
+            code, scope, family = '3.26-29-1', r'наружн.*стен.*подвал|стен.*подземн', '3.26-29-'
+            check = 'Крепление на битуме требует подтверждения.'
+        matching = [x for x in document['positions'] if x['code'].startswith(family)
+                    and re.search(scope, x.get('scope') or '', re.I)]
+        if len(matching) != 1 or matching[0]['code'] != code or any(r.get('code') == code and r.get('quantity_exact') for r in rows):
+            continue
+        position = matching[0]
+        if not flight and not any('экструдирован' in x['name'].lower() for x in position['resources']):
+            continue
+        note = f"{code}. Технология для оценки принята по смете проекта, строка {position['source']['row']}. {check}"
+        unit = '100 сборных конструкций' if flight else '1 м3 изоляции'
+        if flight:
+            row['quantity_exact'] /= 100
+        basis = row['work']['volume_source'].replace(' Проверить расценку. Стоимость не начислена.', '')
+        row.update(code=code, title=position['name'], unit=unit, estimate_note=note)
+        row['work'].update(pressmark=code, title=row['title'], unit=unit, volume_source=basis+' '+note,
+                           companion=dict(kind='flight' if flight else 'thermal', source=basis))
 
 
 def measured_groups(folder):
@@ -343,13 +484,32 @@ def measured_groups(folder):
         selected_ids = {elements[i].get('GlobalId') for group in entries.values() for entry in group
                         for i in entry['source_indices'] if isinstance(i, int) and 0 <= i < len(elements)}
         _unpriced_elements(model, selected_ids, output)
+    for entry in data.get('elements', []):
+        item = entry.get('companion')
+        if not item or entry.get('selected_works') or item['kind'] in ('flight','thermoliner'):
+            continue
+        if not item['amount']:
+            output.append(dict(warning_only=True, estimate_note=item['name'] + '. ' + item['reason']))
+            continue
+        code = 'IFC: ' + item['name']
+        output.append(dict(group_id='companion:' + item['kind'], group=item['heading'], source_row=None,
+                           code=code, title=item['name'], unit=item['unit'], quantity_exact=item['amount'],
+                           facts=dict(name=item['heading'], part=item['part']), source_total=None,
+                           amounts=dict.fromkeys(('labor','materials','machines')),
+                           work=dict(title=item['name'], pressmark=code, volume_source=item['source'], unit=item['unit']),
+                           estimate_note=item['name'] + '. Не подтверждена расценка, стоимость не учтена.'))
+    _documented_methods(folder, output, facts)
+    stairs = _stair_specs(facts)
+    for row in output:
+        if row.get('code') != 'Смесь IFC' or row.get('mix_spec'):
+            continue
+        part = row['facts'].get('part')
+        if part in stairs and 'лестничных маршей' in row['work'].get('parent_work', '').lower():
+            row['mix_spec'], row['mix_ref'] = stairs[part]
+            row['work']['volume_source'] += f". Класс бетона {row['mix_spec']} по {row['mix_ref']}."
+    _separate_steel(output, facts)
     descriptions = ' '.join(r['title'].lower() for r in output if r.get('quantity_exact'))
     names = ' '.join((str(x.get('section') or '')+' '+str(x.get('name') or '')).lower() for x in facts)
-    if any(r.get('code','').startswith('3.6-12-') and r.get('quantity_exact') for r in output):
-        for row in output:
-            if row.get('code') == 'ВОР: стержни' and row['facts'].get('source_kind')=='beam':
-                row['estimate_note'] = ('Комплексная расценка устройства балок включает установку арматуры. '
-                                        'Проверьте соответствие балок до отдельного начисления монтажа. Материал учитывается отдельно.')
     for pattern, label in [(r'подготовк\w* бетонн|бетонн\w* подготовк', 'Бетонная подготовка'),
                            (r'гидроизоляц', 'Гидроизоляция'), (r'теплоизоляц|утеплен|пенополистирол', 'Теплоизоляция'),
                            (r'стяжк', 'Стяжка'), (r'деформационн\w* шв', 'Деформационные швы')]:
@@ -428,6 +588,23 @@ def select_mixes(rows, catalog, period_id):
             rank = _mix_rank(wanted, x['title'])
             if rank is not None:
                 ranked.append((rank, x['pressmark'] != row['code'], x['pressmark'], x))
+        if not ranked and row.get('facts', {}).get('crane_foundation') and re.fullmatch(r'B\d+ W\d+ F\d+', spec):
+            # Cost proxy only. Never change the design mix, use road mixes or lower W/F.
+            for x in catalog:
+                if (str(x.get('periodId')) != str(period_id) or x.get('unitOfMeasureValue') != 'м3'
+                        or not str(x.get('pressmark')).startswith('1.3-1-') or not (number(x.get('price')) or 0) > 0
+                        or not (number(x.get('inflRate')) or 0) > 0):
+                    continue
+                candidate = x.get('title') or ''
+                if ('тяжелого бетона' not in candidate.lower() or 'с С-' not in candidate
+                        or re.search('для |противомороз',candidate,re.I)
+                        or not grade.search(candidate.upper().replace('В','B'))):
+                    continue
+                rank = _mix_rank(spec, candidate)
+                if rank is not None:
+                    ranked.append((rank,True,x['pressmark'],x))
+            if ranked:
+                row['mix_ref'] = 'IFC, только стоимостной аналог с добавками. Проверить подвижность и добавки'
         if not ranked:
             row['estimate_note'] = f'Для {spec} не найдена подходящая смесь. Проверьте подбор и цену.'
             if not title or not grade.search(title.upper().replace('В', 'B')) or _mix_rank(spec, title) is None:
@@ -440,5 +617,7 @@ def select_mixes(rows, catalog, period_id):
         rank, _, code, match = min(ranked, key=lambda x: x[:3])
         row.update(code=code, title=match['title'])
         row['work'].update(pressmark=code,title=match['title'])
-        if any(rank) or not title:
+        if row.get('mix_ref'):
+            row['estimate_note'] = f"{code}. {spec} по {row['mix_ref']}. Для оценки выбрана {match['title']}. Проверьте аналог."
+        elif any(rank) or not title:
             row['estimate_note'] = f"{code}: IFC {spec}. Выбрана смесь {match['title']}. Проверьте применимость аналога."

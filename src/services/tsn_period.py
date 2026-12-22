@@ -20,7 +20,10 @@ def document_period(text):
     pairs = re.findall(r'(?<!\d)([1-9]\d{0,5})\s*индекс\s*[/,;–-]\s*доп(?:олнени[ея]|\.)\s*№?\s*([1-9]\d{0,2})\b', text, re.I)
     if pairs:
         return {int(i) for i, _ in pairs}, {int(a) for _, a in pairs}
-    additions = re.findall(r'\bТСН(?:-2001)?(?:\.\d+)?\s*[,(/–-]?\s*(?:с учетом\s+)?доп(?:олнени[еяй]|\.)\s*№?\s*(?:1\s*[-–]\s*)?([1-9]\d{0,2})\b', text, re.I)
+    additions = re.findall(
+        r'\bТСН(?:[-–]2001(?:\.(?!13\b)\d+)?)?(?![.\d-])\s*[,(/–-]?\s*(?:МГЭ\s*)?(?:с уч[её]том\s+)?'
+        r'доп(?:олнени[еяй]|\.)\s*(?:№|номер)?\s*:?\s*(?:1\s*[-–]\s*)?([1-9]\d{0,2})\b',
+        text, re.I)
     return indexes(text), set(map(int, additions))
 
 
@@ -105,8 +108,10 @@ def estimate_parameters(stream, filename):
         raise ValueError('Смета должна быть в формате PDF или XLSX')
     found, additions = document_period(text)
     if not additions:
+        # The equipment supplement can follow the construction index on the same line.
+        text = re.sub(r'\bТСН[-–]2001\.13(?:-\d+)?\s*(?:МГЭ\s*)?доп(?:олнени[еяй]|\.)\s*(?:№|номер)?\s*:?\s*\d+', '', text, flags=re.I)
         additions = {int(first or second) for first, second in re.findall(
-            r'дополнени(?:е|я|ю|й)\s*(?:№|номер)?\s*(?:1\s*[-–]\s*)?([1-9]\d{0,2})\b|доп\.\s*№?\s*([1-9]\d{0,2})\b', text, re.I)}
+            r'дополнени(?:е|я|ю|й)\s*(?:№|номер)?\s*:?\s*(?:1\s*[-–]\s*)?([1-9]\d{0,2})\b|доп\.\s*№?\s*([1-9]\d{0,2})\b', text, re.I)}
     return {'index': next(iter(found)) if len(found) == 1 else None,
             'addition': next(iter(additions)) if len(additions) == 1 else None,
             'conflict': len(found) > 1, 'addition_conflict': len(additions) > 1}

@@ -529,6 +529,10 @@ def build_final_from_perechen(tables_json_path: str, run_dir: str, progress=None
     results.sort(key=lambda g: PART_ORDER.index(g["part"]) if g["part"] in PART_ORDER else 9)
     from .final_quantity_rules import apply_legacy_rebar
     apply_legacy_rebar(results, run_dir)
+    if _KR_SESSION.get():
+        from .vor_generation.companion import extend
+        with open(tables_json_path, encoding="utf-8") as source:
+            extend(run_dir, _KR_SESSION.get(), results, json.load(source)["elements"], legacy=True)
     with open(os.path.join(run_dir, FINAL_JSON), "w", encoding="utf-8") as fh:
         json.dump({"source": "perechen_kr", "building_height_m": height, "groups": results},
                   fh, ensure_ascii=False, indent=2)
@@ -2988,16 +2992,19 @@ _PERECHEN_RUN_LOCK = _threading.RLock()
 _build_with_document_context = build_final_from_perechen
 
 from contextvars import ContextVar
+_KR_SESSION = ContextVar("kr_session", default=None)
 _PERECHEN_PROGRESS = ContextVar("perechen_progress", default=None)
 
 
 @_wraps(_build_with_document_context)
-def build_final_from_perechen(tables_json_path, run_dir, progress=None):
+def build_final_from_perechen(tables_json_path, run_dir, progress=None, *, kr_session=None):
     with _PERECHEN_RUN_LOCK:
+        context = _KR_SESSION.set(kr_session)
         token = _PERECHEN_PROGRESS.set(progress)
         try:
             return _build_with_document_context(tables_json_path, run_dir)
         finally:
+            _KR_SESSION.reset(context)
             _PERECHEN_PROGRESS.reset(token)
 
 

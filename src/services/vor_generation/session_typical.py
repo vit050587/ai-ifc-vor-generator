@@ -112,7 +112,8 @@ def _compare_sources(generated, customer, output_path, llm, section_context=None
                          f"Не определён раздел или единица: {summary['counts']['unassigned']}",
                          'Нераспределённые строки сохранены отдельно; объёмы не перераспределяются.'):
                 summary_sheet.append([line])
-            book.save(str(output_path))
+            from .workbook import save_vor
+            save_vor(book, str(output_path))
         from ..final_report import _write, SECTION_SNAPSHOT
         from .formation_cache import digest
         from .source_totals import coverage_warnings

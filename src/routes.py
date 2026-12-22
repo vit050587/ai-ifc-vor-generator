@@ -2216,6 +2216,15 @@ def get_materials_md(session_id: str):
         return _err(ErrorResponse(detail=f"Ошибка чтения файла: {str(e)}"), 500)
 
 
+def _result_download(path):
+    from .services.estimate_export import FILENAME
+    from .services.vor_generation.workbook import vor_download
+    if Path(path).name == FILENAME:
+        from .services.estimate_formulas import estimate_download
+        return estimate_download(path)
+    return vor_download(path)
+
+
 @bp.route("/api/session/<session_id>/download/<path:filename>", methods=["GET"])
 def download_file(session_id: str, filename: str):
     """
@@ -2258,7 +2267,7 @@ def download_file(session_id: str, filename: str):
     from .services.work_list_view import ensure_current
     ensure_current(path)
     directory, name = os.path.split(path)
-    return send_file(path, as_attachment=True, download_name=name, mimetype="application/octet-stream")
+    return send_file(_result_download(path), as_attachment=True, download_name=name, mimetype="application/octet-stream")
 
 
 @bp.route("/api/session/<session_id>/download_sources", methods=["GET"])
@@ -2348,7 +2357,11 @@ def download_all(session_id: str):
                 try:
                     from .services.work_list_view import ensure_current
                     ensure_current(fp)
-                    zf.write(fp, arcname=fname)
+                    source = _result_download(fp)
+                    if source is fp:
+                        zf.write(fp, arcname=fname)
+                    else:
+                        zf.writestr(fname, source.getvalue())
                 except Exception as e:
                     logger.warning(f"Ошибка добавления файла в архив {fname}: {e}")
 
@@ -2908,7 +2921,7 @@ def filter_by_height(session_id: str):
 def create_3d_model(session_id: str):
     """
     Создание 3D модели (GLB) по запросу пользователя.
-    Файл формируется только для IFC-сессий и только при вызове этой ручки.
+    Для IFC-сессий возвращает готовую модель или запускает её подготовку.
     ---
     tags:
       - files
@@ -4464,4 +4477,4 @@ def typical_vor_estimate_download(job_id):
         return jsonify({'detail': 'Задача не найдена'}), 404
     if job['status'] != 'completed' or not job.get('files'):
         return jsonify({'detail': 'Смета ещё не готова'}), 409
-    return send_file(job['files'][0]['path'], as_attachment=True, download_name='Смета_по_типовой_ВОР.xlsx')
+    return send_file(_result_download(job['files'][0]['path']), as_attachment=True, download_name='Смета_по_типовой_ВОР.xlsx')

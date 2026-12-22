@@ -24,7 +24,7 @@ from collections import OrderedDict, defaultdict
 from typing import Dict, List, Optional
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 
 from . import mapping
@@ -277,14 +277,11 @@ def write_excel(rows: List[dict], summary: dict, path: str, *, workbook=None) ->
         g, c = r.get("generatedQuantity"), r.get("customerQuantity")
         diff = None if g is None or c is None or r.get("status") in ("ifc_quantity_incomplete", "project_quantity_incomplete") else round(c - g, 3)
         pct = None if diff is None or not g else round(diff / abs(g) * 100, 1)
-        label, color = VERDICTS[r["verdict"]]
+        label = VERDICTS[r["verdict"]][0]
         ws.append([r.get("part"), r.get("section"), r.get("subsection"), r.get("elementGroup"),
                    r.get("generatedWork") or r.get("customerWork"), r.get("unit"), g, c, diff, pct,
                    label, r.get("why"), r.get("ourSource"),
                    f"{r.get('generatedSourceRow') or '—'} / {r.get('customerSourceRow') or '—'}"])
-        fill = PatternFill("solid", fgColor=color)
-        for cell in ws[ws.max_row][10:12]:
-            cell.fill = fill
         for cell in ws[ws.max_row]:
             cell.alignment = Alignment(wrap_text=True, vertical="top")
     for i, w in enumerate([16, 22, 26, 22, 40, 8, 24, 18, 16, 16, 32, 60, 28, 28], 1):
@@ -302,7 +299,8 @@ def write_excel(rows: List[dict], summary: dict, path: str, *, workbook=None) ->
     ws2["A1"].font = Font(bold=True)
     from ..workbook_notes import move_notes
     move_notes(wb)
-    wb.save(path)
+    from .workbook import save_vor
+    save_vor(wb, path)
 
 
 def build(generated_path: str, customer_path: str, output_path: str) -> Dict[str, object]:

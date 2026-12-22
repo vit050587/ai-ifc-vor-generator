@@ -37,11 +37,11 @@ def _schema(table):
 
 
 def read(path, *, llm=None, allow_llm=True):
-    from ..estimate_comparison import read_xlsx
+    from ..estimate_comparison import read_xlsx, is_vor_sheet
     book=Workbook();book.remove(book.active)
     locations={};calls=0;model=llm; requests=[];contexts=[]
     for table in read_tables(path):
-        if not substantive(table): continue
+        if not substantive(table) or (table.sheet and is_vor_sheet(table.rows)): continue
         schema=_schema(table);request=None
         if schema is None:
             if not allow_llm:
@@ -113,8 +113,10 @@ def validate_native_coverage(path, document):
     try:
         for sheet in book:
             if sheet.sheet_state!='visible': continue
-            from ..estimate_comparison import _estimate_rows
-            for index,row in enumerate(_estimate_rows(sheet),1):
+            from ..estimate_comparison import _estimate_rows, is_vor_sheet
+            rows = _estimate_rows(sheet)
+            if is_vor_sheet(rows): continue
+            for index,row in enumerate(rows,1):
                 if (sheet.title,index) in consumed: continue
                 code=any(re.fullmatch(r'\d+(?:[.-]\d+){1,}(?:[а-яa-z])?',clean(v),re.I) for v in row if isinstance(v, str))
                 if code and any(isinstance(v,str) and re.search(r'[а-яa-z]{3}',v,re.I) for v in row):

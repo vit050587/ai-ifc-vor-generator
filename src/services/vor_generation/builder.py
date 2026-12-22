@@ -1079,6 +1079,8 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
     preserve_remaining(output, extras, rows, ctx.ref_vor, generated=True)
     if parking_rows:
         preserve_remaining(output, parking_rows, rows, ctx.ref_ifc)
+    from .companion import fill
+    fill(output, rows, os.path.dirname(output_path))
     filled = sum(item.volume is not None for item in output)
     _say(progress, "Запись заполненного ВОР")
     from .stair_report import records as stair_records, completeness, element_records

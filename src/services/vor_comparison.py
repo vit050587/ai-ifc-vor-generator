@@ -61,17 +61,8 @@
 
 Результат — ``Сравнение_ВОР_и_перечня.xlsx`` (листы «Сравнение по группам»,
 «По видам конструкций», «Ресурсы (материалы)», «Детализация ВОР»,
-«Детализация перечня» с подсветкой расхождений) и ``Сравнение_ВОР_и_перечня.json``
+«Детализация перечня») и ``Сравнение_ВОР_и_перечня.json``
 в папке запуска ``run_<NNN>/``.
-
-Подсветка строк:
-
-* **красный** — работа присутствует только в одном из документов
-  (в ВОР или в перечне);
-* **жёлтый** — объёмы присутствуют в обоих, но расхождение аномально большое
-  (``|Δ%| ≥ DIFF_PCT`` при ``|Δ| ≥ DIFF_ABS``);
-* **голубой** — арматура: объём взят из ВОР, сравнение не выполняется;
-* без заливки — объёмы сопоставлены и расхождение в пределах допуска.
 
 CLI: ``python -m src.services.vor_comparison <каталог_сессии> [каталог_запуска]``.
 """
@@ -845,47 +836,20 @@ def compare(run_dir: str, vor_rows: Optional[List[dict]] = None,
 # ---------------------------------------------------------------------
 #  Запись результата
 # ---------------------------------------------------------------------
-_FILLS: Dict[str, Any] = {}
-
-
-def _fills() -> Dict[str, Any]:
-    """Ленивая инициализация заливок/шрифтов openpyxl."""
-    if not _FILLS:
-        from openpyxl.styles import Font, PatternFill
-        _FILLS["header"] = PatternFill("solid", fgColor="D9E1F2")
-        _FILLS["red"] = PatternFill("solid", fgColor="F8CBAD")
-        _FILLS["yellow"] = PatternFill("solid", fgColor="FFE699")
-        _FILLS["info"] = PatternFill("solid", fgColor="DDEBF7")
-        _FILLS["bold"] = Font(bold=True)
-    return _FILLS
-
-
-def _status_fill(status: str):
-    """Заливка строки по статусу сравнения (красный/жёлтый/голубой/без заливки)."""
-    fills = _fills()
-    if status in ("только в ВОР", "только в перечне"):
-        return fills["red"]
-    if status == "расхождение":
-        return fills["yellow"]
-    if status == "взято из ВОР":
-        return fills["info"]
-    return None
-
-
 from .vor_verdicts import VERDICTS as _VERDICT_LABELS, summary_lines as _verdict_summary
 
 
 def _write_compare_sheet(ws, rows: List[Dict[str, Any]], first_header: str) -> None:
-    """Пишет лист сравнения (по группам / по видам / по ресурсам) с подсветкой."""
-    fills = _fills()
+    """Пишет лист сравнения (по группам / по видам / по ресурсам)."""
+    from openpyxl.styles import Font, Alignment
+    bold = Font(bold=True)
     headers = [first_header, "Работа (категория)", "Ед. изм.", "Объём ВОР",
                "Объём перечня", "Δ (перечень − ВОР)", "Δ, %", "Статус",
                "Источник объёма", "Позиции ВОР (стр.)", "Группы элементов (перечень)",
                "Вывод", "Почему"]
     ws.append(headers)
     for cell in ws[1]:
-        cell.font = fills["bold"]
-        cell.fill = fills["header"]
+        cell.font = bold
     for r in rows:
         ws.append([
             r["label"], r["category_name"], r["unit"] or "",
@@ -894,16 +858,8 @@ def _write_compare_sheet(ws, rows: List[Dict[str, Any]], first_header: str) -> N
             r["status"], r.get("source", ""), r["vor_names"], r["model_groups"],
             _VERDICT_LABELS.get(r.get("verdict"), ("", ""))[0], r.get("why", ""),
         ])
-        fill = _status_fill(r["status"])
-        if fill is not None:
-            for cell in ws[ws.max_row]:
-                cell.fill = fill
-        vcolor = _VERDICT_LABELS.get(r.get("verdict"), ("", ""))[1]
-        if vcolor:
-            from openpyxl.styles import PatternFill, Alignment
-            for cell in ws[ws.max_row][11:13]:
-                cell.fill = PatternFill("solid", fgColor=vcolor)
-                cell.alignment = Alignment(wrap_text=True, vertical="top")
+        for cell in ws[ws.max_row][11:13]:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
     widths = {"A": 40, "B": 30, "C": 10, "D": 14, "E": 14, "F": 16, "G": 8,
               "H": 24, "I": 14, "J": 50, "K": 40, "L": 26, "M": 70}
     for col, width in widths.items():
@@ -912,10 +868,10 @@ def _write_compare_sheet(ws, rows: List[Dict[str, Any]], first_header: str) -> N
 
 
 def write_xlsx(result: Dict[str, Any], path: str) -> str:
-    """Пишет сравнение в XLSX с подсветкой расхождений."""
+    """Пишет сравнение в XLSX."""
     from openpyxl import Workbook
-
-    fills = _fills()
+    from openpyxl.styles import Font
+    bold = Font(bold=True)
     wb = Workbook()
 
     # ---- Лист «Сравнение по группам» -------------------------------
@@ -939,8 +895,7 @@ def write_xlsx(result: Dict[str, Any], path: str) -> str:
                 "Ед. изм.", "Объём"]
     ws3.append(headers3)
     for cell in ws3[1]:
-        cell.font = fills["bold"]
-        cell.fill = fills["header"]
+        cell.font = bold
     for d in result["details_vor"]:
         ws3.append([d["page"], d["section"], d["block"], d["pos"], d["name"],
                     d["part"], d["group"], d["category_name"], d["unit"] or "",
@@ -956,8 +911,7 @@ def write_xlsx(result: Dict[str, Any], path: str) -> str:
                 "Расценка", "Наименование расценки", "Ед. изм.", "Объём"]
     ws4.append(headers4)
     for cell in ws4[1]:
-        cell.font = fills["bold"]
-        cell.fill = fills["header"]
+        cell.font = bold
     for d in result["details_model"]:
         ws4.append([d["group"], d["part"], d["kind"], d["category_name"],
                     d["pressmark"], d["title"], d["unit"] or "", _fmt(d["volume"])])
@@ -972,9 +926,10 @@ def write_xlsx(result: Dict[str, Any], path: str) -> str:
     for line in _verdict_summary(result["summary"].get("verdicts", {}), result["rows"]):
         ws0.append([line])
     ws0.column_dimensions["A"].width = 120
-    ws0["A1"].font = fills["bold"]
+    ws0["A1"].font = bold
     wb.active = 0
-    wb.save(path)
+    from .vor_generation.workbook import save_vor
+    save_vor(wb, path)
     return path
 
 

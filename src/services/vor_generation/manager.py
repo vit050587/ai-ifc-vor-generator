@@ -72,7 +72,8 @@ def build_comparison_reports(job_dir: Path, llm=None) -> dict:
     try:
         from ..workbook_notes import move_notes
         move_notes(workbook)
-        workbook.save(job_dir / VOR_TYPICAL_COMPARISON_FILENAME)
+        from .workbook import save_vor
+        save_vor(workbook, job_dir / VOR_TYPICAL_COMPARISON_FILENAME)
     finally:
         workbook.close()
     summary = reconcile.explain(typical["rows"])

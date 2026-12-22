@@ -276,7 +276,8 @@ def enrich(path, *, records=None, catalog_path=CATALOG_PATH):
         if candidate.get('sha256') == workbook_digest(path):
             trace = candidate
     try:
-        book.save(path)
+        from .workbook import save_vor
+        save_vor(book, path)
         if trace is not None:
             save_links(path, trace['sheet'], trace['rows'])
     finally:

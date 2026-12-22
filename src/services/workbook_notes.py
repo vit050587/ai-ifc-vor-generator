@@ -107,7 +107,7 @@ def move_notes(book, *, volume_warnings=False):
     if warnings:
         details.merge_cells('A2:F2')
         legend = details['A2']
-        legend.value = ('Жёлтая подсветка — требуется проверка объёма. Значение может быть оценочным, '
+        legend.value = ('Проверка объёма. Значение может быть оценочным, '
                         'данные — неполными или противоречивыми. Пустая ячейка означает, что объём не определён. '
                         'Причина указана в столбце H «Причина проверки».')
         legend.fill = PatternFill('solid', fgColor='FFF2CC')

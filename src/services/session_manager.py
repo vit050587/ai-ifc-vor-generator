@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import shutil
 import threading
+import tempfile
 import time
 import uuid
 import re
@@ -665,7 +666,6 @@ class SessionManager:
             name=f"IFC-Processing-{session_id[:8]}"
         )
         thread.start()
-        self._start_3d_model_bg(session_id)
         
         return {
             "session_id": session_id,
@@ -767,9 +767,7 @@ class SessionManager:
             # Только для КР: в АР цифровой сборник не используется.
             if processing_type == "KR":
                 self._start_position_links_bg(session_id)
-
-            # GLB готовится в фоне, чтобы кнопка «Просмотр 3D-модели» открывала модель сразу.
-            # Для нескольких IFC общая модель появляется только после сборки в воркере.
+            # Запускаем после сборки IFC и перемещения оригиналов.
             self._start_3d_model_bg(session_id)
 
         except Exception as e:
@@ -805,9 +803,9 @@ class SessionManager:
 
         Пайплайн: для каждого файла выгружается сырой дамп IFC тем же шагом,
         что и в режиме ЦС (``IFC_исходные_параметры.json/.xlsx``), дампы
-        объединяются, затем проверяется геометрия сечения стен, колонн и
-        пилонов и формируются ``Проверка_ЦИМ_модели.json/.xlsx`` с выводами
-        и рекомендациями.
+        объединяются, затем элементы проверяются по требованиям
+        ``data/kr_cim_attributes_rev5.1.json`` и формируются
+        ``Проверка_ЦИМ_модели.json/.xlsx`` с выводами и рекомендациями.
         """
         if not files or not original_names or len(files) != len(original_names):
             raise ValueError("Отсутствуют файлы или имена файлов")
@@ -880,8 +878,6 @@ class SessionManager:
             name=f"Check-Model-{session_id[:8]}",
         )
         thread.start()
-        # GLB готовится в фоне параллельно проверке, чтобы подсветка открывалась сразу.
-        self._start_3d_model_bg(session_id)
 
         return {
             "session_id": session_id,
@@ -924,16 +920,29 @@ class SessionManager:
                 dump_ifc_elements_raw,
                 RAW_DUMP_JSON_FILENAME,
             )
-            from src.services.check_model.section import (
-                COLUMN_CLASSES,
-                WALL_CLASSES,
+            from src.services.check_model.requirements import (
+                group_by_ifc_class,
+                load_requirements,
             )
-            # Проверка ЦИМ считает только сечение стен, колонн и пилонов:
-            # габариты меша нужны лишь этим классам (с наследниками).
-            dimension_classes = set(WALL_CLASSES) | set(COLUMN_CLASSES)
+            requirement_groups = group_by_ifc_class(load_requirements())
+            # Для проверки ЦИМ габариты нужны и там, где QTO содержит объём и
+            # площадь, но не содержит размеров сечения (балки, пластины,
+            # колонны). Наследники IFC-классов добавляются явно: element.is_a()
+            # в дампе возвращает конкретный класс.
+            dimension_classes = set(requirement_groups) | {
+                "IfcWallStandardCase",
+                "IfcWallElementedCase",
+                "IfcSlabStandardCase",
+                "IfcSlabElementedCase",
+                "IfcOpeningStandardCase",
+                # Прокси-элементы могут быть сопоставлены требованиям по
+                # коду МССК/наименованию (например, лестничный марш).
+                "IfcBuildingElementProxy",
+            }
 
             merged_rows: List[Dict[str, Any]] = []
             source_files: Dict[str, int] = {}
+            file_class_totals: Dict[str, int] = {}
 
             for index, item in enumerate(ifc_items, start=1):
                 ifc_path = item["path"]
@@ -959,6 +968,21 @@ class SessionManager:
                     dimension_classes=dimension_classes,
                     formwork=False,
                 )
+
+                # Количество элементов каждого IFC-класса в самом файле — для
+                # отображения «проверено X из Y» в отчёте. by_type() учитывает
+                # и наследников (например, IfcWallStandardCase для IfcWall).
+                for ifc_class in requirement_groups:
+                    try:
+                        file_class_totals[ifc_class] = file_class_totals.get(
+                            ifc_class, 0
+                        ) + len(ifc_model.by_type(ifc_class))
+                    except Exception:
+                        logger.debug(
+                            "Не удалось посчитать элементы класса %s",
+                            ifc_class,
+                            exc_info=True,
+                        )
 
                 if not raw_path or not os.path.exists(raw_path):
                     raise RuntimeError(
@@ -998,7 +1022,7 @@ class SessionManager:
             if not embedded:
                 register(merged_json_path, RAW_DUMP_JSON_FILENAME)
 
-            progress(40, "Параметры выгружены. Проверка геометрии сечения...")
+            progress(40, "Параметры выгружены. Определение требований ЦИМ и заполнение...")
 
             from src.services.check_model.pipeline import (
                 CHECK_MODEL_REPORT_JSON,
@@ -1009,6 +1033,7 @@ class SessionManager:
             report = run_check_model(
                 session_dir,
                 progress=progress,
+                class_totals=file_class_totals,
                 source_files=source_files,
             )
 
@@ -1023,6 +1048,8 @@ class SessionManager:
 
             update(status='completed', progress=100, progress_message='Проверка ЦИМ модели завершена',
                    has_results=True, error=None, check_model_report=report, files=files)
+            if len(ifc_items) == 1:
+                self._start_3d_model_bg(session_id)
         except Exception as exc:
             import traceback
             error_msg = f"{type(exc).__name__}: {exc}"
@@ -2697,6 +2724,7 @@ class SessionManager:
                         # Финальный_перечень_работ.json/.xlsx + analytic.json.
                         from src.services.perechen_pipeline import build_final_from_perechen
                         build_final_from_perechen(
+                            kr_session=self.get(session_id),
                             tables_json_path=works_json_path,
                             run_dir=run_dir,
                             progress=lambda m, f=None: self._update_progress(
@@ -2707,6 +2735,7 @@ class SessionManager:
                             reason = works_fetch_error or 'Для выбранных элементов не получены расценки ТСН'
                             raise RuntimeError(f'Не удалось получить работы из цифрового сборника: {reason}')
                         select_final_works(
+                            **({"kr_session": self.get(session_id)} if processing_type == "AR" else {}),
                             tables_json_path=works_json_path,
                             works_json_path=works_fetcher_path,
                             run_dir=run_dir,
@@ -3366,8 +3395,11 @@ class SessionManager:
     def _generate_3d_model_bg(self, session_id: str, ifc_path: str, session_dir: str) -> None:
         """Фоновая генерация GLB-модели из IFC."""
         try:
-            _make_glb_file(ifc_path, session_dir)
             glb_path = os.path.join(session_dir, '3Dmodel.glb')
+            # Публикуем только готовый файл, в том числе при одновременном переносе в original/.
+            with tempfile.TemporaryDirectory(dir=session_dir) as folder:
+                _make_glb_file(ifc_path, folder)
+                os.replace(os.path.join(folder, '3Dmodel.glb'), glb_path)
 
             with self._state_lock:
                 if session_id in self._sessions:

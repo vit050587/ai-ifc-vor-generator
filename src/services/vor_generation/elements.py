@@ -51,6 +51,8 @@ _QUANTITY_KEYS = {
         "QTO::Qto_CoveringBaseQuantities::NetArea",
         "QTO::Qto_CoveringBaseQuantities::GrossArea",
     ),
+    "external_area": ("QTO::Qto_WallBaseQuantities::NetSideArea",),
+    "mass_t": ("Количество::Масса_т",),
     "gross_area": ("QTO::Qto_SlabBaseQuantities::GrossArea",),
     "side_area": (
         "QTO::Qto_WallBaseQuantities::GrossSideArea",
@@ -185,6 +187,7 @@ class Element:
     top_elevation: Optional[float] = None
     concrete_note: str = ""
     source_model: str = ""
+    external_wall: bool = False
     storey_elevation: Optional[float] = None
 
     def quantity(self, name: str) -> float:
@@ -619,6 +622,9 @@ class ElementIndex:
             section_values = model_section_properties(row)
             elements.append(Element(
                 guid=_text(row.get("GlobalId")),
+                external_wall=kind == 'wall' and (
+                    str(row.get("Свойство::Pset_WallCommon::IsExternal")).lower() in ('true','да','1')
+                    or bool(re.search(r'наружн\w* стен|стена наружн', name, re.I))),
                 source_model=_text(row.get("Исходный IFC")),
                 top_elevation=_num(row.get('Отметка_верха_м')),
                 storey_elevation=_num(row.get('Отметка_этажа_м')),

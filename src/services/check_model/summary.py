@@ -44,11 +44,19 @@ def _digest(report: Dict[str, Any]) -> str:
     """Сжатый текст отчёта: вывод, счётчики и топ замечаний."""
     lines = [
         f"Вывод: {report.get('verdict_text', '')}",
-        "Элементов в моделях: {0}, проверено (стены, колонны, пилоны): {1}".format(
+        "Элементов в моделях: {0}, проверено: {1}".format(
             report.get("elements_total", 0), report.get("elements_checked", 0)
         ),
-        "Замечаний по классу IFC (геометрия сечения): {0}".format(
-            len(report.get("class_issues") or [])
+        "Требуемых значений: {0}, заполнено: {1}, пусто: {2}, некорректно: {3}".format(
+            report.get("required_values", 0),
+            report.get("filled_values", 0),
+            report.get("empty_values", 0),
+            report.get("invalid_values", 0),
+        ),
+        "Замечаний по наборам атрибутов: {0}, по коду МССК: {1}, по классу IFC: {2}".format(
+            len(report.get("set_issues") or []),
+            len(report.get("mssk_issues") or []),
+            len(report.get("class_issues") or []),
         ),
         "",
         "Замечания (проверка | IFC-класс | элемент | параметр | замечаний | что сделать):",

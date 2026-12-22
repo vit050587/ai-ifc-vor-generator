@@ -474,7 +474,8 @@ def export(folder, row_ids, tolerances, show_empty=False):
     from .workbook_notes import move_notes
     move_notes(book)
     try:
-        book.save(output)
+        from .vor_generation.workbook import save_vor
+        save_vor(book, output)
     finally:
         book.close()
     output.seek(0)

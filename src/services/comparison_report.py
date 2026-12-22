@@ -145,5 +145,6 @@ def build_comparison_excel(comparison_dir, result):
     target=Path(comparison_dir)/'result.xlsx';temporary=target.with_name('result.tmp.xlsx')
     from .workbook_notes import move_notes
     move_notes(workbook)
-    workbook.save(temporary);os.replace(temporary,target)
+    from .vor_generation.workbook import save_vor
+    save_vor(workbook, temporary);os.replace(temporary,target)
     return str(target)

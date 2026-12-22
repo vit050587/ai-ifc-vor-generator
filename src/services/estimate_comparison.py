@@ -314,6 +314,22 @@ def _sheet_comments(book, sheet):
     return comments
 
 
+def _position_footer(title):
+    return title.startswith(('всего по позиции', 'всего работ по позиции'))
+
+
+def is_vor_sheet(rows):
+    """Do not count VOR subpositions such as 1.1 as missing estimate codes."""
+    header = ' '.join(norm(v) for row in rows[:30] for v in row if isinstance(v, str))
+    if not ('наименование' in header and 'объем работ' in header and
+            ('формула расчета' in header or 'ведомость объемов работ' in header)):
+        return False
+    if re.search(r'\b(?:цен[аы]|стоимость|шифр|расценк\w*)\b', header):
+        return False
+    return not any(isinstance(v, str) and re.match(r'^\s*\d+\.\d+-\d+', v)
+                   for row in rows for v in row)
+
+
 def read_xlsx(path, *, sheet_names=None):
     """Recognize headers and block markers, never fixed sheet/row positions."""
     book = load_workbook(path, read_only=True, data_only=True)
@@ -331,10 +347,12 @@ def read_xlsx(path, *, sheet_names=None):
             comments = _sheet_comments(book, sheet)
             comments.update({address: text for (title, address), (text, _) in stored_notes.items() if title == sheet.title})
             rows = _estimate_rows(sheet)
+            if is_vor_sheet(rows):
+                continue
             for row_index, values in enumerate(rows, 1):
                 if any(isinstance(v, str) and re.fullmatch(r'\d+(?:[.-]\d+){1,}(?:[а-яa-z])?', v.strip().split('\n')[0], re.I) for v in values) and any(isinstance(v, str) and re.search(r'[а-яa-z]{3}', v, re.I) for v in values):
                     candidate_rows.add((sheet.title, row_index))
-            block_layout = any(any(norm(value).startswith('всего по позиции') for value in row if isinstance(value, str)) for row in rows)
+            block_layout = any(any(_position_footer(norm(value)) for value in row if isinstance(value, str)) for row in rows)
             for row_index, values in enumerate(rows, 1):
                 line = ' '.join(str(value) for value in values if value is not None)
                 match = next((found for value in values if isinstance(value, str)
@@ -417,7 +435,7 @@ def read_xlsx(path, *, sheet_names=None):
                             else:
                                 active['factors'][component_key + '_rate'] = cell('index')
                                 active['factors'][component_key + '_base_rate'] = cell('quantity')
-                        if title.startswith('всего по позиции'):
+                        if _position_footer(title):
                             # Native printed position totals include its separate
                             # resources. Do not add those children a second time.
                             active['total'] = number(cell('total'))

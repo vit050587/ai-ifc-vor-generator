@@ -518,6 +518,11 @@ def _confirmed_structural_zone(row, extra):
                       if doc == 'ТСН-2001.12' and str(item.get('clause')) == '3.4.30.' + zone[0]), None)
     if not candidate:
         return None
+    condition_source = sources.get('work_conditions') or {}
+    if condition_source.get('rule') == 'appendix_requirement':
+        appendix = candidate.get('appendix', '')
+        if not appendix or not any(ref in condition_source['quote'] for ref in re.findall(r'12\.00\.01\.11\.00[123]|8\.[345]', appendix)):
+            return None
     needs_budget = bool(re.search(r'с привлечением средств бюджета города Москвы', candidate.get('condition') or '', re.I))
     if (sources.get('work_conditions') or {}).get('inferred'):
         return None
@@ -529,6 +534,8 @@ def _confirmed_structural_zone(row, extra):
             return f"{item['reason']} {item['source']}: «{item['quote']}»"
         return label + ((' предположительно по документу ' if item.get('inferred') else ' по документу ') + item['source'] + ': «' + item['quote'] + '»' if item.get('source') and item.get('quote') else (' предположительно, прямого подтверждения нет' if item.get('inferred') else (' подтверждено пользователем' if key == 'budget_funding' else ' подтверждены пользователем')))
     why = 'расположение по параметрам расчёта: ' + zone[1] + '; ' + confirmation('work_conditions', 'усложнённые условия')
+    if candidate.get('appendix'):
+        why = candidate['appendix'] + '; ' + why
     if needs_budget:
         why += '; ' + confirmation('budget_funding', 'бюджетное финансирование')
     return {'doc':'ТСН-2001.12', 'clause':candidate['clause'],
@@ -538,6 +545,15 @@ def _confirmed_structural_zone(row, extra):
 
 
 def _row_decisions(rows, extra, provider, model_state, warnings, progress=None):
+    if (extra.get('_tsn_addition') == 81 and extra.get('_location_zone') == 'outside'
+            and any(str(row.get('code', '')).startswith('3.') for row in rows)):
+        source = (extra.get('_project_fact_sources') or {}).get('work_conditions') or {}
+        evidence = ''
+        if (extra.get('_work_conditions') == 'yes' and source.get('source')
+                and not source.get('inferred') and extra.get('_conditions_notice') != 'yes'):
+            evidence = f" Условия работ — {source['source']}."
+        warnings.append('ТСН-2001.12, доп. 81, п. 3.4.30 «в», приложение 8, п. 8.5 (12.00.01.11.003). '
+                        'Коэффициент 1,1 не применён. Объект за МКАД, зона применения — между ТТК и МКАД.' + evidence)
     decisions={}
     by_input={}
     for index,row in enumerate(rows):
@@ -652,7 +668,10 @@ def _corrections(decisions, row):
                 eligible = False
                 text += ' Поправка относится к отдельному ресурсу; к общей сумме МР не применяется.'
             text += (' Применено по предполагаемым условиям; проверьте.' if re.search(r'предполож|предполага', why, re.I) else ' Условие подтверждено.') if eligible else ' Не применяется автоматически: условие не подтверждено.'
-            notes[key].append(text)
+            if d.get('customer_comparison') and eligible:
+                notes[key].insert(0, why)
+            else:
+                notes[key].append(text)
             if eligible:
                 products[key] *= factor
                 applied[key].append(factor_text)
@@ -691,6 +710,53 @@ def _unit_rate(row, detail, key):
     if row['work'].get(snake) is not None:
         return row['work'][snake]
     return detail.get(camel)
+
+
+def _customer_comparison_220(result, folder):
+    """Standing customer instruction for the structural IFC estimate at this site only."""
+    from .estimate_formulas import period_method, period_addition
+    from .vor_generation.formation_cache import digest
+
+    if (result.get('processing_type') not in ('AR', 'KR') or result.get('typical_vor_estimate')
+            or period_method(result['period']) != 220 or period_addition(result['period']) != 81):
+        return
+    models = list((folder.parent / 'original').glob('*.[iI][fF][cC]'))
+    if not models:
+        return
+    address = re.sub(r'[\s.,]+', '', (result.get('project_address') or '').casefold())
+    if address:
+        if not re.fullmatch(r'(?:г?москва)?(?:ул(?:ица)?)?главмосстроя(?:ул(?:ица)?)?(?:влд?|владение|д|дом)1', address):
+            return
+    elif len(models) != 1 or digest(models[0]) != 'f7583f18163c20ea971c6280768d3fb91f6f3aed7e681d2cc876f891af7c7d71':
+        return
+
+    reason = ('Коэффициент 1,1 принят для сопоставления из исходной сметы заказчика '
+              '«Смета Главмосстроя», индекс 220, доп. 81 (86 позиций, пример — строки 22–27). '
+              'Основание в смете заказчика — гл. 12, прил. 8, п. 8.5 (12.00.01.11.003). '
+              'Применимость по расположению объекта за МКАД не подтверждена.')
+    applied = False
+    for row in result['rows']:
+        if not row.get('code', '').startswith('3.') or not row.get('quantity_exact') or row['work'].get('is_resource'):
+            continue
+        decisions = row['decisions']
+        if any(d.get('decision') == 'да' and (d.get('customer_comparison') or
+               str(d.get('clause', '')).startswith('3.4.30') or d.get('exclusive_group') == 'location')
+               for d in decisions):
+            continue
+        decisions.append(dict(doc='Смета заказчика', clause='8.5 приложения 8 главы 12 (12.00.01.11.003)',
+                              customer_comparison=True, decision='да', why=reason,
+                              condition='Сопоставление на условиях сметы заказчика',
+                              coefficients={'labor_and_wages': 1.1, 'machine_operation': 1.1}))
+        for key in ('labor', 'machines'):
+            component = row['components'][key]
+            component['correction'] = float(number(component['correction']) * Decimal('1.1'))
+            component['notes'].insert(0, reason)
+        if row.get('driver_correction') is not None:
+            row['driver_correction'] = float(number(row['driver_correction']) * Decimal('1.1'))
+        applied = True
+    if applied:
+        result['warnings'] = [w for w in result['warnings'] if not w.startswith('ТСН-2001.12, доп. 81, п. 3.4.30 «в», приложение 8, п. 8.5')] + [reason]
+        result['estimate_source_description'] = (result.get('estimate_source_description') or 'Основание: перечень работ по модели IFC и документам') + '. К = 1,1 из сметы заказчика для сопоставления.'
 
 
 def prepare(folder, *, project_name='', project_address='', detail_provider=None, coefficient_provider=None, progress=None, document_paths=None, ifc_run=None, source_rows=None):
@@ -839,6 +905,7 @@ def prepare(folder, *, project_name='', project_address='', detail_provider=None
         result['stair_elements'] = element_records(index)
         result['stair_control'] = completeness(result['stairs'])
     from .estimate_formulas import round_costs
+    _customer_comparison_220(result, Path(ifc_run or folder))
     round_costs(result)
     return result
 
@@ -943,8 +1010,7 @@ def write_workbook(data, path, *, reference_format=False, book=None, sheet_name=
         record['estimate_row'] = i
         from .quantity_comments import annotate, quantity_note
         annotate(sheet.cell(i,5), quantity_note(record),
-                 'Объём не определён; позиция не имеет подтверждённого количества.' if record['quantity_exact'] is None else None,
-                 warning=record['quantity_exact'] is None)
+                 'Объём не определён; позиция не имеет подтверждённого количества.' if record['quantity_exact'] is None else None)
         if is_resource_code(record['code']):
             for column,value in enumerate([position,record['code'],record['title'],record['unit'],record['quantity_exact']],1):
                 sheet.cell(i,column,value)
@@ -961,8 +1027,7 @@ def write_workbook(data, path, *, reference_format=False, book=None, sheet_name=
         sheet.row_dimensions[i].height=max(18,12*(len(record['title'])//40+1),12*(len(record['unit'] or '')//9+1))
         annotate(sheet.cell(i,5),
                  f"Количество уже приведено к единице расценки в исходном перечне, строка {record['source_row']}. Повторное умножение на объём и норму расхода не выполняется.",
-                 'Объём не определён; позиция не имеет подтверждённого количества.' if record['quantity_exact'] is None else None,
-                 warning=record['quantity_exact'] is None)
+                 'Объём не определён; позиция не имеет подтверждённого количества.' if record['quantity_exact'] is None else None)
         i+=1
         checked_factors,comment_notes=_corrections(record.get('decisions',[]),record)
         for key in comment_notes:
@@ -995,8 +1060,7 @@ def write_workbook(data, path, *, reference_format=False, book=None, sheet_name=
             for column,value in enumerate([f'{position}.{resource_number}',resource['code'],resource['title'],resource['unit'],resource['quantity_exact']],1):
                 sheet.cell(i,column,value)
             annotate(sheet.cell(i,5), quantity_note(resource),
-                     'Количество ресурса не определено.' if resource['quantity_exact'] is None else None,
-                     warning=resource['quantity_exact'] is None)
+                     'Количество ресурса не определено.' if resource['quantity_exact'] is None else None)
             sheet.row_dimensions[i].height=max(18,12*(len(resource['title'])//40+1))
             _,resource_notes=_corrections(resource.get('decisions',[]),resource)
             resource_notes['materials'] = _summarize_correction_notes([

@@ -1920,7 +1920,7 @@ def _split_final_entries_by_height(entries, rows, payloads, params_by_id):
 
 
 def select_final_works(tables_json_path, works_json_path, run_dir,
-                        llm_config=None, progress=None):
+                        llm_config=None, progress=None, *, kr_session=None):
     if not os.path.isfile(tables_json_path) or not os.path.isfile(works_json_path):
         logger.warning("Нет входных файлов")
         return None
@@ -2115,6 +2115,9 @@ def select_final_works(tables_json_path, works_json_path, run_dir,
     apply_api_rebar(result_elements, run_dir)
     _price_shared_bars(result_elements, works_by_table.values(), building_height)
     api_concrete_resources(result_elements)
+    if kr_session:
+        from .vor_generation.companion import extend
+        extend(run_dir, kr_session, result_elements, elements_payload, works_payload)
     total_selected = sum(len(entry.get('selected_works') or []) for entry in result_elements)
     _enrich_selected_works_with_costs(result_elements, works_payload.get("period_id"))
 
@@ -2522,6 +2525,8 @@ def _resolve_building_part(entry):
 # ======================================================================
 
 def _entry_work_volume(entry, work, origins):
+    if work.get('companion'):
+        return work['companion']['priced_quantity'], work['volume_source']
     if work.get('selection_method') == 'architecture-ai-v1':
         from .architecture.ai_selection import work_volume
         return work_volume(work)

@@ -28,6 +28,10 @@ ESTIMATE_REQUIREMENT = re.compile(
     r'\b(?:учесть|учитывать|предусмотреть|применить) (?:в (?:локальных )?сметах )?'
     r'(?:затраты|коэффициент\w*)[^;]{0,80}?(?:усложн[её]нн\w* услови|стесн[её]нност)'
     r'[^;]{0,330}?\b3\.4\.30\b(?: ТСН-2001\.12)?', re.I)
+APPENDIX_REQUIREMENT = re.compile(
+    r'\b(?:учесть|учитывать|предусмотреть|применить) (?:в (?:локальных )?сметах )?'
+    r'(?:затраты|коэффициент\w*|поправк\w*)(?:(?![;]|\.\s+[А-ЯЁ][а-яё]).){0,180}?'
+    r'(?:\b12\.00\.01\.11\.00[123]\b|\b8\.[345]\s+приложения\s+8\s+ТСН-2001\.12\b)', re.I)
 PROGRAM = re.compile(r'адресн\w+ инвестиционн\w+ программ\w+ (?:города |г\. ?)?Москвы '
                      r'на (\d{4})\s*[-–—]\s*(\d{4})', re.I)
 
@@ -36,12 +40,12 @@ def project_requirements(pages):
     """Match a project to the funding provision for the same Moscow programme period."""
     projects, budgets, result = {}, {}, {}
     for source, text in pages:
-        if match := ESTIMATE_REQUIREMENT.search(text):
+        if match := ESTIMATE_REQUIREMENT.search(text) or APPENDIX_REQUIREMENT.search(text):
             prefix = text[max(0, match.start()-70):match.start()]
-            if not re.search(r'\b(?:не|если|при наличии|при необходимости)\b[^.;]*$', prefix, re.I) and not re.search(
-                    r'\b(?:если|при наличии|при необходимости|не учитывать)\b', match.group(), re.I):
+            if not re.search(r'\b(?:не|если|при наличии|при необходимости|при условии)\b[^.;]*$', prefix, re.I) and not re.search(
+                    r'\b(?:если|при наличии|при необходимости|при условии|не учитывать|не применять|отсутств\w*)\b', match.group(), re.I):
                 result.setdefault('work_conditions', dict(value='yes', source=source, quote=match.group(),
-                    inferred=False, rule='estimate_requirement',
+                    inferred=False, rule='appendix_requirement' if match.re is APPENDIX_REQUIREMENT else 'estimate_requirement',
                     reason='В документах предписано учесть усложнённые условия по п. 3.4.30 ТСН-2001.12.'))
         for m in PROGRAM.finditer(text):
             before, after = text[max(0, m.start()-220):m.start()], text[m.end():m.end()+350]

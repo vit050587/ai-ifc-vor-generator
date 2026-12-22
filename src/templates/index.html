@@ -870,7 +870,7 @@
         #previewModal tr.pv-group td { background: #edf2f7 !important; font-weight: 600; }
         #previewModal tr.pv-total td { font-weight: 700; border-top: 2px solid #a0aec0; }
     </style>
-<link rel="stylesheet" href="{{ url_for('main.static', filename='final_report.css') }}">
+<link rel="stylesheet" href="{{ url_for('main.static', filename='final_report.css', v=3) }}">
 </head>
 <body>
     <div class="container">
@@ -878,7 +878,7 @@
             <h1><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 21V7l10-4v18M13 9h8v12H2m5-12v1m3-2v1m-3 4v1m3-2v1m-3 4v1m3-2v1m7-5v1m0 3v1"/></svg>Проверка сметного расчёта и ведомости объёма работ</h1>
             <nav class="tabs">
                 <button class="tab-btn active" onclick="switchTab('process')">Обработка</button>
-                <button class="tab-btn" onclick="switchTab('typicalEstimate')">Смета из типовой ВОР КР</button>
+                <!-- <button class="tab-btn" onclick="switchTab('typicalEstimate')">Смета из типовой ВОР КР</button> -->
                 <button class="tab-btn" onclick="switchTab('history')">История</button>
             </nav>
         </header>
@@ -886,7 +886,7 @@
         <div class="tab-content active" id="processTab">
             <div class="workspace">
             <div class="card" id="projectSetup">
-                <h2>Загрузка проекта<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 6V4h8l2 3h10v13H2zM2 10h20"/></svg></h2>
+                <h2>Загрузка ЦИМ или чертежа<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 6V4h8l2 3h10v13H2zM2 10h20"/></svg></h2>
                 <fieldset id="modelControls">
                     <input type="file" id="fileInput" multiple accept=".ifc,.pdf" hidden>
                 <button type="button" class="upload-area" id="uploadArea">
@@ -934,7 +934,7 @@
                     <div id="checkModelRecommendations" class="mt-12"></div>
                 </details>
                 <div class="check-actions">
-                    <button class="btn btn-sm btn-secondary" id="checkModelView3dBtn" style="display:none;" onclick="openCheckModel3D()">Просмотр 3D-модели</button>
+                    <button class="btn btn-sm btn-secondary" id="checkModelView3dBtn" hidden onclick="openCheckModel3D()">Просмотр 3D-модели</button>
                     <button class="btn btn-sm btn-success" onclick="downloadAllCheckModel()">Скачать отчёт о проверке</button>
                 </div>
             </div>
@@ -954,11 +954,11 @@
             </div>
             <div class="card" id="step0">
                 <fieldset id="fileControls">
-                <h2>Документы проекта<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h8M8 16h6"/></svg></h2>
+                <h2>Дополнительные файлы проектной документации<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h8M8 16h6"/></svg></h2>
                 <input type="file" id="documentInput" multiple accept=".pdf,.xml,.xlsx" hidden>
                 <button type="button" class="upload-area" id="documentArea">
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M3 14v6h18v-6"/></svg>
-                    <strong>Перетащите документы сюда или <u>выберите на компьютере</u></strong>
+                    <strong>Добавьте иные файлы проектной документации (ПОС, ПЗ, ВОР, Смета)</strong>
                     <span>ПОС, ПЗ и иная ПД — PDF или XML · ВОР — PDF · Смета — PDF или XLSX</span>
                 </button>
                 <div id="fileList" class="input-files"></div>
@@ -2427,7 +2427,7 @@ document.getElementById('typicalEstimateForm').addEventListener('submit', async 
         if (data.report_error) status.textContent += ' ' + data.report_error;
         const link = document.createElement('a'); link.href = '/ifc-vor/api/typical-vor-estimate/' + encodeURIComponent(id) + '/download';
         link.textContent = 'Скачать смету'; link.className = 'btn btn-success'; result.appendChild(link);
-        const reportButton = document.createElement('button'); reportButton.type='button'; reportButton.className='btn btn-primary'; reportButton.textContent='Итоговый отчёт по сметам'; reportButton.onclick=()=>window.openEstimateReport(id, API_BASE); result.appendChild(reportButton);
+        const reportButton = document.createElement('button'); reportButton.type='button'; reportButton.className='btn btn-primary'; reportButton.textContent='Сравнительный анализ Сметы'; reportButton.onclick=()=>window.openEstimateReport(id, API_BASE); result.appendChild(reportButton);
     } catch (error) {
         if (accepted) typicalEstimatePreparedJob = null;
         status.className = 'typical-estimate-status error'; status.textContent = error.message;
@@ -2538,7 +2538,7 @@ async function restoreTypicalEstimateSession(id) {
             status.className = 'typical-estimate-status success'; status.textContent = 'Сессия восстановлена. Смета готова.' + typicalEstimateGaps(data);
             const link = document.createElement('a'); link.href = '/ifc-vor/api/typical-vor-estimate/' + encodeURIComponent(id) + '/download';
             link.textContent = 'Скачать смету'; link.className = 'btn btn-success'; result.appendChild(link);
-        const reportButton = document.createElement('button'); reportButton.type='button'; reportButton.className='btn btn-primary'; reportButton.textContent='Итоговый отчёт по сметам'; reportButton.onclick=()=>window.openEstimateReport(id, API_BASE); result.appendChild(reportButton);
+        const reportButton = document.createElement('button'); reportButton.type='button'; reportButton.className='btn btn-primary'; reportButton.textContent='Сравнительный анализ Сметы'; reportButton.onclick=()=>window.openEstimateReport(id, API_BASE); result.appendChild(reportButton);
         } else {
             throw new Error(data.detail || 'Подготовка документов прервана. Загрузите ВОР повторно.');
         }
@@ -2614,7 +2614,7 @@ function selectCheckModelFiles(files) {
     document.getElementById('checkModelStartBtn').innerHTML = 'Проверка ЦИМ';
     document.getElementById('checkModelStatusBox').style.display = 'none';
     document.getElementById('checkModelResultsCard').style.display = 'none';
-    document.getElementById('checkModelView3dBtn').style.display = 'none';
+    document.getElementById('checkModelView3dBtn').hidden = true;
     checkModelIssues = [];
 }
 
@@ -2636,7 +2636,7 @@ function resetCheckModel() {
     document.getElementById('checkModelResultsCard').style.display = 'none';
     document.getElementById('checkModelVerdict').innerHTML = '';
     document.getElementById('checkModelRecommendations').innerHTML = '';
-    document.getElementById('checkModelView3dBtn').style.display = 'none';
+    document.getElementById('checkModelView3dBtn').hidden = true;
     checkModelResultFiles = [];
     checkModelIssues = [];
 }
@@ -2761,7 +2761,7 @@ function renderCheckModelResult(data) {
             kind: example.kind || '',
             reason: example.value || '',
         })));
-    document.getElementById('checkModelView3dBtn').style.display = '';
+    document.getElementById('checkModelView3dBtn').hidden = false;
 
     // Вывод проверки: соответствует ли модель требованиям КР ЦИМ.
     const verdict = report.verdict || '';
@@ -3843,10 +3843,10 @@ function renderResults(files, sessionData) {
         document.getElementById('estimateMsg').textContent = sessionData.progressMessage.match(/Не удалось сформировать смету[^.]*/)[0];
     }
     if (sessionData?.progressMessage?.includes('Не удалось подготовить отчёт по сметам')) {
-        document.getElementById('estimateMsg').textContent = 'Не удалось сравнить сметы. Нажмите «Итоговый отчёт по сметам», чтобы повторить.';
+        document.getElementById('estimateMsg').textContent = 'Не удалось сравнить сметы. Нажмите «Сравнительный анализ Сметы», чтобы повторить.';
     }
     if (sessionData?.progressMessage?.includes('Не удалось подготовить отчёт по типовым ВОР')) {
-        document.getElementById('typVorMsg').textContent = 'Не удалось подготовить типовые ВОР. Нажмите на итоговый отчёт, чтобы повторить.';
+        document.getElementById('typVorMsg').textContent = 'Не удалось подготовить типовые ВОР. Нажмите «Сравнительный анализ ВОР», чтобы повторить.';
     }
 }
 
@@ -3862,12 +3862,15 @@ function renderResultFiles(files) {
     const typical = document.getElementById('finalReportBtn');
     if (typical) typical.hidden = container.dataset.hasVor !== 'true' && !files?.some(f => f.filename === 'Типовая_ВОР_сверка.xlsx');
     updateEstimateAction();
-    const download = document.getElementById('downloadEstimate');
-    if (download) {
-        download.hidden = !estimate;
-        if (estimate) download.href = `${API_BASE}/session/${currentSessionId}/download/${encodeURIComponent(estimate.filename)}`;
+    const vor = files?.find(f => f.filename === 'Сформированный_ВОР_типовой.xlsx');
+    for (const [id, file] of [['downloadVor', vor], ['downloadEstimate', estimate]]) {
+        const download = document.getElementById(id);
+        if (!download) continue;
+        download.hidden = !file;
+        if (file) download.href = `${API_BASE}/session/${currentSessionId}/download/${encodeURIComponent(file.filename)}`;
         else download.removeAttribute('href');
     }
+    document.getElementById('reportNavigation')?.refresh?.();
     document.getElementById('fileCount').textContent = '(' + (files?.length || 0) + ')';
     document.getElementById('downloadAllBtn').hidden = !files?.length;
     if (!files || files.length === 0) { container.innerHTML = '<p style="color:var(--muted);">Нет файлов</p>'; return; }
@@ -6672,8 +6675,7 @@ function dispose3DScene(scene) {
 }
 
 // ========== 3D просмотр ==========
-// 3D модель создаётся по запросу пользователя (кнопка «3D модель»).
-// highlightGuids — элементы, которые нужно подсветить (проверка ЦИМ).
+// Для проверки ЦИМ используем сессию проверки и её список несоответствий.
 async function open3dModelViewer(sessionId = currentSessionId, issues = null) {
     if (!sessionId) { showToast('Нет активной сессии', 'warning'); return; }
     const requestId = ++viewer3dRequest;
@@ -6765,7 +6767,7 @@ async function previewGlbFile(filename, sessionId = currentSessionId, issues = n
                     // Осевые линии и кривые из IFC (примитивы LINES) не элементы — не показываем.
                     const lines = [];
                     gltf.scene.traverse(object => { if (object.isLine) lines.push(object); });
-                    for (const line of lines) line.removeFromParent();
+                    for (const line of lines) { line.removeFromParent(); line.geometry?.dispose(); }
                     modelGroup.add(gltf.scene);
                     const box = new THREE.Box3().setFromObject(gltf.scene);
                     const center = box.getCenter(new THREE.Vector3());
@@ -7529,16 +7531,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const card=$('resultsCard'); if(!card || $('reportButtons')) return;
     const box=document.createElement('div'); box.id='reportButtons'; box.style.cssText='margin:0 0 16px';
     box.innerHTML=`<div class="report-links">
-            <button id="finalReportBtn" type="button">Итоговый отчёт по типовым ВОР</button>
-            <button id="estimateReportBtn" type="button">Итоговый отчёт по сметам</button>
-            <a id="downloadEstimate" hidden download>Скачать расчётную смету</a>
+            <button id="finalReportBtn" type="button">Сравнительный анализ ВОР</button>
+            <button id="estimateReportBtn" type="button">Сравнительный анализ Сметы</button>
+            <a id="downloadVor" hidden download>Расчетный ВОР</a>
+            <a id="downloadEstimate" hidden download>Расчетная смета</a>
         </div>
         <div role="status"><div id="estimateMsg"></div><div id="typVorMsg"></div><div id="vorCmpMsg"></div></div>`;
     const title=card.querySelector('.step-title'); (title||card.firstChild).after(box);
-    $('finalReportBtn').onclick=showTypical;
-    $('estimateReportBtn').onclick=showEstimate;
+    $('finalReportBtn').loadReport=showTypical;
+    $('finalReportBtn').onclick=()=>showTypical();
+    $('estimateReportBtn').loadReport=showEstimate;
+    $('estimateReportBtn').onclick=()=>showEstimate();
   }
-  async function showEstimate(){
+  async function showEstimate(mount){
     const btn=$('estimateReportBtn'),msg=$('estimateMsg');
     const sid=currentSessionId,run=currentViewRun(),generation=viewGeneration;
     if(!sid)return;
@@ -7546,7 +7551,7 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       if ($('resultsFiles').dataset.hasEstimate === 'true' && !$('setupDetails').dataset.estimateEdited) {
         msg.textContent='Открываем отчёт по сметам…';
-        await window.openEstimateReport(sid, API_BASE);
+        await window.openEstimateReport(sid, API_BASE, mount);
         msg.textContent='';
         return;
       }
@@ -7567,15 +7572,15 @@ document.addEventListener('DOMContentLoaded', () => {
       if(!viewIsCurrent(sid,run,generation))return;
       delete $('setupDetails').dataset.estimateEdited;
       loadPeriodFact(true);
-      await window.openEstimateReport(sid, API_BASE);
+      await window.openEstimateReport(sid, API_BASE, mount);
       msg.textContent=`Сформировано позиций: ${d.positions}.`+(d.warnings.length?' Есть замечания к исходным данным — они указаны в файле.':'');
     }catch(error){if(viewIsCurrent(sid,run,generation))msg.textContent=error.message;}
     finally{btn.disabled=false;}
   }
-  async function showTypical(){
+  async function showTypical(mount){
     const sid=currentSessionId, run=currentViewRun(), generation=viewGeneration;
     if(!sid)return;
-    const rebuilt=await window.openFinalReport(sid, API_BASE);
+    const rebuilt=await window.openFinalReport(sid, API_BASE, mount);
     if(rebuilt===true && viewIsCurrent(sid,run,generation)){
       await window.restoreVorComparisons();
       await refreshResultFiles();
@@ -7802,6 +7807,6 @@ document.addEventListener('DOMContentLoaded', () => {
 })();
 </script>
 
-<script src="{{ url_for('main.static', filename='final_report.js', v=21) }}"></script>
+<script src="{{ url_for('main.static', filename='final_report.js', v=23) }}"></script>
 </body>
 </html>

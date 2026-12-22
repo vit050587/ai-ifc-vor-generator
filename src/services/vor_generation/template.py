@@ -420,7 +420,8 @@ def render_template(output_rows: List[OutputRow], path: str = None,
         write_control(out, ws, allocation_rows, output_rows, FIRST_DATA_ROW)
     from ..workbook_notes import move_notes
     move_notes(out, volume_warnings=True)
-    out.save(output_path)
+    from .workbook import save_vor
+    save_vor(out, output_path)
     out.close()
     from .model_links import save as save_model_links
     save_model_links(output_path, sheet_name, model_links)
