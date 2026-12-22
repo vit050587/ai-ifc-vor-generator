@@ -870,7 +870,7 @@
         #previewModal tr.pv-group td { background: #edf2f7 !important; font-weight: 600; }
         #previewModal tr.pv-total td { font-weight: 700; border-top: 2px solid #a0aec0; }
     </style>
-<link rel="stylesheet" href="{{ url_for('main.static', filename='final_report.css', v=3) }}">
+<link rel="stylesheet" href="{{ url_for('main.report_asset', version=report_version, filename='final_report.css') }}">
 </head>
 <body>
     <div class="container">
@@ -2810,6 +2810,7 @@ function openCheckModelSession(sessionId, embedded = false) {
     stopCheckModelPolling();
     checkModelSelectedFiles = [];
     checkModelSessionId = sessionId;
+    checkModelIssues = [];
     restoredCheck = true;
     restoredArchive = !embedded;
     if (!embedded) showProjectHeading(sessionId, 'checkProjectHeading');
@@ -6724,6 +6725,7 @@ async function open3dModelViewer(sessionId = currentSessionId, issues = null) {
 
 async function previewGlbFile(filename, sessionId = currentSessionId, issues = null) {
     const requestId = ++viewer3dRequest;
+    if (issues == null && sessionId === checkModelSessionId) issues = checkModelIssues;
     const runId = sessionId === currentSessionId ? currentRunId : null;
     reset3DProperties();
     const overlay = document.getElementById('viewer3dModal');
@@ -7807,6 +7809,6 @@ document.addEventListener('DOMContentLoaded', () => {
 })();
 </script>
 
-<script src="{{ url_for('main.static', filename='final_report.js', v=23) }}"></script>
+<script src="{{ url_for('main.report_asset', version=report_version, filename='final_report.js') }}"></script>
 </body>
 </html>

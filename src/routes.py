@@ -1,5 +1,6 @@
 # routes.py
 import io
+import hashlib
 import threading
 import os
 import zipfile
@@ -121,7 +122,7 @@ def logout():
 
 @bp.before_request
 def protect():
-    if request.endpoint in ('main.login', 'main.logout', 'main.static', 'flasgger.apispec', 'flasgger.static'):
+    if request.endpoint in ('main.login', 'main.logout', 'main.static', 'main.report_asset', 'flasgger.apispec', 'flasgger.static'):
         return None
 
     init_login_manager()
@@ -170,12 +171,26 @@ def _err(schema_instance, status: int) -> Response:
     )
 
 
+# Версия общая для страницы, обоих iframe и их относительных ссылок.
+_REPORT_VERSION = hashlib.sha256(b''.join(
+    path.read_bytes() for path in sorted(Path(bp.static_folder).iterdir())
+    if path.suffix in ('.html', '.css', '.js')
+)).hexdigest()[:16]
+
+
+@bp.get('/final-report-assets/<version>/<filename>')
+def report_asset(version, filename):
+    if version != _REPORT_VERSION:
+        return Response(status=404)
+    return bp.send_static_file(filename)
+
+
 # ------- HTML -------
 
 @bp.route("/", methods=["GET"])
 def index():
     from flask import make_response
-    response = make_response(render_template("index.html"))
+    response = make_response(render_template("index.html", report_version=_REPORT_VERSION))
     response.headers["Cache-Control"] = "no-store"
     return response
 
