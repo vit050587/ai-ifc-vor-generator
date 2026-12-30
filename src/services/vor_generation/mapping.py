@@ -296,7 +296,7 @@ _GRADE_RE = re.compile(r"[ВB]\s*(\d+(?:[.,]\d+)?)")
 _W_RE = re.compile(r"\bW\s*(\d+)", re.IGNORECASE)
 _F_RE = re.compile(r"\bF\s*(\d+)", re.IGNORECASE)
 _REBAR_DIAMETER_RE = re.compile(r"(?:диаметр(?:ом)?|[dØø∅⌀ϕфД])\s*[:=]?\s*(\d+(?:[.,]\d+)?)", re.I)
-_REBAR_CLASS_RE = re.compile(r"(А\d{3}[СсC]?|A\d{3}[СсC]?|Вр-?1|Bp-?1|В500[СсC]?|B500[СсC]?)")
+_REBAR_CLASS_RE = re.compile(r"(А\d{3}[СсCc]?|A\d{3}[СсCc]?|Вр-?1|Bp-?1|В500[СсC]?|B500[СсC]?)")
 _REBAR_WORD_RE = re.compile(r"арматур|армировани|арм-?ра|стержн|каркас", re.IGNORECASE)
 
 def parse_concrete_grade(text: Optional[str]) -> Optional[str]:

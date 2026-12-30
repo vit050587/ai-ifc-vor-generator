@@ -346,22 +346,33 @@ def candidates_for(row, catalog, *, building_height_m=None):
 
 
 def catalog_for_period(catalog, period):
-    from pathlib import Path
-    import json
-    from .estimate_formulas import period_addition
+    from .estimate_formulas import period_addition, period_method
 
     addition = period_addition(period)
     if addition not in (83, 84):
         return catalog
-    path = Path(__file__).resolve().parents[2] / 'data' / 'Типовой ВОР КР расценки дополнение 84.json'
-    extra = json.loads(path.read_text(encoding='utf-8'))
+    from .vor_generation.rates import expert_catalog
+    extra = expert_catalog()
     if addition == 83:
         for context in extra['подразделы']:
             for group in context['группы'].values():
                 group['расценки'] = [rate for rate in group['расценки'] if rate['шифр'] == '3.7-25-6']
             context['группы'] = {key: group for key, group in context['группы'].items() if group['расценки']}
         extra['подразделы'] = [context for context in extra['подразделы'] if context['группы']]
-    return {**catalog, 'подразделы': catalog['подразделы'] + extra['подразделы']}
+    sections = catalog['подразделы'] + extra['подразделы']
+    if addition == 84 and period_method(period) == 223:
+        from copy import deepcopy
+        from .vor_generation.rates import verified_rates
+        current = verified_rates()
+        sections = deepcopy(sections)
+        for section in sections:
+            for group in section['группы'].values():
+                if not group['ресурс']:
+                    group['расценки'] = [
+                        {**rate, 'наименование': current[rate['шифр']]['title'], 'единица': current[rate['шифр']]['unit']}
+                        for rate in group['расценки'] if rate['шифр'] in current]
+            section['группы'] = {key: group for key, group in section['группы'].items() if group['расценки']}
+    return {**catalog, 'подразделы': sections}
 
 
 def select_groups(row, groups, ask):
@@ -913,8 +924,18 @@ def build(path, output, *, ask=None, period=None, detail_provider=None, coeffici
         raise ValueError('Не выбрано ни одной расценки. Проверьте разделы, геометрию и ответ модели.' + (' ' + details if details else ''))
     if progress:
         progress(65, 'Получение цен и индексов из цифрового сборника')
+    price_rows = [dict(code=e['rate']['шифр'], title=e['row']['наименование'], unit=e['rate']['единица'], work={})
+                  for e in selected]
+    shop = ((project_conditions or {}).get('sources') or {}).get('rebar_shop')
+    resources = works_fetcher.resolve_resources(price_rows, period, rebar_shop=shop)
+    for entry, priced in zip(selected, price_rows):
+        if priced['code'] != entry['rate']['шифр']:
+            actual = dict(entry['rate'], шифр=priced['code'], наименование=priced['title'])
+            _, chosen, warnings = reviews[entry['index']]
+            chosen[chosen.index(entry['rate'])] = actual
+            warnings.append(priced['estimate_note'])
+            entry['rate'] = actual
     codes = {entry['rate']['шифр'] for entry in selected}
-    resources = works_fetcher.fetch_resource_details([code for code in codes if code.startswith('1.')], int(period['id']))
     tables, units = [], {code: detail['unitOfMeasure'] for code, detail in resources.items()}
     missing = sorted(code for code in codes if code.startswith('1.') and code not in resources)
     for table in sorted({code.rsplit('-', 1)[0] for code in codes if not code.startswith('1.')}):

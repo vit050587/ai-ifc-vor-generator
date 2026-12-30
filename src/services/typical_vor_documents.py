@@ -149,6 +149,7 @@ def detect(vor, documents, folder, *, analyze_conditions=False):
     requirements = []
     fund = exclusion = None
     fragments = []
+    rebar_shop = {}
     project_evidence = {}
     addresses = {}
     if Path(vor).suffix.lower() == '.xlsx':
@@ -177,6 +178,13 @@ def detect(vor, documents, folder, *, analyze_conditions=False):
             if label in ('pos', 'pz', 'pd'):
                 source = f"{ {'pos':'ПОС', 'pz':'ПЗ', 'pd':'ПД'}[label] }, стр. {page}"
                 fragments.extend(passages(text, source))
+                if re.search(r'арматурн\w* (?:заготовк\w*|издели\w*) (?:только )?заводского изготовления|(?:арматурный цех|(?:гибк\w*|резк\w*|изготовление) арматуры) (?:на (?:строительной )?площадке )?не предусмотрен', text, re.I):
+                    rebar_shop['conflict'] = source
+                if label == 'pos':
+                    if re.search(r'\bарматурный цех\b', text, re.I):
+                        rebar_shop.setdefault('shop', source)
+                    if re.search(r'стан(?:ок|ки) для гибки (?:и резки )?арматуры', text, re.I) and re.search(r'стан(?:ок|ки) для (?:гибки и )?резки арматуры', text, re.I):
+                        rebar_shop.setdefault('machines', source)
                 if re.search(r'3\.4\.30\b|адресн\w+ инвестиционн', text, re.I) or APPENDIX_REQUIREMENT.search(text):
                     requirements.append((source, text))
                 if match := NO_CITY_BUDGET.search(text):
@@ -221,6 +229,9 @@ def detect(vor, documents, folder, *, analyze_conditions=False):
             for value in periods:
                 source_label = {'pos': 'ПОС', 'pz': 'ПЗ', 'pd': 'ПД', 'vor': 'ВОР'}.get(label, label)
                 indexes.setdefault(value, []).append(f'{source_label}, стр. {page}')
+    if set(rebar_shop) == {'shop', 'machines'}:
+        project_evidence['rebar_shop'] = dict(value='site', inferred=True, source=(
+            f"Станки для резки и гибки арматуры ({rebar_shop['machines']}), арматурный цех ({rebar_shop['shop']})"))
     rules = project_requirements(requirements)
     if fund:
         rules['budget_funding'] = fund

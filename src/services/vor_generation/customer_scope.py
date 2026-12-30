@@ -67,8 +67,25 @@ def _template_analogue(row, template_rows):
     name = row.name.lower()
     context = (row.external_scope + ' ' + row.source_context + ' ' + row.section).lower()
     parking = 'автостоян' in context or 'паркинг' in context
+    from .source_blocks import AUXILIARY
+    if parking and re.search(AUXILIARY, row.source_context, re.I):
+        return None
     match = None
-    if re.search('блок вентиляцион|вентблок', name) and not re.search('креплен|закладн', name):
+    foundation = not parking and row.part == 'underground' and re.search(r'фундамент|плит\w* по грунту', context)
+    if not parking and 'плита перекрытия' in context and 'гидроизоляционная шпонка' in name:
+        return next((r for r in template_rows if r.kind == 'work' and not r.parking and r.part == row.part
+                     and 'плиты перекрытия' in r.subsection.lower()), None)
+    if foundation and re.search(r'утеплител\w*.*\bxps\b', name):
+        match = 'теплоизоляция'
+    elif foundation and re.search(r'креплени\w* (?:гидро)?шпонк|ультранеодил|жгут кордон', name):
+        return next((r for r in template_rows if r.kind == 'work' and not r.parking
+                     and 'фундамент' in r.section.lower() and 'деформацион' in r.subsection.lower()), None)
+    elif foundation and re.search(r'бандажн\w* лента|пвх[- ]лента', name):
+        match = 'горизонтальной гидроизоляции'
+    elif foundation and re.search(r'обмаз\w*.*битум|битум\w*.*обмаз', name):
+        # A coating must not be counted as a rolled membrane.
+        match = 'вертикальной гидроизоляции' if re.search('торц|вертикальн', name) else 'горизонтальной гидроизоляции'
+    elif re.search('блок вентиляцион|вентблок', name) and not re.search('креплен|закладн', name):
         match = 'вентблок'
     elif re.search('герметизац.*стык|вилатерм', name):
         match = 'герметизац'
@@ -106,6 +123,10 @@ def preserve_remaining(output, rows, template_rows, reference, *, generated=Fals
         if generated and row.kind in ('insulation', 'seam'):
             continue  # Keep unmatched layers only in the project workbook.
         analogue = _template_analogue(row, template_rows)
+        if analogue and not analogue.parking and analogue.element_kind == 'insulation':
+            key = (analogue.part, '', analogue.subsection, row.source_context or row.section)
+            buckets.setdefault(key, []).append(row)
+            continue
         if analogue:
             from .source_totals import insert
             body = OutputRow(analogue.index, label=analogue.number, name_override=row.name,
@@ -131,11 +152,8 @@ def preserve_remaining(output, rows, template_rows, reference, *, generated=Fals
                     parents.append(OutputRow(header.index))
         else:
             target_sample = sample
-            heading = {'above':'Надземная часть здания (выше отм. 0,000)',
-                       'underground':'Подземная часть здания (до отм. 0,000)'}.get(
-                           part, 'Часть здания: без разделения в исходном ВОР')
-            additions.extend([
-                OutputRow(sample.index, label='Часть здания: ' + (external or heading.split(': ')[-1]), name_override='', extra={c:None for c in range(3,9)})])
+            from .source_blocks import source_parents
+            parents = source_parents(template_rows, sample, part, external, context)
         additions.append(OutputRow(target_sample.index, label=context, name_override='', extra={c:None for c in range(3,9)}))
         for number, row in enumerate(members, 1):
             additions.append(OutputRow(target_sample.index, label=str(number), name_override=row.name,

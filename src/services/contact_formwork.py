@@ -29,7 +29,7 @@ def contact_area(row, without_openings=False, kind=None):
     if any((number(row.get(key)) or 0) > 0 for key in
            ('QTO_geom::Внешний_периметр_мм', 'Геометрия_Внешний_периметр_мм')):
         area, source = _dimension_contact(row, kind)
-        if source.startswith('Внешний контур IFC:'):
+        if source.startswith(('Внешний контур IFC:', 'Оценка по площади торцов IFC')):
             return area, source
     for key in ('QTO_geom::Площадь_опалубки_м2', 'Геометрия_Площадь_опалубки_м2'):
         value = number(row.get(key))
@@ -96,6 +96,13 @@ def _dimension_contact(row, kind=None):
         if not thickness:
             match = re.search(r'(\d+(?:[.,]\d+)?)\s*мм', name)
             thickness = float(match.group(1).replace(',', '.')) if match else None
+        # On sloping slabs the bounding height includes the rise, unlike the measured edge.
+        if thickness and thickness == number(row.get('QTO_bbox::Толщина_мм')):
+            area = number(row.get('QTO::Qto_SlabBaseQuantities::NetArea'))
+            volume = number(row.get('QTO::Qto_SlabBaseQuantities::NetVolume'))
+            edge = number(row.get('QTO_geom::Площадь_торцов_м2'))
+            if area and volume and edge and 0 < 2000 * volume / area < thickness:
+                return edge, 'Оценка по площади торцов IFC. Габаритная высота более чем вдвое превышает толщину по объёму и площади.'
         if outer and outer > 0 and thickness and thickness > 0:
             return outer * thickness / 1e6, f'Внешний контур IFC: {outer:g} / 1000 × {thickness:g} / 1000; внутренние контуры отверстий исключены'
         if perimeter and thickness:

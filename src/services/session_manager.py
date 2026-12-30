@@ -465,6 +465,11 @@ class SessionManager:
         if not s:
             return None
         
+        if filename == "3Dmodel.glb":
+            existing = self._find_glb_path(session_id)
+            if existing:
+                return existing
+
         current_run_id = s.get("current_run_id")
         if current_run_id:
             runs = s.get("runs", [])
@@ -878,8 +883,6 @@ class SessionManager:
             name=f"Check-Model-{session_id[:8]}",
         )
         thread.start()
-        # GLB готовится в фоне параллельно проверке, чтобы подсветка открывалась сразу.
-        self._start_3d_model_bg(session_id)
 
         return {
             "session_id": session_id,
@@ -903,6 +906,8 @@ class SessionManager:
                         self._save(session_id)
 
         def progress(percent, message):
+            if percent >= 100:
+                return
             if embedded:
                 update(progress=max(0, min(100, percent)), progress_message=message)
             else:
@@ -1018,6 +1023,16 @@ class SessionManager:
                 path = os.path.join(session_dir, filename)
                 if os.path.isfile(path):
                     register(path, filename)
+
+            progress(98, "Формирование 3D-модели...")
+            self.ensure_3d_model(session_id, from_check=True)
+            with self._state_lock:
+                worker = self._glb_threads.get(session_id)
+            if worker:
+                worker.join()
+            glb = self.get_3d_model_status(session_id)
+            if glb["status"] != "ready":
+                raise RuntimeError(glb.get("error") or "Не удалось сформировать 3D-модель")
 
             update(status='completed', progress=100, progress_message='Проверка ЦИМ модели завершена',
                    has_results=True, error=None, check_model_report=report, files=files)
@@ -3279,13 +3294,13 @@ class SessionManager:
         return None
 
     def _start_3d_model_bg(self, session_id: str) -> None:
-        """Фоновая генерация GLB при старте обработки/проверки; ошибка не прерывает основной процесс."""
+        """Фоновая генерация GLB после подготовки IFC или проверки ЦИМ; ошибка не прерывает основной процесс."""
         try:
             self.ensure_3d_model(session_id)
         except Exception as e:
             logger.info(f"3D модель не запущена в фоне для сессии {session_id}: {e}")
 
-    def ensure_3d_model(self, session_id: str) -> Dict[str, Any]:
+    def ensure_3d_model(self, session_id: str, *, from_check: bool = False) -> Dict[str, Any]:
         """Запускает генерацию GLB по запросу (только для IFC-сессий).
 
         Если файл уже существует — возвращает ready.
@@ -3312,6 +3327,9 @@ class SessionManager:
                     "size": os.path.getsize(existing),
                     "download_url": f"/ifc-vor/api/session/{session_id}/download/3Dmodel.glb",
                 }
+
+            if not from_check and s.get("model_check", s).get("status") == "check_model_processing":
+                raise ValueError("3D-модель будет создана после завершения проверки ЦИМ")
 
             ifc_path = self._get_ifc_path(session_id)
             if not ifc_path:

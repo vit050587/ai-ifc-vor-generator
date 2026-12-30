@@ -199,9 +199,8 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
                 if header:
                     output.append(OutputRow(header.index))
             if not candidates:
-                part_header = {'above':'Надземная часть здания (выше отм. 0,000)',
-                               'underground':'Подземная часть здания (до отм. 0,000)'}.get(part,'Часть здания: не указана в исходном ВОР')
-                output.append(OutputRow(source.index, label='Часть здания: ' + (members[0].external_scope or part_header.split(': ')[-1]), name_override='', extra={c:None for c in range(3,9)}))
+                from .source_blocks import source_parents
+                output.extend(source_parents(template_rows, source, part, members[0].external_scope, members[0].source_context))
             body = len(output)
             output.append(OutputRow(source.index, label=heading, name_override='', extra={c:None for c in range(3,9)}))
             for number, bucket in enumerate(('bars', 'frames', 'releases'), 1):
@@ -246,13 +245,8 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
                                   and r.kind == 'work' and r.number.isdigit()), default=0)+offset)
             non_typical = bucket == 'releases' and not any(r.kind == 'work' and r.subsection == source.subsection and mapping.rebar_bucket(r.name) == 'releases' for r in template_rows)
             warnings = dict.fromkeys(row.discrepancy for row in members if row.discrepancy)
-            # A disputed source position must not invalidate other sections in the rollup.
-            if generated and warnings:
-                confirmed = [row for row in members if not row.discrepancy]
-                if confirmed:
-                    members = confirmed
             allowed = not generated or (bucket == 'bars' and not any(
-                r.discrepancy or re.search(r'металлическ\w*\s+лестниц|ограждени\w*\s+лестниц', r.external_scope, re.I)
+                re.search(r'металлическ\w*\s+лестниц|ограждени\w*\s+лестниц', r.external_scope, re.I)
                 for r in members))
             if generated and allowed and not mapping.is_bar_installation(work_name):
                 work_name = 'Устройство арматурных стержней'
@@ -264,10 +258,7 @@ def copy_rebar(output, template_rows, rebar, reference, *, preserve_unmatched=Tr
                 note += '. ' + ' '.join(warnings)
                 if allowed:
                     amount = f'{sum(row.volume for row in members):.12g}'.replace('.', ',')
-                    if generated:
-                        note += f' Спорные позиции исключены. По остальным позициям учтено {amount} т.'
-                    else:
-                        note += f' В объёме работы {amount} т учтена сумма по диаметрам.'
+                    note += f' В объёме работы {amount} т учтена сумма по диаметрам.'
             result.append(OutputRow(source.index, label=number, name_override=work_name,
                                     volume=None if not allowed else sum(row.volume for row in members),
                                     justification=note, extra={**item.extra, 3: 'т'}))

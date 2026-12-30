@@ -36,8 +36,10 @@ def fingerprint(folder, template_path, session):
     folder = Path(folder)
     inputs = [template_path, vc._find_session_dir(str(folder), 'IFC_исходные_параметры.json'),
               vc._find_session_dir(str(folder), vc.VOR_JSON), vc._find_vor_pdf(str(folder))]
-    from .rates import CATALOG_PATH
+    from .rates import CATALOG_PATH, EXPERT_84, VERIFIED_223
     inputs.append(CATALOG_PATH)
+    if (session or {}).get('processing_type') != 'ARCH':
+        inputs.extend((EXPERT_84, VERIFIED_223, folder / 'Смета_данные_current.json', folder / 'Смета_данные_selected.json'))
     inputs.extend((session or {}).get(f'{kind}_file_path') for kind in ('vor','pos','pz','pd'))
     final_works = vc._find_session_dir(str(folder), vc.FINAL_WORKS_JSON)
     if final_works:

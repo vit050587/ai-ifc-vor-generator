@@ -19,6 +19,7 @@
 что и для API ТСН в режиме КР); fallback — статичный WORKS_API_TOKEN.
 """
 
+import re
 import base64
 import json
 import os
@@ -275,12 +276,64 @@ def fetch_resource_details(codes: List[str], period_id: int) -> Dict[str, Dict[s
             base, index = number(item.get('price')), number(item.get('inflRate'))
             if base is None or base <= 0 or index is None or index <= 0:
                 continue
-            details[code] = {'pressmark': code, 'unitOfMeasure': item['unitOfMeasureValue'],
+            details[code] = {'pressmark': code, 'title': item.get('title', ''), 'unitOfMeasure': item['unitOfMeasureValue'],
                              'costOfMaterialResources': float(base), 'materialInflRate': float(index),
                              'curCostOfMaterialResources': item.get('curPrice'), 'period_id': int(period_id)}
         except Exception as exc:
             logger.warning('Не получена цена ресурса %s: %s', code, exc)
     return details
+
+
+def resolve_resources(rows, period, *, rebar_shop=None):
+    """Keep exact prices first. Recode discontinued resources per row, never by old code alone."""
+    from .estimate_formulas import period_addition
+    resources = fetch_resource_details([r['code'] for r in rows if str(r.get('code')).startswith('1.')], int(period['id']))
+    if period_addition(period) != 84:
+        return resources
+    pending = []
+    for row in rows:
+        code = row.get('code') or ''
+        if code in resources:
+            continue
+        title = (row.get('title') or '').upper().replace('A','А').replace('C','С')
+        if re.fullmatch(r'1\.3-4-(?:[12]|2[0-7])', code) and row.get('unit') == 'т' and re.search(r'\b(?:А500С|А240)\b', title):
+            sizes = re.findall(r'(?:[DДØ⌀Ф]\s*=?\s*|диаметр\s*)(\d+)\b(?![.,]\d)', title, re.I)
+            if len(sizes) != 1 or re.search(r'\d\s*[-–/]\s*\d', title):
+                continue
+            d = int(sizes[0])
+            if re.search(r'\bА240\b', title):
+                if (not rebar_shop or rebar_shop.get('value') != 'site' or not rebar_shop.get('source')
+                        or re.findall(r'\bА\d{3}С?\b', title) != ['А240']
+                        or re.search('ЗАВОД|ГОТОВЫЕ|ЗАГОТОВК|КАРКАС|СЕТК', title)):
+                    continue
+                terms = ('для изготовления арматурных изделий на строительной площадке', '(а240)')
+                if code == '1.3-4-1' and d in (6, 7):
+                    pending.append((row, '1.3-4-125', (*terms, 'диаметр от 6 до 8 мм')))
+                elif code == '1.3-4-2' and d == 8:
+                    pending.append((row, '1.3-4-126', (*terms, 'диаметр 8 мм')))
+                continue
+            if d not in (6,8,10,12,14,16,18,20,22,25,28,32,36,40):
+                continue
+            suffix, lo, hi = (200,6,10) if d <= 10 else (201,12,20) if d <= 20 else (202,22,40)
+            pending.append((row, f'1.3-4-{suffix}', ('заготовки','не собранные','а500с',f'от {lo} до {hi} мм')))
+        elif code == '1.1-1-1794' and row.get('unit') == 'м2' and 'ЭПП' in title and row['work'].get('companion_material'):
+            pending.append((row, '1.1-1-8360', ('наплавляемый','эпп','гидроизоляции строительных конструкций')))
+    if pending:
+        resources.update(fetch_resource_details(sorted({k for _,k,_ in pending} - resources.keys()), int(period['id'])))
+    for row, code, terms in pending:
+        detail = resources.get(code) or {}
+        if detail.get('unitOfMeasure') != row['unit'] or not all(t in (detail.get('title') or '').lower() for t in terms):
+            continue
+        note = f"Дополнение 84. {row['code']} → {code}. {detail['title']}."
+        if code in ('1.3-4-125', '1.3-4-126'):
+            note += f" Принято изготовление на площадке. {rebar_shop['source']}."
+        if code.startswith('1.1-'):
+            note += ' Аналог ЭПП. Проверить толщину и характеристики по спецификации.'
+        row.update(code=code, estimate_note=' '.join(filter(None, (row.get('estimate_note'), note))))
+        row['work'] = dict(row['work'], pressmark=code)
+        for key in ('_price_detail','_price_period_id','work_id'):
+            row['work'].pop(key, None)
+    return resources
 
 
 def fetch_related_resources(code: str, period_id: int) -> List[Dict[str, Any]]:
@@ -416,7 +469,10 @@ def prepare_estimate_period(folder: str, session_dir: str, period_index: Optiona
         from .vor_generation.companion import add_materials
         add_materials(rows, period['id'])
         codes = {row['code'] for row in rows if row.get('code')}
-    resources = fetch_resource_details([code for code in codes if code.startswith('1.')], period['id'])
+    params = estimate_export._json(folder / 'Параметры_проекта_ВОР.json')
+    shop = (params.get('sources') or {}).get('rebar_shop')
+    resources = (resolve_resources(rows, period, rebar_shop=shop) if source_rows is not None else
+                 fetch_resource_details([code for code in codes if code.startswith('1.')], period['id']))
     if '1.1-1-1794' in codes and '1.1-1-1794' not in resources:
         rolls = [r for r in rows if r.get('code') == '1.1-1-1794' and r['work'].get('companion_material')]
         if rolls:

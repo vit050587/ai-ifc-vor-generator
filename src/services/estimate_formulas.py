@@ -1,4 +1,4 @@
-"""Native Excel calculations for the separate NIAC estimate (TSN addition 83)."""
+"""Native Excel calculations for the separate NIAC estimate."""
 from pathlib import Path
 import re
 from zipfile import ZipFile
@@ -13,6 +13,7 @@ from .estimate_calculation import is_resource_code, number, money, overhead, sum
 MAIN = 'Смета по перечню'
 BLUE = '0000FF'
 GREEN = '008000'
+CONFIRMED_ADDITIONS = (80, 81, 82, 83, 84)
 METHOD = 'ТСН-2001.12, дополнение 83, пп. 3.4.19, 3.4.22–3.4.23'
 COMPONENT_NAMES = {'labor':'зарплата рабочих', 'machines':'эксплуатация машин',
                    'materials':'материалы', 'drivers':'зарплата машинистов'}
@@ -175,12 +176,12 @@ def round_costs(data):
     addition = period_addition(data.get('period'))
     data['method'] = (f"ТСН-2001, дополнение {addition or 77}, период {period_method(data['period'])}" if legacy else
                       f'ТСН-2001.12, дополнение {addition}, пп. 3.4.19, 3.4.22–3.4.23'
-                      if addition in (80, 81, 82, 83) else METHOD)
+                      if addition in CONFIRMED_ADDITIONS else METHOD)
     # Do not retain warnings about the abandoned reconstruction of current prices.
     previous = [w for w in data.get('warnings',[]) if not any(text in w for text in
                 ('не подтверждено, какие множители учтены ранее', 'цена API расходится', '— неполные исходные данные для расчёта по базисной цене и индексу'))]
     previous = [w for w in previous if not w.startswith('Для дополнений ТСН до № 79 НР и СП')]
-    if not legacy and period_method(data.get('period')) != 222 and addition not in (80, 81, 82, 83):
+    if not legacy and period_method(data.get('period')) != 222 and addition not in CONFIRMED_ADDITIONS:
         warnings.append('Методика НР и СП для выбранного периода не подтверждена: расчёт выполнен по схеме периода 222. Проверьте методику и нормативы выбранного периода.')
     data['warnings'] = list(dict.fromkeys([*previous,*warnings]))
 
@@ -346,6 +347,8 @@ def apply(book, data, layout, sheet_name=MAIN):
                 refs.append(f'F{r}')
                 complete_checks.append(f'AND(ISNUMBER(F{r}),OR(F{r}=0,AND(ISNUMBER(J{r}),J{r}>0,ISNUMBER(L{r}),L{r}>0)))')
         if resource:
+            if record.get('estimate_note'):
+                _comment(sheet[f'C{p}'], record['estimate_note'])
             if parent is None:
                 formula(f'AA{p}',f'=IF(AND({",".join(complete_checks)}),0,1)',int(record['incomplete']))
                 for col,countcol,valuecol,initial in (('K','AB','AC',record['total']),('I','AD','AE',record['base']['total'])):

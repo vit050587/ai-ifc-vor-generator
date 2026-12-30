@@ -363,6 +363,3 @@
     window.addEventListener('message',receive);
   }
 })();
-
-
-

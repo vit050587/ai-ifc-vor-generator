@@ -33,7 +33,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 from src.core.logger import setup_logger
 from . import documents, mapping, template
 from .documents import Documents
-from .elements import Element, ElementIndex, aggregate
+from .source_blocks import AUXILIARY
+from .elements import Element, ElementIndex, aggregate, wall_insert
 from .quantity import Quantity
 
 logger = setup_logger(__name__)
@@ -404,11 +405,9 @@ def _calculate_work(row: template.TemplateRow, elements: List[Element],
                                                if el.quantity_sources.get('volume_status') == 'estimated'))
                 result = (round(volume, 2), ref + ('. Оценка: ' + notes if notes else ''))
         elif qk == "thermoliner":
-            # Термовкладыши относятся к плитам перекрытий; для других
-            # подразделов (парапеты и т. п.) данных модели недостаточно.
             if row.element_kind == "slab":
                 part = row.part if row.part in ("underground", "above") else None
-                volume = _thermoliner_volume(ctx.index.select("thermoliner", part))
+                volume = _thermoliner_volume([e for e in ctx.index.select("thermoliner", part) if not wall_insert(e)])
                 if volume:
                     result = (round(volume, 2), ctx.ref_ifc)
         elif qk == "volume":
@@ -808,7 +807,18 @@ def _preparation_labels(element):
         label = element.mge_name or 'Бетонная подготовка'
         if element.concrete_spec:
             label += ' — ' + element.concrete_spec
-    heading = 'Конструкция кровли' if re.search('крыш|кровл', text) else 'Фундаментная плита'
+    top = getattr(element, 'top_elevation', None)
+    if top is not None and top <= 0 and mapping.preparation(element.mge_name or ''):
+        # Sloped sub-base layers can be exported using a roof family.
+        heading = 'Фундаментная плита'
+        if re.search('крыш|кровл', text) and not element.material:
+            heading = f'Подземная подготовка · проверить назначение, верх {top:g} м'
+    elif re.search('крыш|кровл', text):
+        heading = 'Конструкция кровли'
+    elif getattr(element, 'part', None) == 'above' and 'перекрыти' in text and 'фундамент' not in text:
+        heading = 'Перекрытие'
+    else:
+        heading = 'Фундаментная плита'
     if label.startswith('Стяжка'):
         heading += ' · стяжка'
     else:
@@ -816,13 +826,12 @@ def _preparation_labels(element):
     return heading, label
 
 
-def _parking_measures(index, rows):
+def parking_source(elements, rows):
     """Infer a separate parking model only from independent, unique structural matches."""
     from collections import defaultdict
-    from dataclasses import replace
-    sources = {e.source_model for e in index.elements}
+    sources = {e.source_model for e in elements}
     if len(sources) < 2 or '' in sources:
-        return index, []
+        return None
     def signature(r):
         return r.kind, r.grade, r.thickness
     structural = [r for r in rows if r.category == 'concrete' and r.unit_family == 'm3'
@@ -832,17 +841,118 @@ def _parking_measures(index, rows):
     for row in external:
         if not row.thickness or sum(signature(r) == signature(row) for r in structural) != 1:
             continue
-        candidates = {e.source_model for e in index.elements if e.kind == row.kind
+        candidates = {e.source_model for e in elements if e.kind == row.kind
                       and e.geometry.get('thickness') == row.thickness
                       and mapping.parse_concrete_grade(e.concrete_spec) == row.grade}
         if len(candidates) == 1:
             anchors[next(iter(candidates))].add(row.kind)
     if len(anchors) != 1:
-        return index, []
+        return None
     source, kinds = next(iter(anchors.items()))
     if 'foundation_slab' not in kinds or len(kinds) < 2:
-        return index, []
+        return None
+    return source
+
+
+def _parking_details(elements, rows, source):
+    """Reserve distinct auxiliary parts before the catch-all foundation group."""
+    from dataclasses import replace
     moved, measured = set(), []
+    parking = [r for r in rows if re.search('автостоян|паркинг', r.external_scope, re.I)]
+    pool = [e for e in elements if e.source_model == source and e.guid and e.quantity('volume')]
+    def add(row, members, note):
+        moved.update(e.guid for e in members)
+        volume = sum(_model_quantity(e, e.quantity('volume')) for e in members)
+        measured.append(replace(row, volume=round(volume,2), model_reason=note))
+    def form(context, pattern, area, note):
+        forms = [r for r in parking if r.source_context == context and r.category == 'formwork'
+                 and r.unit_family == 'm2' and re.search(pattern,r.name,re.I)]
+        if len(forms) == 1 and area:
+            measured.append(replace(forms[0], volume=round(area,2), model_reason=note))
+    columns = [r for r in parking if r.kind == 'column' and r.category == 'concrete' and r.unit_family == 'm3']
+    for row in columns:
+        size = re.search(r'пилон\w*\s*[-–—:]?\s*(\d+)\s*[xх×]\s*(\d+)',row.name,re.I)
+        if not size or len(columns) != 1:
+            continue
+        width, length = sorted(map(int,size.groups()))
+        members = [e for e in pool if e.kind == 'wall' and e.part == row.part and e.concrete_spec
+                   and e.concrete_spec == mapping.parse_concrete_spec(row.name)
+                   and e.geometry.get('thickness') == width and e.quantity('height')
+                   and abs(round(e.quantity('length')) - length) <= min(50, .04*length)]
+        if not any(abs(e.quantity('length') - length) < 1 for e in members):
+            continue
+        sizes = sorted({round(e.quantity('length')) for e in members})
+        note = f'IFC {source}. Пилоны по сечению из ВОР, {len(members)} шт. Сечения IFC ' + ', '.join(f'{width}×{l} мм' for l in sizes)
+        if len(sizes)>1:
+            note += f'. Проверить отличие от {width}×{length} мм по ВОР.'
+        add(row,members,note)
+        area = sum(Quantity(2*(width+e.quantity('length'))*e.quantity('height')/1e6,
+                            f"2 × ({width} + {e.quantity('length'):g}) × {e.quantity('height'):g} / 1000000",
+                            (e.guid + ', периметр × высота',), (e.guid,)) for e in members)
+        form(row.source_context,'пилон',area,note+' Опалубка по периметру сечения и высоте.')
+    aux = [r for r in parking if r.category == 'concrete' and r.unit_family == 'm3' and r.thickness
+           and re.search(AUXILIARY,r.source_context,re.I)]
+    if len({r.source_context for r in aux}) != 1:
+        return moved, measured
+    from .elements import _group_thickness
+    for kind, pattern, form_pattern in [('foundation_slab','^фундамент','фундамент'),
+                                        ('slab','^плита покрытия','покрыти'),
+                                        ('wall','^вертикальн','стен')]:
+        matched = []
+        for row in aux:
+            if not re.search(pattern,row.name,re.I):
+                continue
+            spec = mapping.parse_concrete_spec(row.name)
+            if not spec or sum(mapping.parse_concrete_spec(r.name)==spec and r.thickness==row.thickness
+                               and bool(re.search(pattern,r.name,re.I)) for r in aux)!=1:
+                continue
+            members = []
+            for e in pool:
+                if e.guid in moved or e.kind!=kind or e.concrete_spec!=spec or e.component:
+                    continue
+                if kind=='foundation_slab':
+                    # The bounding box height of a sloping foundation includes the ramp rise.
+                    if not re.search('фундамент|рамп',e.name,re.I) or not e.quantity('area'):
+                        continue
+                    if abs(1000*e.quantity('volume')/e.quantity('area')-row.thickness)> .02*row.thickness:
+                        continue
+                elif e.part != 'above':
+                    continue
+                elif e.geometry.get('thickness') != row.thickness:
+                    # Curved walls can lack a local rectangular section. Require independent peers.
+                    if (kind != 'wall' or e.geometry.get('thickness') or _group_thickness(e.group_name) != row.thickness
+                            or {p.geometry['thickness'] for p in pool if p.kind == kind and p.group_name == e.group_name
+                                and p.part == e.part and p.geometry.get('thickness')} != {row.thickness}):
+                        continue
+                if any(r not in aux and r.kind==kind and r.thickness==row.thickness
+                       and mapping.parse_concrete_spec(r.name)==spec for r in parking):
+                    continue
+                if kind == 'wall' and not e.geometry.get('thickness'):
+                    e.geometry['thickness'] = row.thickness
+                    e.quantity_sources['thickness'] = 'По типу стены IFC, сечению аналогов и ВОР'
+                members.append(e)
+            if members:
+                note = f'IFC {source}. Предполагаемая принадлежность к группе «{row.source_context}» по конструкции, бетону и толщине {row.thickness} мм. Проверить границы.'
+                if any(el.quantity_sources.get('thickness', '').startswith('По типу стены') for el in members):
+                    note += ' Для стен без сечения толщина оценена по типу IFC, аналогам и ВОР.'
+                add(row,members,note)
+                matched.extend(members)
+        if matched:
+            note = f'IFC {source}. Опалубка по {len(matched)} эл. группы «{aux[0].source_context}». Проверить границы и примыкания.'
+            form(aux[0].source_context, form_pattern, _formwork_area(kind, aggregate(matched), matched), note)
+    return moved, measured
+
+
+def _parking_measures(index, rows):
+    from dataclasses import replace
+    source = parking_source(index.elements, rows)
+    if not source:
+        return index, []
+    external = [r for r in rows if r.category == 'concrete' and r.unit_family == 'm3'
+                and r.kind in ('foundation_slab', 'slab', 'wall') and r.grade
+                and re.search('автостоян|паркинг', r.external_scope, re.I)]
+    external = [r for r in external if not re.search(AUXILIARY, r.source_context, re.I)]
+    moved, measured = _parking_details(index.elements, rows, source)
     for row in external:
         spec = mapping.parse_concrete_spec(row.name)
         if not spec or sum(r.kind == row.kind and r.grade == row.grade and r.thickness == row.thickness
@@ -871,6 +981,24 @@ def _parking_measures(index, rows):
         for item, value in ((row, volume), (related[0], area)):
             measured.append(replace(item, volume=round(value, 2), model_reason=note))
         moved.update(e.guid for e in members)
+        if row.kind == 'foundation_slab' and sum(r.kind == row.kind for r in external) == 1:
+            # Keep nonstandard sections and pits out of the matched slab thickness.
+            extra = [e for e in index.elements if e.source_model == source and e.kind == row.kind
+                     and e.part == 'underground' and e.guid and e.guid not in moved and e.quantity('volume')
+                     and e.concrete_spec == spec and not e.component]
+            if extra:
+                from .elements import foundation_pit
+                context = 'Фундаментная плита автостоянки · дополнительные участки'
+                total = sum(_model_quantity(e, e.quantity('volume')) for e in extra)
+                suffix = ' В объём включены приямки.' if any(foundation_pit(e) for e in extra) else ''
+                measured.append(replace(row, name='Бетонирование дополнительных участков фундаментной плиты, ' + spec,
+                                        source_context=context, thickness=None, volume=round(total, 2),
+                                        model_reason=note + suffix))
+                area = _foundation_formwork_area(extra)
+                if area:
+                    measured.append(replace(related[0], source_context=context, thickness=None,
+                                            volume=round(area, 2), model_reason=note))
+                moved.update(e.guid for e in extra)
     if not moved:
         return index, []
     # Parking has no separate preparation block in the typical template.
@@ -880,7 +1008,13 @@ def _parking_measures(index, rows):
         for e in index.elements:
             if e.source_model == source and e.kind == 'preparation' and e.quantity('volume') and e.guid:
                 heading, label = _preparation_labels(e)
-                if heading.startswith('Фундаментная плита'):
+                if heading.startswith('Подземная подготовка'):
+                    measured.append(replace(foundations[0], name=label, source_context=heading,
+                                            volume=round(_model_quantity(e, e.quantity('volume')), 2),
+                                            model_reason=f'{note} IFC: {e.name}, верх {e.top_elevation:g} м. Проверить назначение слоя.',
+                                            category='preparation', thickness=None, grade=None))
+                    moved.add(e.guid)
+                elif heading.startswith('Фундаментная плита'):
                     layers.setdefault(label, []).append(_model_quantity(e, e.quantity('volume')))
                     moved.add(e.guid)
         for label, values in layers.items():
@@ -892,7 +1026,7 @@ def _parking_measures(index, rows):
 def build_vor(elements_json_path: str, docs: Documents, output_path: str,
               template_path: str = None, sheet_name: str = template.DEFAULT_SHEET,
               ifc_name: str = "", progress: Progress = None,
-              prepared_index=None, prepared_template=None, shared_rebar_scopes=()) -> Dict[str, object]:
+              prepared_index=None, prepared_template=None, shared_rebar_scopes=(), companion_items=None, run_dir=None) -> Dict[str, object]:
     """Собирает заполненный ВОР по типовому шаблону.
 
     Возвращает словарь со статистикой сборки (число строк, заполненных объёмов
@@ -911,6 +1045,8 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
     from .stair_grouping import adapt_template, route_landings
     source_rows = documents.customer_rows(docs)
     from .source_totals import wall_band, wall_order
+    inserts = [e for e in index.elements if wall_insert(e)]
+    parking = parking_source(index.elements, source_rows) if inserts else None
     index, parking_rows = _parking_measures(index, source_rows)
     route_landings(index, source_rows)
     rows = adapt_template(rows, source_rows)
@@ -1068,19 +1204,42 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
                 heading, label = _preparation_labels(element)
                 preparations.setdefault((heading, label), []).append(_model_quantity(element, element.quantity('volume')))
         for (heading, label), amounts in preparations.items():
-            insert(output, rows, sample, heading, [
-                template.OutputRow(sample.index, label=sample.number, name_override=label,
-                                   volume=round(sum(amounts), 2), justification=ctx.ref_ifc)])
+            work = template.OutputRow(sample.index, label=sample.number, name_override=label,
+                                      volume=round(sum(amounts), 2), justification=ctx.ref_ifc)
+            if heading.startswith(('Конструкция кровли', 'Перекрытие')):
+                from .source_blocks import source_parents, place_block
+                title = template.OutputRow(sample.index, label=heading, name_override='', extra=dict.fromkeys(range(3, 9)))
+                place_block(output, source_parents(rows, sample, 'above', heading), [title, work], rows)
+            else:
+                insert(output, rows, sample, heading, [work])
     from .source_rebar import copy_rebar, shared_key
     pending_rebar = copy_rebar(output, rows, docs.rebar, ctx.ref_vor, shared_scopes=shared_rebar_scopes, generated=True)
     from .customer_scope import assign_subsections, preserve_remaining
     extras = assign_subsections([r for r in source_rows if r.category not in
                                 ('concrete', 'preparation', 'formwork', 'rebar', 'count', 'embedded')], rows)
+    if inserts:
+        from .customer_vor import CustomerRow
+        groups = {}
+        for e in inserts:
+            groups.setdefault((bool(parking and e.source_model == parking), e.part), []).append(e)
+        for (garage, part), members in groups.items():
+            candidates = [r for r in extras if 'термовкладыш' in r.name.lower() and 'стен' in r.name.lower()
+                          and r.unit_family == 'm3' and (re.search('автостоян|паркинг', r.external_scope, re.I)
+                                                       if garage else not r.external_scope and r.part == part)]
+            target = candidates[0] if len(candidates) == 1 else CustomerRow(
+                name='Термовкладыши в стенах', unit='м³', unit_family='m3', part=part,
+                external_scope='Автостоянка' if garage else '', source_context='Стены')
+            amount = sum(_model_quantity(e, _thermoliner_volume([e])) for e in members)
+            if amount:
+                if len(candidates) == 1:
+                    extras.remove(target)
+                parking_rows.append(replace(target, volume=round(amount, 2),
+                                            model_reason=f'IFC. Стеновые термовкладыши, {len(members)} эл.'))
     preserve_remaining(output, extras, rows, ctx.ref_vor, generated=True)
     if parking_rows:
         preserve_remaining(output, parking_rows, rows, ctx.ref_ifc)
     from .companion import fill
-    fill(output, rows, os.path.dirname(output_path))
+    fill(output, rows, os.path.dirname(output_path), companion_items, source_rows)
     filled = sum(item.volume is not None for item in output)
     _say(progress, "Запись заполненного ВОР")
     from .stair_report import records as stair_records, completeness, element_records
@@ -1090,7 +1249,7 @@ def build_vor(elements_json_path: str, docs: Documents, output_path: str,
                              output_path=output_path, stair_rows=stair_rows,
                              stair_control=stair_control, stair_elements=element_records(index))
     from .rates import enrich
-    enrich(output_path)
+    enrich(output_path, run_dir=run_dir)
 
     stats = {
         "stair_completeness": stair_control,

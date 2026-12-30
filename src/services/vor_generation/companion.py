@@ -87,7 +87,64 @@ def _thickness(text):
     return {float(v.replace(',', '.')) for v in re.findall(r'(?:толщ\w*\s*[-–:=]?\s*|\bh\s*=\s*|подготовка бетонная\s+)(\d+(?:[.,]\d+)?)\s*мм', text, re.I)}
 
 
-def calculate(elements, docs, facts, existing):
+def coating_scope(session, facts):
+    """Read coverage instructions only. Areas and contour lengths always come from IFC."""
+    from ..pd_full import pages
+    path = session.get('vor_file_path')
+    if not path or not Path(path).is_file() or Path(path).suffix.lower() != '.pdf':
+        return
+    sections = {r.get('section') for r in facts if re.search(r'гидроизоляц.*вертикальн|вертикальн.*гидроизоляц', r.get('name') or '', re.I)}
+    sections = {s for s in sections if s and re.search(r'стен', s, re.I) and re.search(r'фундамент', s, re.I)}
+    if len(sections) != 1:
+        return
+    protected = any(r.get('section') in sections and re.search(r'профилированн\w* мембран|защитн\w* мембран', r.get('name') or '', re.I)
+                    for r in facts)
+    try:
+        document = pages(path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        log.warning('Не удалось прочитать границы гидроизоляции: %s', exc)
+        return
+    refs, turns = [], set()
+    sides = False
+    ledges = False
+    for page, raw in enumerate(document, 1):
+        text = ' '.join(raw.lower().split())
+        if not re.search(r'гидроизоляц|гид\.? верт', text) or not re.search(r'периметр [сc]тен|[сc]тен верт', text):
+            continue
+        if re.search(NEG, text, re.I):
+            return
+        refs.append(page)
+        if re.search(r'гидроизоляц\w* (?:гориз\w*\.? )?на (?:фп|фундаментной плите)\b', text):
+            ledges = True
+        if re.search(r'гидроизоляц\w* (?:фп |фундаментной плиты )?по боковой поверхности', text):
+            sides = True
+        for value, unit in re.findall(r'\+\s*(\d+(?:[.,]\d+)?)\s*(мм|м)\s*гид\.?\s*верт', text):
+            turns.add(float(value.replace(',', '.')) / (1000 if unit == 'мм' else 1))
+    if sides and len(turns) <= 1 and (not turns or max(turns) < 1):
+        return dict(turn=next(iter(turns), 0.), protected=protected, ledges=ledges, pages=refs)
+
+
+def coating_area(kind, geometry, scope):
+    heights = geometry['heights']
+    area = sum(h * length for h, length in heights.items())
+    expression = ' + '.join(f'{length:.3f} × {height:g}' for height, length in sorted(heights.items()))
+    formula = f"IFC, блоков {geometry['blocks']}, контур стен {geometry['perimeter']:.3f} м. Стены до перекрытия или верха стены ({expression})"
+    formula += f" + торцы ФП {geometry['sides']:.3f}"
+    area += geometry['sides']
+    note = 'Границы гидроизоляции по ВОР, стр. ' + ', '.join(map(str, scope['pages'])) + '. '
+    if kind == 'vertical':
+        area += geometry['perimeter'] * scope['turn']
+        if scope['ledges']:
+            area += geometry['ledges']
+            formula += f" + выступы ФП {geometry['ledges']:.3f}"
+        if scope['turn']:
+            formula += f" + заведение {geometry['perimeter']:.3f} × {scope['turn']:g}"
+    else:
+        note += 'Оценка защиты по вертикальным поверхностям стен и фундаментов. Проверить границы мембраны. Нахлёсты отдельно к площади работ не прибавлены. '
+    return round(area, 2), formula, note
+
+
+def calculate(elements, docs, facts, existing, *, geometry=None, scope=None):
     """Require a single specification per scope and a complete set of IFC measures."""
     plates = [e for e in elements if e.kind == 'foundation_slab' and not foundation_pit(e)]
     walls = [e for e in elements if e.kind == 'wall' and e.part == 'underground' and e.external_wall]
@@ -192,7 +249,12 @@ def calculate(elements, docs, facts, existing):
         metric = {'area':'площадь плит, м²','length':'длина стен, мм','external_length':'внешний контур, мм',
                   'external_area':'площадь наружных граней, м²'}[key]
         formula = f'IFC, {heading}, {len(values)} эл. {metric} ({sum(values):.5f}) × {factor:g}'
-        if group is walls and walls and walls[0].quantity('external_length'):
+        guids = [e.guid for e in group]
+        if amount and geometry and scope and (kind == 'vertical' or kind == 'protection' and scope['protected']):
+            amount, formula, note = coating_area(kind, geometry, scope)
+            guids = list(dict.fromkeys(guids + geometry['guids']))
+            source = note + source
+        elif group is walls and walls and walls[0].quantity('external_length'):
             source += ' Оценка по наружным граням замкнутого контура IFC. Проверить границы покрытия.'
         if amount:
             source = f'{formula} = {amount:g} {unit}. ' + source
@@ -200,7 +262,7 @@ def calculate(elements, docs, facts, existing):
             source += ' Проверить расценку. Стоимость не начислена.'
         results.append(dict(kind=kind, heading=heading, name=name, code=code, unit=unit,
                             amount=amount, layers=layers, formula=formula, source=source,
-                            reason=reason, guids=[e.guid for e in group], part='Подземная'))
+                            reason=reason, guids=guids, part='Подземная'))
     methods = [method for method in ('pump','bucket') if docs.get(method)]
     if len(methods) == 1:
         ref, line = docs[methods[0]][0]
@@ -244,12 +306,13 @@ def _existing(items, entries):
 
 def _components(elements, docs, existing):
     from .builder import _thermoliner_volume
+    from .elements import wall_insert
     for part in ('above','underground'):
-        for role in ('flight','thermoliner'):
+        for role, wall in [('flight', False), ('thermoliner', False), ('thermoliner', True)]:
             if role in existing:
                 continue
             group = [e for e in elements if e.part == part and
-                     (e.kind == 'thermoliner' if role == 'thermoliner' else e.kind == 'precast' and e.component == 'flight')]
+                     (e.kind == 'thermoliner' and wall_insert(e) == wall if role == 'thermoliner' else e.kind == 'precast' and e.component == 'flight')]
             if not group:
                 continue
             name, code, unit = TYPES[role]
@@ -262,11 +325,11 @@ def _components(elements, docs, existing):
                     code = ''
                     ref += ' Не подтверждена масса каждого изделия до 5 т. Проверить марку и массу по спецификации.'
             else:
-                heading = 'Плиты перекрытия'
+                heading = 'Стены' if wall else 'Плиты перекрытия'
                 amount = round(_thermoliner_volume(group) or 0, 2)
                 if not all(e.quantity('volume') for e in group):
                     amount = None
-                if not all(re.search('минерал.*ват', e.material, re.I) for e in group) or 'насухо' not in ref.lower():
+                if wall or not all(re.search('минерал.*ват', e.material, re.I) for e in group) or 'насухо' not in ref.lower():
                     code = ''
                     confirmed = sum(bool(e.material) for e in group)
                     ref += f' Материал указан для {confirmed} из {len(group)} элементов. Проверить материал и способ укладки.'
@@ -277,11 +340,17 @@ def _components(elements, docs, existing):
                        part='Надземная' if part == 'above' else 'Подземная')
 
 
+def placement_source(item):
+    if item.get('method'):
+        return item.get('method_source', '')
+    return 'Способ укладки бетонной подготовки принят по умолчанию — кран-бадья.'
+
+
 def preparation_rate(item, works):
     active = [w for w in works if w.get('id') and not w.get('deleted') and
               'устройство бетонной подготовки' in w.get('title','').lower()]
     common = [w for w in active if w['pressmark'] == '3.6-1-1']
-    method = {'pump':'автобетононасос', 'bucket':'кран-бадь'}.get(item.get('method'))
+    method = {'pump':'автобетононасос', 'bucket':'кран-бадь'}.get(item.get('method') or 'bucket')
     choices = common or [w for w in active if method and method in w['title'].lower()]
     if len(choices) == 1:
         return choices[0]
@@ -300,8 +369,9 @@ def reprice_preparation(rows, works):
             continue
         if row.get('code') != rate['pressmark']:
             row.update(code=rate['pressmark'],title=rate['title'])
+            basis = placement_source(item) if row['code'] != '3.6-1-1' else ''
             row['work'] = dict(work,pressmark=row['code'],work_id=rate['id'],title=row['title'],
-                               volume_source=work['volume_source']+' '+item.get('method_source',''))
+                               volume_source=work['volume_source']+' '+basis)
 
 
 def _price(item, period, tables):
@@ -323,7 +393,7 @@ def _price(item, period, tables):
             return None
         code = item['code'] = choice['pressmark']
         if code != '3.6-1-1':
-            item['source'] += ' ' + item['method_source']
+            item['source'] += ' ' + placement_source(item)
     matches = [w for w in tables[table] if w.get('pressmark') == code and w.get('id') and not w.get('deleted')]
     if len(matches) != 1:
         return None
@@ -429,6 +499,69 @@ def add_materials(rows, period_id):
                               estimate_note=note))
 
 
+def separate_coatings(root, elements, facts, existing):
+    """Estimate the main surfaces only where both building and parking are identifiable."""
+    from .basement_envelope import measure
+    from .builder import parking_source
+    from .customer_vor import collect_rows
+    plates = defaultdict(list)
+    for e in elements:
+        if e.kind == 'foundation_slab' and not foundation_pit(e) and e.quantity('area') > 0:
+            plates[e.source_model].append(e)
+    if len(plates) != 2 or not all(plates):
+        return []
+    rows = collect_rows(facts)
+    parking = parking_source(elements, rows)
+    if parking not in plates:
+        return []
+    blocks = {}
+    for src, group in plates.items():
+        main = max(group, key=lambda e: e.quantity('area'))
+        if main.quantity('area') < .8 * sum(e.quantity('area') for e in group):
+            return []
+        blocks[src] = main
+    matches = defaultdict(list)
+    for row in rows:
+        if row.unit_family != 'm2' or (row.volume or 0) <= 0 or row.category != 'insulation':
+            continue
+        if re.search(r'рамп|кпп|охран|оборудован|кран|кровл', row.source_context, re.I) or re.search(NEG, row.name, re.I):
+            continue
+        is_parking = bool(re.search('автостоян|паркинг', row.external_scope, re.I))
+        if (row.external_scope and not is_parking) or row.part == 'above':
+            continue
+        for kind, pattern in [('horizontal', r'горизонтальн\w* гидроизоляц'),
+                              ('vertical', r'вертикальн\w* гидроизоляц'),
+                              ('protection', r'защитн\w* мембран')]:
+            if kind != 'protection' and re.search('обмазоч|мастик|проникающ|пвх|тпо|цементн', row.name, re.I):
+                continue
+            if kind not in existing and re.search(pattern, row.name, re.I):
+                matches[is_parking, kind].append(row)
+    if not matches:
+        return []
+    result = []
+    for src, (area, exposed) in (measure(root, elements, blocks=blocks) or {}).items():
+        for (park, kind), candidates in matches.items():
+            if park != (src == parking) or len(candidates) != 1:
+                continue
+            row = candidates[0]
+            horizontal = kind == 'horizontal'
+            if not horizontal and not exposed:
+                continue
+            amount = round(area if horizontal else sum(a for a, _ in exposed.values()), 2)
+            guids = [blocks[src].guid] if horizontal else list(exposed)
+            heading = ('Автостоянка' if park else 'Здание') + (' · фундаментная плита' if horizontal else ' · наружные стены')
+            formula = ('Проекция основной плиты' if horizontal else f'Наружные грани стен без проёмов ({len(guids)} эл.)')
+            source = (f'IFC {src}. {formula} = {amount} м². ВОР, {row.source_context}, поз. {row.position}. '
+                      'Оценка площади основания без нахлёстов и умножения на слои. Проверить границы, примыкания и технологию.')
+            name = {'horizontal':'Горизонтальная гидроизоляция', 'vertical':'Вертикальная гидроизоляция',
+                    'protection':'Защитная мембрана'}[kind]
+            result.append(dict(kind=kind, heading=heading, name=name, code='', unit='м²', amount=amount,
+                               layers=1, formula=formula, source=source, guids=guids, part='Подземная',
+                               reason='Не подтверждена расценка', surface_context=row.source_context,
+                               parking=park, source_position=row.position))
+    return result
+
+
 def extend(run_dir, session, entries, selected, rates=None, *, legacy=False):
     # AR is the historical internal name for AI structural IFC. Architecture is ARCH.
     if session.get('source_type') != 'ifc' or session.get('processing_type') != 'AR':
@@ -451,11 +584,16 @@ def extend(run_dir, session, entries, selected, rates=None, *, legacy=False):
     except (OSError, ValueError, RuntimeError) as exc:
         log.warning('КР: не удалось прочитать документы для сопутствующих работ (%s)', type(exc).__name__)
         return
+    geometry = scope = None
     if docs.keys() & {'vertical','thermal','joint','protection'} and model.keys() <= ids:
         from .basement_envelope import measure
-        measure(root, elements)
+        if 'vertical' in docs or 'protection' in docs:
+            scope = coating_scope(session, facts)
+        geometry = measure(root, elements, coating=bool(scope))
     covered = _existing(elements, entries)
-    items = calculate(elements, docs, facts, covered)
+    items = calculate(elements, docs, facts, covered, geometry=geometry, scope=scope)
+    if model.keys() <= ids:
+        items.extend(separate_coatings(root, elements, facts, covered | {it['kind'] for it in items}))
     items.extend(_components(elements, docs, covered))
     period = (rates or _json(root.parent / 'period.json')).get('period')
     tables = {}
@@ -477,20 +615,98 @@ def extend(run_dir, session, entries, selected, rates=None, *, legacy=False):
                                 companion=item, source_indices=[]))
 
 
-def fill(output, rows, folder):
+def calculated_items(folder):
+    """Use physical IFC quantities once, keeping rate multipliers out of the work volume."""
+    from ..estimate_export import _json
+    from ..quantity_measure import work_divisor
+    from ..estimate_calculation import number
+    folder = Path(folder)
+    data = _json(folder / 'Финальный_перечень_работ.json')
+    if not data or data.get('processing_type') == 'ARCH' or data.get('typical_vor_estimate'):
+        return []
+    items = [e['companion'] for e in data.get('elements') or data.get('groups') or [] if e.get('companion')]
+    if not data.get('period_id'):
+        return items
+    for variant in ('selected', 'current'):
+        estimate = _json(folder / f'Смета_данные_{variant}.json')
+        if str((estimate.get('period') or {}).get('id')) == str(data['period_id']):
+            break
+    else:
+        return items
+    by_group = {}
+    for row in estimate.get('rows', []):
+        work = row.get('work') or {}
+        source = str(work.get('volume_source') or '')
+        code = str(row.get('code') or '')
+        group = row.get('group_id')
+        amount = float(number(row.get('quantity_exact')) or 0)
+        if amount <= 0 or group is None:
+            continue
+        if code.startswith('1.'):
+            parent = by_group.get(group)
+            if parent and 'норма расхода' in source:
+                parent.setdefault('materials', []).append((row['title'], row['unit'], amount, source))
+            continue
+        by_group.pop(group, None)
+        if 'IFC' not in source.upper():
+            continue
+        if (code.startswith('3.6-100-') and 'деформацион' in row['title'].lower()
+                and re.fullmatch(r'(?:\d+\s*)?м(?: шва)?', row['unit'])
+                and not re.search(r'периметр|\bВОР\b|не найден|отсутству', source, re.I)):
+            context = str(row.get('group') or '').lower()
+            if 'фундамент' in context or 'подземн' in context or 'автостоян' in context:
+                factor = work_divisor(row)
+                items.append(dict(kind='deformation', heading=context, name=row['title'], unit='п.м.',
+                                  amount=round(amount*factor, 6), formula=f'{amount:g} × {factor:g}',
+                                  source=source, guids=[], reason=''))
+            continue
+        kind = (work.get('companion') or {}).get('kind')
+        if group in ('companion:joint', 'companion:thermal'):
+            kind = group.split(':')[1]
+        matches = [it for it in items if it['kind'] == kind and it.get('amount')]
+        if len(matches) == 1:
+            item = matches[0]
+            if abs(amount * work_divisor(row) - item['amount'] * (item.get('layers') or 1)) < .01:
+                by_group[group] = item
+    return items
+
+
+def fill(output, rows, folder, items=None, source_rows=()):
     from .template import OutputRow
     from .quantity import Quantity
     from .source_totals import insert
-    from ..estimate_export import _json
-    data = _json(Path(folder) / 'Финальный_перечень_работ.json')
-    for entry in data.get('elements') or data.get('groups') or []:
-        item = entry.get('companion')
+    parking_layers = []
+    for item in calculated_items(folder) if items is None else items:
+        if item.get('parking'):
+            from dataclasses import replace
+            from .customer_scope import preserve_remaining
+            candidates = [r for r in source_rows if r.source_context == item['surface_context']
+                          and r.position == item['source_position'] and r.category == 'insulation']
+            if len(candidates) == 1:
+                volume = Quantity(item['amount'], item['formula'], (item['source'],), item['guids'])
+                measured = replace(candidates[0], volume=volume, model_reason=item['source'])
+                parking_layers.append(measured)
+            continue
+        if item['kind'] == 'deformation':
+            scope = item['heading']
+            parking = 'автостоян' in scope
+            sample = next((r for r in rows if r.kind == 'work' and r.part == 'underground'
+                           and r.parking == parking and 'деформацион' in r.subsection.lower()
+                           and (parking or ('фундамент' in r.section.lower()) == ('фундамент' in scope))), None)
+            if sample:
+                volume = Quantity(item['amount'], item['formula'], (item['source'],))
+                insert(output, rows, sample, 'Деформационные швы', [
+                    OutputRow(sample.index, label=sample.number, name_override=item['name'], volume=volume,
+                              justification=item['source'], extra={3:item['unit']})])
+            continue
         if not item or item['kind'] in ('flight','thermoliner'):
             continue
         kind = item['kind']
         sample = next((r for r in rows if r.kind == 'work' and not r.parking and r.part == 'underground'
                        and r.name.startswith('Защита гидроизоляции' if kind == 'protection' else TYPES[kind][0]) and
-                       (kind not in ('vertical','protection') or 'стен' in r.subsection.lower() or 'теплоизоляц' in r.subsection.lower()) and
+                       (kind not in ('vertical','protection') or
+                        ('вертикальной' in r.subsection.lower() if item.get('surface_context') else
+                         'стен' in r.subsection.lower() or 'теплоизоляц' in r.subsection.lower())) and
                        (kind != 'horizontal' or 'горизонтальной' in r.subsection.lower())), None)
         if not sample:
             continue
@@ -504,5 +720,23 @@ def fill(output, rows, folder):
             insert(output, rows, sample, item['heading'] + ' · бетонная подготовка', [row])
         else:
             target = next((i for i,r in enumerate(output) if r.src_index == sample.index and not r.hidden and not r.volume), None)
-            if target is not None:
-                output[target] = row
+            if target is None:
+                continue
+            if (item.get('layers') or 1) > 1:
+                row.justification += f" Площадь основания без умножения на число слоёв ({item['layers']})."
+            output[target] = row
+            for name, unit, amount, basis in item.get('materials', []):
+                # Only a child of this operation may receive the corresponding material.
+                slot = next((r for r in rows if r.kind == 'resource' and r.subsection == sample.subsection
+                             and r.number.startswith(sample.number + '.') and
+                             ((kind in ('horizontal', 'vertical') and 'рулонн' in r.name.lower() and 'рулонн' in name.lower() and unit == 'м2')
+                              or (kind == 'thermal' and 'пенополистирол' in r.name.lower() and 'пенополистирол' in name.lower() and unit == 'м3')
+                              or (kind == 'joint' and 'профиль' in r.name.lower() and 'профиль' in name.lower() and unit == 'м'))), None)
+                if slot:
+                    place = next((r for r in output[target+1:] if r.src_index == slot.index and not r.hidden), None)
+                    if place and not place.volume:
+                        place.volume = Quantity(amount, basis.split(' = ')[0], (basis,), item['guids'])
+                        place.name_override = name
+                        place.justification = basis
+    if parking_layers:
+        preserve_remaining(output, parking_layers, rows, 'IFC')

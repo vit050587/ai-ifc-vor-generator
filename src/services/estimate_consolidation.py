@@ -104,6 +104,9 @@ def consolidate(rows, *, omitted=None):
         output_children = lists_by_parent[id(parent)]
         for resource in resources:
             resource_key = signature(resource)
+            # One blank rate covers several diameters. Keep the specification of each bar.
+            if resource['code'] in ('1.3-4-200', '1.3-4-201', '1.3-4-202'):
+                resource_key += ':' + str(resource.get('title'))
             if resource.get('quantity_exact') is None:
                 resource_key += f':source:{resource["source_row"]}'
             if resource_key not in children:

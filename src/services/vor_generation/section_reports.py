@@ -164,7 +164,20 @@ def _append(target, source, label, incomplete=()):
     target.sheet_properties.pageSetUpPr = copy(source.sheet_properties.pageSetUpPr)
 
 
-def write(book, *, index=None, docs=None, template_path=None, prepared_template=None, vor_path='', ifc_name='', include_ai=False, report_rows=None):
+def section_companions(elements, items):
+    """A cross-section total has no reliable split. Display it once as unassigned."""
+    by_guid = {e.guid: model_section(e) for e in elements if e.guid}
+    grouped = {}
+    for item in items:
+        if item['kind'] in ('flight', 'thermoliner'):
+            continue  # These already use the section-local model.
+        labels = {by_guid.get(g) for g in item.get('guids', [])}
+        label = next(iter(labels)) if len(labels) == 1 else None
+        grouped.setdefault(label, []).append(item)
+    return grouped
+
+
+def write(book, *, run_dir=None, index=None, docs=None, template_path=None, prepared_template=None, vor_path='', ifc_name='', include_ai=False, report_rows=None):
     from . import builder, customer_vor, documents, mapping
     from .elements import ElementIndex
     from ..comparison_typical import compare_workbooks
@@ -187,9 +200,11 @@ def write(book, *, index=None, docs=None, template_path=None, prepared_template=
     customer_rows = documents.customer_rows(docs)
     incomplete = {(e.part, e.kind) for e in index.elements if model_section(e) is None}
     labels = {model_section(e) for e in index.elements} | {source_section(r) for r in customer_rows + docs.rebar.rows}
+    from .companion import calculated_items
+    companions = section_companions(index.elements, calculated_items(run_dir)) if run_dir else {}
     labels.discard(None)
     labels = sorted(labels, key=lambda label: int(label.split()[-1]))
-    if any(model_section(e) is None for e in index.elements) or any(source_section(r) is None for r in customer_rows + docs.rebar.rows):
+    if None in companions or any(model_section(e) is None for e in index.elements) or any(source_section(r) is None for r in customer_rows + docs.rebar.rows):
         labels.append(UNASSIGNED)
     target = book.create_sheet(TITLE, 2)
     counts = {}
@@ -206,6 +221,7 @@ def write(book, *, index=None, docs=None, template_path=None, prepared_template=
                 rows=docs.rows if selected is None else [])
             generated, customer = Path(folder)/f'{number}-model.xlsx', Path(folder)/f'{number}-customer.xlsx'
             stats = builder.build_vor('', local_docs, str(generated), template_path=template_path,
+                companion_items=companions.get(selected, []), run_dir=run_dir,
                 ifc_name=ifc_name, prepared_index=local_index, prepared_template=prepared_template)
             customer_stats = customer_vor.build_customer_vor(vor_path or 'ВОР заказчика', str(customer), template_path=template_path,
                 raw_rows=local_docs.vor_rows, prepared_rows=local_docs.prepared_customer_rows,
@@ -214,6 +230,7 @@ def write(book, *, index=None, docs=None, template_path=None, prepared_template=
             shared = set(stats.get('shared_rebar_scopes', ())) | set(customer_stats.get('shared_rebar_scopes', ()))
             if shared != set(stats.get('shared_rebar_scopes', ())):
                 builder.build_vor('', local_docs, str(generated), template_path=template_path,
+                    companion_items=companions.get(selected, []), run_dir=run_dir,
                     ifc_name=ifc_name, prepared_index=local_index, prepared_template=prepared_template,
                     shared_rebar_scopes=shared)
             comparison = compare_workbooks(generated, customer)

@@ -142,7 +142,28 @@ def _model_index(folder, facts):
     return result
 
 
-def _measured_parts(rows, members, model):
+def _parking_paths(model, facts):
+    from .vor_generation.builder import parking_source, _parking_details
+    from .vor_generation.customer_vor import collect_rows
+    elements = [el for el in model.values() if el]
+    if not facts or len({el.source_model for el in elements}) < 2:
+        return {}, None
+    rows = collect_rows(facts)
+    source = parking_source(elements, rows)
+    if not source:
+        return {}, None
+    _, measured = _parking_details(elements, rows, source)
+    paths = {}
+    for row in measured:
+        if row.category != 'concrete':
+            continue
+        label = 'Колонны и пилоны' if row.kind == 'column' else row.source_context
+        for guid in row.volume.element_guids:
+            paths[guid] = label
+    return paths, source
+
+
+def _measured_parts(rows, members, model, parking_paths=None):
     """Split only complete IFC groups, before linking resources and summing rates."""
     from .vor_generation.builder import _formwork_area
     from .vor_generation.elements import aggregate
@@ -157,9 +178,10 @@ def _measured_parts(rows, members, model):
         el = model.get(member.get('GlobalId'))
         if not el or el.kind not in ('wall', 'parapet', 'stair', 'slab', 'foundation_slab', 'crane_foundation'):
             return [(rows, members)]
-        groups[el.kind, el.component, el.concrete_spec].append((member, el))
+        scope = (parking_paths or {}).get(member.get('GlobalId'))
+        groups[el.kind, el.component, el.concrete_spec, scope].append((member, el))
     parts = []
-    for (kind, component, spec), pairs in groups.items():
+    for (kind, component, spec, scope), pairs in groups.items():
         subset, elements = zip(*pairs)
         area = _formwork_area(kind, aggregate(elements), elements)
         volumes = [el.quantities.get('volume') for el in elements]
@@ -180,6 +202,9 @@ def _measured_parts(rows, members, model):
                 continue
             if not row.get('quantity_exact') or not value:
                 if len(groups) > 1 and row.get('quantity_exact'):
+                    if parking_paths:
+                        # Keep the original measured group if the split would lose an IFC quantity.
+                        return _measured_parts(rows, members, model)
                     return [(rows, members)]
                 part.append(row)
                 continue
@@ -188,38 +213,52 @@ def _measured_parts(rows, members, model):
             if kind in ('parapet','stair') or component == 'landing':
                 facts.update(Имя=label, name=label)
             source = f'Модель IFC, {label.lower()}, элементов {len(elements)}. По правилам типовой ВОР: {float(value):.6f} / {scale}'
+            if scope:
+                facts['source_vor_path'] = ['Автостоянка', scope, label if scope != 'Колонны и пилоны' else 'Пилоны']
+                source += f'. Автостоянка, {scope}. Проверить применимость исходной расценки IFC.'
+                if scope == 'Колонны и пилоны' and 'опалуб' in title:
+                    source += ' Расценка стен учитывает одну проекцию, в ВОР пилоны рассчитаны по периметру.'
             item = dict(row, quantity_exact=float(value)/scale, facts=facts,
                         work=dict(row['work'], volume_source=source))
-            if len(groups) > 1:
-                item.update(group=label, group_id=f"{row['group_id']}:{kind}:{component}:{spec}")
+            if len(groups) > 1 or scope:
+                item.update(group=scope or label, group_id=f"{row['group_id']}:{kind}:{component}:{spec}" + (f":{scope}" if scope else ''))
             part.append(item)
         parts.append((part, subset))
     return parts
 
 
-def _unpriced_elements(model, selected, rows):
+def _unpriced_elements(model, selected, rows, parking_source=None):
     """Retain measured items omitted by the rate selector, without inventing a price."""
+    from .vor_generation.elements import wall_insert
     scopes = defaultdict(list)
+    existing = list(rows)
     for guid in selected:
         el = model.get(guid)
         if el and (el.kind == 'thermoliner' or el.kind == 'precast' and el.component == 'flight'):
-            scopes[el.part, el.kind].append(el)
-    for (part, kind), elements in scopes.items():
+            host = (el.source_model or 'стены') if wall_insert(el) else ''
+            scopes[el.part, el.kind, host].append(el)
+    for (part, kind, host), elements in scopes.items():
         flight = kind == 'precast'
         title = 'Установка сборных железобетонных лестничных маршей' if flight else 'Устройство термовкладышей'
         pattern = r'сборн.*марш|марш.*сборн' if flight else 'термовкладыш'
-        if any(re.search(pattern, row.get('title',''), re.I) and row.get('quantity_exact') for row in rows):
+        if any(re.search(pattern, row.get('title',''), re.I) and row.get('quantity_exact') for row in existing):
             continue
         amount = len(elements) if flight else sum(e.quantities.get('volume') or 0 for e in elements)
         if not amount or part not in ('above','underground'):
             continue
         label = 'Лестничные марши сборные' if flight else 'Плиты перекрытия'
         code = 'IFC: сборные марши' if flight else 'IFC: термовкладыши'
+        if host:
+            label = 'Стены · ' + host
+            code = 'IFC: термовкладыши стен'
         unit = 'шт.' if flight else 'м³'
         reason = f'Модель IFC. {title}, элементов {len(elements)}, количество {amount:g} {unit}'
         facts = dict(name=label, part='Подземная' if part == 'underground' else 'Надземная',
                      source_kind=kind, **{'Технология конструкции':'precast' if flight else 'monolithic'})
-        rows.append(dict(group_id=f'{part}:{kind}', group=label, source_row=None, code=code, title=title,
+        if host:
+            part_name = 'Автостоянка' if host == parking_source else facts['part'] + ' часть здания'
+            facts['source_vor_path'] = [part_name, 'Стены', label]
+        rows.append(dict(group_id=f'{part}:{kind}' + (':' + host if host else ''), group=label, source_row=None, code=code, title=title,
                          facts=facts, unit=unit, quantity_exact=amount, source_total=None,
                          amounts=dict.fromkeys(('labor','materials','machines')),
                          work=dict(title=title, pressmark=code, volume_source=reason, unit=unit),
@@ -245,7 +284,7 @@ def _restore_confirmed_bars(rows, facts):
     for heading, bars in by_scope.items():
         if heading in existing or not any(b.discrepancy for b in bars):
             continue
-        valid = [b for b in bars if not b.discrepancy and b.volume > 0]
+        valid = [b for b in bars if b.volume > 0]
         if not valid:
             continue
         peers = {r['code']:r for r in rows if r.get('quantity_exact') and
@@ -255,7 +294,7 @@ def _restore_confirmed_bars(rows, facts):
         if len(peers) != 1:
             continue
         peer = next(iter(peers.values()))
-        origin = 'ВОР заказчика. ' + heading + ' Учтены только позиции без расхождений по диаметрам.'
+        origin = 'ВОР заказчика. ' + heading + ' Учтена сумма по диаметрам.'
         def item(code, title, quantity, unit, work):
             return dict(group_id=heading, group=heading, source_row=None, code=code, title=title,
                         facts=dict(peer['facts'], name=heading), unit=unit, quantity_exact=quantity,
@@ -434,6 +473,7 @@ def measured_groups(folder):
                        'Не удалось прочитать ВОР. Проверьте разделение фундаментов и перекрытий по IFC.'})
     from .vor_generation.elements import crane_specifications
     model = _model_index(folder, facts)
+    parking_paths, parking_source = _parking_paths(model, facts)
     specs = {guid: el.concrete_spec.replace('В', 'B').replace(',', '') if el else None
              for guid, el in model.items()}
     cranes, _ = crane_specifications(facts)
@@ -467,7 +507,7 @@ def measured_groups(folder):
             part = list(subset)
             selected = members if len(part) == len(group) else [
                 m for m in members if _basement_slab(m) == (gid < 0)]
-            for part, selected in _measured_parts(part, selected, model):
+            for part, selected in _measured_parts(part, selected, model, parking_paths):
                 marks = {specs.get(m.get('GlobalId')) or _spec(m) for m in selected}
                 if len(marks) == 1:
                     spec = next(iter(marks))
@@ -483,7 +523,7 @@ def measured_groups(folder):
     if model:
         selected_ids = {elements[i].get('GlobalId') for group in entries.values() for entry in group
                         for i in entry['source_indices'] if isinstance(i, int) and 0 <= i < len(elements)}
-        _unpriced_elements(model, selected_ids, output)
+        _unpriced_elements(model, selected_ids, output, parking_source)
     for entry in data.get('elements', []):
         item = entry.get('companion')
         if not item or entry.get('selected_works') or item['kind'] in ('flight','thermoliner'):
@@ -492,9 +532,11 @@ def measured_groups(folder):
             output.append(dict(warning_only=True, estimate_note=item['name'] + '. ' + item['reason']))
             continue
         code = 'IFC: ' + item['name']
-        output.append(dict(group_id='companion:' + item['kind'], group=item['heading'], source_row=None,
+        output.append(dict(group_id='companion:' + item['kind'] + (':parking' if item.get('parking') else ''), group=item['heading'], source_row=None,
                            code=code, title=item['name'], unit=item['unit'], quantity_exact=item['amount'],
-                           facts=dict(name=item['heading'], part=item['part']), source_total=None,
+                           facts=dict(name=item['heading'], part=item['part'],
+                                      source_vor_path=['Автостоянка', item['heading']] if item.get('parking') else None),
+                           source_total=None,
                            amounts=dict.fromkeys(('labor','materials','machines')),
                            work=dict(title=item['name'], pressmark=code, volume_source=item['source'], unit=item['unit']),
                            estimate_note=item['name'] + '. Не подтверждена расценка, стоимость не учтена.'))

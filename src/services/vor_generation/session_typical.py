@@ -188,7 +188,7 @@ def _build(run_dir, output_path=None, template_path=None, session=None, llm=None
         if on_file:
             on_file(generated)
     result = _compare_sources(generated, customer, output_path or root / OUTPUT_FILENAME, llm,
-        section_context=dict(index=index, docs=docs, template_path=template_path, prepared_template=prepared_template,
+        section_context=dict(run_dir=root, index=index, docs=docs, template_path=template_path, prepared_template=prepared_template,
                              vor_path=str(vor_path), ifc_name=session.get('original_filename') or 'Модель IFC'))
     if on_file:
         on_file(result["file"])

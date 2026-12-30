@@ -8,12 +8,9 @@ from .template import OutputRow
 
 
 def insert(output, template, sample, heading, body):
-    parents = []
-    if sample.parking:
-        section = next((r for r in template if r.parking and r.kind == 'section'), None)
-        if section:
-            parents.append(OutputRow(section.index))
-    for level in ('part', 'section', 'subsection'):
+    from .source_blocks import parking_parents
+    parents = parking_parents(template, sample.part) if sample.parking else []
+    for level in ('subsection',) if parents else ('part', 'section', 'subsection'):
         header = next((r for r in template if r.kind == level and r.part == sample.part
                        and r.parking == sample.parking and (level == 'part' or r.section == sample.section)
                        and (level != 'subsection' or r.subsection == sample.subsection)), None)
@@ -169,9 +166,11 @@ def write(output, template, batches, reference):
         if wall and sample.element_kind == 'wall':
             insert(output, template, sample, heading, body)
         else:
-            output.append(OutputRow(sample.index, label='Часть здания: '+heading,
-                                    name_override='', extra=dict.fromkeys(range(3, 9))))
-            output.extend(body)
+            from .source_blocks import source_parents
+            # Each steel assembly owns its own breakdown, even if source numbers repeat.
+            group = re.split(r',?\s+в том числе', name, flags=re.I)[0].strip(' :') if not wall else heading
+            title = OutputRow(sample.index, label=group, name_override='', extra=dict.fromkeys(range(3, 9)))
+            place_block(output, source_parents(template, sample, part, heading), [title, *body], template)
 
 
 def coverage_warnings(elements, rows):

@@ -6687,7 +6687,7 @@ async function open3dModelViewer(sessionId = currentSessionId, issues = null) {
     document.getElementById('viewer3dTitle').textContent = '3D модель';
     overlay.classList.add('active');
     loading.style.display = 'block';
-    loading.textContent = 'Идёт создание 3D модели...';
+    loading.textContent = 'Проверка готовности 3D-модели...';
     loading.style.color = 'var(--muted)';
     dispose3DViewer();
     container.innerHTML = ''; container.appendChild(loading);
@@ -6702,6 +6702,7 @@ async function open3dModelViewer(sessionId = currentSessionId, issues = null) {
         if (requestId !== viewer3dRequest) return;
         // Ждём завершения фоновой генерации GLB
         while (data.status === 'creating') {
+            loading.textContent = 'Формирование 3D-модели...';
             await new Promise(r => setTimeout(r, 2000));
             if (requestId !== viewer3dRequest) return;
             const sResp = await fetch(`${API_BASE}/session/${sessionId}/3d_model/status`);

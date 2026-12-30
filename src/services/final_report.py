@@ -89,7 +89,18 @@ def concrete_difference(resources):
         if not group:
             return ''
         specs.append(' / '.join(sorted(group)))
-    return f'Бетон по ВОР — {specs[0]}. По IFC — {specs[1]}.' if specs[0] != specs[1] else ''
+    if specs[0] == specs[1]:
+        return ''
+    notes = []
+    for r in resources:
+        if not (r.get('customerWork') and r.get('generatedWork')):
+            continue
+        a, b = (values('', r[k]) for k in ('customerWork','generatedWork'))
+        if a.get('concrete') and a.get('concrete') == b.get('concrete'):
+            for field, label in [('water','W'),('frost','F')]:
+                if (field in a) != (field in b):
+                    notes.append(f"{label} отсутствует в " + ('ВОР проекта' if field not in a else 'IFC'))
+    return f'Бетон по ВОР — {specs[0]}. По IFC — {specs[1]}.' + ''.join(' ' + n + '.' for n in dict.fromkeys(notes))
 
 
 def inline_single_resources(rows):
@@ -514,7 +525,9 @@ def prepare_rows(rows):
     from collections import OrderedDict
     import re
     tree = OrderedDict()
-    original = list(rows)
+    # A workbook boundary resets parking context. It is not a building part.
+    original = [dict(r, part='') if r.get('part') == 'Часть здания: не указана в исходном ВОР'
+                and r.get('section') else r for r in rows]
     def has_data(row):
         return (not {'generatedQuantity', 'customerQuantity'} <= row.keys()
                 or row.get('generatedQuantity') not in (None, 0) or row.get('customerQuantity') not in (None, 0)
@@ -548,6 +561,7 @@ def prepare_rows(rows):
                              aggregateResource=True)
     restore_parent_works(rows, original)
     display_groups(rows)
+    separate_disputed_bars(rows)
     rows = merge_duplicate_works(rows)
     align_construction_headings(rows)
     from .vor_generation import template, mapping
@@ -566,28 +580,6 @@ def prepare_rows(rows):
     for r in rows:
         if r.get('kind') == 'work' and re.fullmatch(r'\d+', str(r.get('code') or '')):
             owners.setdefault((tuple(r.get(k) or '' for k in fields), str(r.get('code'))), []).append(r)
-    # Keep disputed reinforcement and its diameters together without splitting other works by floor.
-    disputed = {}
-    for key, works in owners.items():
-        if len(works) != 1:
-            continue
-        work = works[0]
-        heading = work['displayGroup']
-        note = work.get('customerVolumeSource') or ''
-        if not (heading.startswith('Стены толщиной') and 'по диаметрам' in note.lower()
-                and mapping.is_bar_installation(work.get('work') or work.get('customerWork') or '')):
-            continue
-        context = work.get('elementGroup') or ''
-        floors = set(re.findall(r'\bстены\s+(\d+)(?:-?го)?\s+этажа\b', context, re.I))
-        if len(floors) == 1:
-            floor = floors.pop()
-            disputed[key] = heading.replace('Стены ', f'Стены {floor}-го этажа ', 1)
-    if disputed:
-        for row in rows:
-            key = (tuple(row.get(k) or '' for k in fields), re.split(r'[.,]', str(row.get('code')))[0])
-            if key in disputed:
-                row['displayGroup'] = disputed[key]
-
     beam_priority = {'formwork': 0, 'rebar': 1, 'concrete': 2}
 
     def work_order(row):
@@ -635,13 +627,26 @@ def prepare_rows(rows):
         for key, value in branch.items():
             if isinstance(value, list):
                 yield from sorted(value, key=work_order)
+            elif depth == 2 and mapping.detect_kind(key) == 'foundation_slab':
+                def foundation_order(title):
+                    if title == 'Фундаментная плита · бетонная подготовка':
+                        return 0
+                    if title.startswith('Плита по грунту'):
+                        return 3
+                    if title.startswith('Перепад фундаментной плиты'):
+                        return 2
+                    return 1
+                for title in sorted(value, key=foundation_order):
+                    yield from sorted(value[title], key=work_order)
             elif depth == 2 and mapping.detect_kind(key) == 'beam':
                 groups = [sorted(group, key=work_order) for group in value.values()]
                 for group in sorted(groups, key=beam_order):
                     yield from group
             else:
                 yield from walk(value, depth + 1)
-    result = list(walk(tree))
+    # Unassigned IFC geometry does not reduce tonnes copied from a VOR section.
+    result = [dict(row, sectionPartial=False) if row.get('sectionPartial') and _copied_bars(row)
+              else row for row in walk(tree)]
     from .comparison_typical import norm as normalize_name
     section_parents = {(tuple(row.get(k) or '' for k in fields), str(row.get('code'))): row
                        for row in result if row.get('kind') == 'work' and row.get('sectionPartial')}
@@ -759,6 +764,42 @@ def prepare_architecture_rows(rows):
     for row, parent in links:
         row['parentReviewId'] = parent['reviewId']
     return result
+
+
+def separate_disputed_bars(rows):
+    """Keep the original floor before combining bars of equal wall thickness."""
+    from .vor_generation import mapping
+    from .vor_generation.source_totals import wall_band
+
+    fields = ('part', 'section', 'subsection', 'elementGroup', 'sections')
+    owners = {}
+    for r in rows:
+        if r.get('kind') == 'work' and r.get('displayGroup', '').startswith('Стены толщиной'):
+            owners.setdefault((tuple(r.get(k) or '' for k in fields), str(r.get('code'))), []).append(r)
+    # Keep disputed reinforcement and its diameters together without splitting other works by floor.
+    disputed = {}
+    for key, works in owners.items():
+        if len(works) != 1:
+            continue
+        work = works[0]
+        heading = work['displayGroup']
+        note = work.get('customerVolumeSource') or ''
+        if not (heading.startswith('Стены толщиной') and 'по диаметрам' in note.lower()
+                and mapping.is_bar_installation(work.get('work') or work.get('customerWork') or '')):
+            continue
+        context = work.get('elementGroup') or ''
+        floors = set(re.findall(r'\bстены\s+(\d+)(?:-?го)?\s+этажа\b', context, re.I))
+        if len(floors) == 1:
+            exact = re.fullmatch(r'Стены толщиной (\d+) мм', heading, re.I)
+            if exact:
+                heading = wall_band(int(exact[1]))
+            floor = floors.pop()
+            disputed[key] = heading.replace('Стены ', f'Стены {floor}-го этажа ', 1)
+    if disputed:
+        for row in rows:
+            key = (tuple(row.get(k) or '' for k in fields), re.split(r'[.,]', str(row.get('code')))[0])
+            if key in disputed:
+                row['displayGroup'] = disputed[key]
 
 
 def merge_duplicate_works(rows):
@@ -904,6 +945,14 @@ def display_groups(rows):
         name = re.sub(r'\s+сечением\s+[—–…-]\s*мм\b', '', name)
         if re.fullmatch(r'\d+\.\s*фундаменты', name, re.I):
             name = 'Фундаменты'
+        if 'профнастил' in original.lower() and 'перекрыти' in original.lower():
+            name = re.split(r',?\s+в том числе', original.split(' / ')[-1], flags=re.I)[0].strip()
+        if re.match(r'Армирование — металлическая лестница\b', name, re.I):
+            name = name.split(' — ', 1)[1]
+        if 'фундаментная плита' in (row.get('subsection') or '').lower():
+            step = re.fullmatch(r'Перепад\d*:Перепад \(толщина по IFC: (\d+) мм\)', name, re.I)
+            if step:
+                name = f'Перепад фундаментной плиты · размер по IFC {step[1]} мм'
         name = mapping.common_heading(name)
         kind = mapping.detect_kind(name)
         if kind in titles and '_' in name:
@@ -913,7 +962,8 @@ def display_groups(rows):
         if kind in ('crane_foundation','foundation_slab') and len(shared)>1:
             name = re.sub(r'\s+сечением.*$', '', name)
         row['displayGroup'] = name
-        if len(shared)==1 and ' / ' not in original and re.search(r'толщиной\s+\d', name):
+        if (len(shared)==1 and ' / ' not in original and re.search(r'толщиной\s+\d', name)
+                and not re.search(r'под (?:лифт|оборудован)', name, re.I)):
             candidates.setdefault(scope(row, kind), set()).add(name)
     for row in rows:
         name = row['displayGroup']
@@ -940,13 +990,13 @@ def align_construction_headings(rows):
         if wall:
             row['displayGroup'] = wall_band(int(wall[1]))
             continue
-        kind = mapping.detect_kind(name)
-        if kind not in ('foundation_slab', 'crane_foundation'):
+        kind = 'ground_slab' if name.startswith('Плита по грунту') else mapping.detect_kind(name)
+        if kind not in ('foundation_slab', 'crane_foundation', 'ground_slab'):
             continue
         key = (*group_key(row)[:3], row.get('sections'), kind)
-        if name.endswith(' · бетонная подготовка'):
+        if name.endswith(' · бетонная подготовка') or name == 'Плита по грунту':
             preparations.append((row, key))
-        elif ' · ' not in name:
+        elif ' · ' not in name and not re.search(r'под (?:лифт|оборудован)', name, re.I):
             foundations[key].add(name)
     for row, key in preparations:
         choices = foundations[key]

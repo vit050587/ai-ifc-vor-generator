@@ -192,6 +192,9 @@ def apply_conditions(parameters, evidence, confirmed=()):
             parameters[field] = item['value']
         if parameters.get(field) == item['value']:
             sources[field] = item
+    sources.pop('rebar_shop', None)
+    if 'rebar_shop' in evidence:
+        sources['rebar_shop'] = evidence['rebar_shop']
     if 'construction_kind' in evidence:
         sources['construction_kind'] = evidence['construction_kind']
     if parameters.get('work_conditions') == parameters.get('conditions_notice') == 'yes':

@@ -439,6 +439,12 @@ def matches_crane(specifications, depth, area, perimeter):
                for thicknesses, footprints in specifications)
 
 
+def wall_insert(element):
+    return element.kind == 'thermoliner' and bool(re.search(
+        r'(?<![а-я])стен(?:а|ы|е|овой|овая|овые)?(?![а-я])|(?<![a-z])wall(?![a-z])',
+        getattr(element, 'name', '') or '', re.I))
+
+
 class ElementIndex:
     """Индекс элементов IFC: выборка и агрегация по группам."""
 

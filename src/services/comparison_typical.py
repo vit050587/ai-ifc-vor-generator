@@ -207,9 +207,10 @@ def group_aliases(generated, customer):
 
 
 def _pair_concrete(pairs):
-    # Сначала точные пары, затем единственный остаток с каждой стороны одной работы.
-    from .vor_generation.mapping import classify_resource, parse_concrete_grade
-    buckets = defaultdict(lambda: [[], []])
+    """Match only reciprocal, unique candidates within the same parent operation."""
+    from .estimate_parameter_comparison import values
+    from .vor_generation.mapping import classify_resource
+    buckets = defaultdict(lambda: [{}, {}])
     for i, (g, c) in enumerate(pairs):
         if g and c:
             continue
@@ -217,17 +218,32 @@ def _pair_concrete(pairs):
         if (row.get('kind') != 'resource' or not row.get('parentWork') or row.get('quantity') is None
                 or classify_resource(row['work']) != 'concrete'):
             continue
-        grade = parse_concrete_grade(row['work'])
-        if not grade:
+        fields = values('', row['work'])
+        spec = {k:fields[k] for k in ('concrete','water','frost') if k in fields}
+        if 'concrete' not in spec or any(',' in v for v in spec.values()):
             continue
-        key = (scope(row), norm(row['parentWork']), norm(row.get('unit')), str(row.get('code')).split('.')[0], grade)
-        buckets[key][int(g is None)].append(i)
+        key = (scope(row), norm(row['parentWork']), norm(row.get('unit')), str(row.get('code')).split('.')[0])
+        buckets[key][int(g is None)][i] = spec
     remove = set()
     for ours, theirs in buckets.values():
-        if len(ours) == len(theirs) == 1:
-            i, j = ours[0], theirs[0]
-            pairs[i] = (pairs[i][0], pairs[j][1])
-            remove.add(j)
+        for level in range(3):
+            if level == 2 and (len(ours) != 1 or len(theirs) != 1):
+                break
+            left, right = defaultdict(list), defaultdict(list)
+            for i, a in ours.items():
+                for j, b in theirs.items():
+                    shared = a.keys() & b.keys()
+                    rank = (0 if a == b else 3 if a['concrete'] != b['concrete'] else
+                            2 if any(a[k] != b[k] for k in shared) else 1)
+                    if rank == level:
+                        left[i].append(j)
+                        right[j].append(i)
+            for i, candidates in left.items():
+                if len(candidates) == 1 and len(right[candidates[0]]) == 1:
+                    j = candidates[0]
+                    pairs[i] = (pairs[i][0], pairs[j][1])
+                    del ours[i], theirs[j]
+                    remove.add(j)
     return [pair for i, pair in enumerate(pairs) if i not in remove]
 
 

@@ -7,6 +7,7 @@ from copy import copy
 from functools import lru_cache
 from pathlib import Path
 import re
+import json
 
 from openpyxl import load_workbook
 from openpyxl.styles import Alignment
@@ -37,6 +38,8 @@ def category(name, resource=False):
     text = norm(name)
     if resource:
         return mapping.classify_resource(name)
+    if mapping.is_bar_installation(name):
+        return 'rebar_bars'
     for fragment, value in (('вырубк', 'pile_cutting'), ('погруж', 'pile_driving'),
                             ('буронабив', 'bored_piles'), ('бурени', 'drilling'),
                             ('испытан', 'testing'), ('подготов', 'preparation'),
@@ -95,7 +98,9 @@ def _catalog(path, modified, size):
                     diameter = re.search(r'диаметр\s*(?:от\s*)?(\d+)', title, re.I)
                     if diameter and mapping.is_rebar_text(title):
                         label += f'; d={diameter[1]} мм'
-            if not name and not resource and category(title) != category(parent):
+            # The operation and rate columns can start on different rows.
+            if not resource and (mapping.is_bar_installation(title) or mapping.is_bar_installation(label)
+                                 or (not name and category(title) != category(parent))):
                 label = title
             operation = category(label, resource)
             result.append(dict(code=code, title=title, unit=rate_unit, work=label, resource=resource,
@@ -112,6 +117,44 @@ def catalog(path=CATALOG_PATH):
         raise FileNotFoundError(f'Не найден справочник расценок ТСН: {path}')
     stamp = path.stat()
     return _catalog(str(path), stamp.st_mtime_ns, stamp.st_size)
+
+
+EXPERT_84 = CATALOG_PATH.parent / 'Типовой ВОР КР расценки дополнение 84.json'
+
+
+def expert_catalog():
+    return json.loads(EXPERT_84.read_text(encoding='utf-8'))
+
+
+VERIFIED_223 = CATALOG_PATH.parent / 'Типовой ВОР КР шифры 223.json'
+
+
+def verified_rates():
+    return json.loads(VERIFIED_223.read_text(encoding='utf-8'))['works']
+
+
+def run_catalog(folder, path):
+    """Use the same expert supplement and published rates as the KR estimate."""
+    from ..estimate_export import _json
+    from ..estimate_formulas import period_addition, period_method
+    entries = catalog(path)
+    period = {'title': _json(Path(folder) / 'Финальный_перечень_работ.json').get('period')}
+    if period_addition(period) != 84 or period_method(period) != 223:
+        return entries
+    extra = expert_catalog()
+    current = verified_rates()
+    additions = []
+    for context in extra['подразделы']:
+        subsection = context['подраздел']
+        for group in context['группы'].values():
+            for rate in group['расценки']:
+                title = rate['наименование']
+                additions.append(dict(code=rate['шифр'], work=title, resource=False,
+                                      category=category(title), part=mapping.detect_part(context['часть']),
+                                      kind=mapping.detect_kind(subsection), section=context['раздел'],
+                                      subsection=subsection, parent='', row=rate['строка'], sheet=extra['лист']))
+    return tuple(r if r['resource'] else dict(r, **current[r['code']])
+                 for r in (*additions, *entries) if r['resource'] or r['code'] in current)
 
 
 def selected_records(folder):
@@ -155,6 +198,13 @@ def choose(name, *, resource=False, part=None, kind=None, parent='', parameters=
         candidates = [r for r in candidates if r['part'] == part]
     if not candidates:
         return []
+    if resource and operation == 'rebar':
+        from ..perechen_kb import rebar_diameter_map
+        diameter, steel = mapping.parse_rebar_spec(name)
+        if diameter and steel in ('А240', 'А500', 'А500С'):
+            code = rebar_diameter_map().get(('A240' if steel == 'А240' else 'A500', diameter))
+            if code:
+                return [r for r in candidates if r['code'] == code][:1]
     target_words = words(name)
     target_params = parameter_values(parameters, name)
 
@@ -170,6 +220,13 @@ def choose(name, *, resource=False, part=None, kind=None, parent='', parameters=
                 row['part'] == part, row['kind'] == kind,
                 len(words(parent) & words(row['parent'])), similarity, -row['row'])
 
+    if operation == 'preparation' and 'керамзитобетон' in norm(name):
+        candidates = [r for r in candidates if 'керамзитобетон' in norm(r['title'])]
+    if operation == 'preparation' and any(r['code'] in ('3.6-1-22', '3.6-1-23') for r in candidates):
+        methods = {r['code'] for r in candidates if r['code'] in selected}
+        default = '3.6-1-23' if 'автобетононасос' in norm(name) else '3.6-1-22'
+        code = next(iter(methods)) if len(methods) == 1 else default
+        candidates = [r for r in candidates if r['code'] == code]
     if operation == 'other':
         candidates = [r for r in candidates if len(target_words & words(r['work'])) / max(1, len(target_words | words(r['work']))) >= .3]
     if not candidates:
@@ -221,13 +278,13 @@ def aggregate_references(references):
                 source='\n'.join(dict.fromkeys(source for group in groups.values() for source in group['sources'])))
 
 
-def enrich(path, *, records=None, catalog_path=CATALOG_PATH):
+def enrich(path, *, records=None, catalog_path=CATALOG_PATH, run_dir=None):
     """Append rate references to our completed VOR, preserving A:H and quantities."""
     from ..comparison_typical import read_typical_workbook
     from .template import DEFAULT_SHEET
     rows = read_typical_workbook(path)
-    records = selected_records(Path(path).parent) if records is None else records
-    entries = catalog(catalog_path)
+    records = selected_records(run_dir or Path(path).parent) if records is None else records
+    entries = run_catalog(run_dir or Path(path).parent, catalog_path)
     book = load_workbook(path)
     sheet = book[DEFAULT_SHEET]
     for column, header in enumerate(HEADERS, 9):
@@ -253,7 +310,7 @@ def enrich(path, *, records=None, catalog_path=CATALOG_PATH):
         values = ['\n'.join(r['code'] for r in chosen), '\n'.join(r['title'] for r in chosen),
                   '\n'.join(r['unit'] for r in chosen),
                   quantities[0] if len(chosen) == 1 else '\n'.join('' if q is None else f'{q:.8g}' for q in quantities),
-                  '\n'.join(f'{SHEET}, строка {r["row"]}' for r in chosen)]
+                  '\n'.join(f'{r.get("sheet", SHEET)}, строка {r["row"]}' for r in chosen)]
         for col, value in enumerate(values, 9):
             cell = sheet.cell(row['sourceRow'], col, value)
             cell._style = copy(sheet.cell(row['sourceRow'], 8)._style)
@@ -268,7 +325,6 @@ def enrich(path, *, records=None, catalog_path=CATALOG_PATH):
     sheet.freeze_panes = None
     sheet.print_area = f'A1:M{sheet.max_row}'
     from .model_links import workbook_digest, save as save_links
-    import json
     trace_path = Path(path).with_suffix('.model-links.json')
     trace = None
     if trace_path.is_file():
